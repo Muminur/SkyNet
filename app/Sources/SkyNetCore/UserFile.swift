@@ -95,7 +95,7 @@ public final class UserFile {
     }
     /// Why what the file held is not shown, while that is so.
     public private(set) var trouble: String?
-    private enum Topic { case read, save, delete, setAside }
+    private enum Topic { case read, save, delete, setAside, cameBack }
     /// What the person should be told, until it is taken or no longer true.
     private var notices: [(topic: Topic, text: String)] = []
     /// What was logged since the last save that worked: each cause once.
@@ -140,7 +140,7 @@ public final class UserFile {
                 return nil
             }
             if forgotten {  // back, and cleared before: not wanted, readable or not
-                discard()
+                discard(.unreadable)
                 return nil
             }
             try cannotRead(error.localizedDescription)
@@ -149,16 +149,16 @@ public final class UserFile {
         do {
             value = try decode(data)
         } catch {
-            if forgotten {
-                discard()
-                return nil
-            }
             // Another program may still be writing it: only one that stays
             // the same for a while is damaged.
             if rewritten, !quitting {
                 let since = half.flatMap { $0.stamp == there ? $0.since : nil } ?? now()
                 half = (there, since)
                 if now() - since < Self.goneAfter { try cannotRead("another program changed it, and it is not complete") }
+            }
+            if forgotten {
+                discard(.unreadable)
+                return nil
             }
             // Never the error's own text: it can quote the file.
             try setAside(error as? UserFileError == .newer ? "a newer SkyNet wrote it" : "it is not what SkyNet writes")
@@ -186,16 +186,38 @@ public final class UserFile {
         throw UserFileError.unreadable
     }
 
-    /// Deletes the file, which came back with nothing but what was cleared.
+    /// What is said before History or Memory is cleared, and in the README.
+    public static let clearedCopies = "A copy of the file that is put back while SkyNet is running is deleted as well, if it holds "
+        + "only what you cleared. To restore a backup, put it back while SkyNet is closed."
+
+    /// What was found in a file that came back after it was cleared.
+    public enum CameBack {
+        case onlyCleared
+        /// It could not be read when it was cleared, so only the dates tell.
+        case nothingNewer
+        case unreadable
+    }
+
+    /// Deletes the file, which came back after it was cleared, and says so.
     /// The copies stay: they may be from after that.
-    public func discard() {
+    public func discard(_ held: CameBack) {
         try? FileManager.default.removeItem(at: url)
         (known, seen) = (true, Stamp(url))  // one that cannot be deleted is replaced by the next save
         (unread, trouble, missingSince, forgotten) = (false, nil, nil, false)
         (rewritten, half) = (false, nil)
-        over(.read, .save, .delete)
-        guard Self.isThere(url) else { return }
+        over(.read, .save, .delete, .cameBack)
         logged = []
+        guard Self.isThere(url) else {
+            let what = switch held {
+            case .onlyCleared: "It held only what you cleared"
+            case .nothingNewer: "It held nothing newer than the clear"
+            case .unreadable: "SkyNet could not read it"
+            }
+            _ = tell(.cameBack, "\(shownPath) came back after it was cleared, and was deleted",
+                     notice: "\(shownPath) came back after you cleared it. \(what), so SkyNet deleted it. To restore a backup, put it "
+                         + "back while SkyNet is closed.")
+            return
+        }
         _ = tell(.delete, "cannot delete \(shownPath)",
                  notice: "SkyNet could not delete \(shownPath). It is still on disk: delete it by hand.")
     }
@@ -307,6 +329,9 @@ public final class UserFile {
     /// What the person should be told about the file now. That it cannot be
     /// read or saved goes away once that works; the rest stays until taken.
     public var notice: String? { notices.isEmpty ? nil : notices.map { $0.text }.joined(separator: "\n") }
+
+    /// The part of `notice` about a file that `discard` deleted.
+    public var cameBackNotice: String? { notices.first { $0.topic == .cameBack }?.text }
 
     /// `notice`, which is then not given again.
     public func takeNotice() -> String? {

@@ -23,6 +23,13 @@ import Testing
     for part in ["Every task", "steps", "damaged", "half written", "running now stays", "Memory is not", "cannot be undone"] {
         #expect(HistoryView.clearQuestion.contains(part), "\(part)")
     }
+    for part in ["Every task and preference", "damaged", "half written", "History is not", "cannot be undone"] {
+        #expect(SettingsView.clearMemoryQuestion.contains(part), "\(part)")
+    }
+    for question in [HistoryView.clearQuestion, SettingsView.clearMemoryQuestion] {
+        #expect(question.contains("put back while SkyNet is running is deleted as well"))
+        #expect(question.contains("To restore a backup, put it back while SkyNet is closed."))
+    }
 }
 
 @Test func historySearchIgnoresLeadingAndTrailingWhitespace() {

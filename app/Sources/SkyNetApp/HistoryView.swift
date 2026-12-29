@@ -1,4 +1,5 @@
 import SkyNetClient
+import SkyNetCore
 import SwiftUI
 
 /// History: tasks by day, each action with its six clocks
@@ -30,7 +31,7 @@ struct HistoryView: View {
     /// What "Clear history" is about to delete.
     static let clearQuestion = "Every task SkyNet kept is deleted from this Mac, with its steps, and so are the copies of the history "
         + "file that were set aside as damaged or left half written. Only a task that is running now stays. Memory is not "
-        + "changed. This cannot be undone."
+        + "changed. This cannot be undone.\n\n" + UserFile.clearedCopies
 
     var groups: [(String, [TaskRecord])] {
         let cal = Calendar.current

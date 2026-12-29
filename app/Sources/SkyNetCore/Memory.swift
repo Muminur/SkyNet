@@ -15,9 +15,9 @@ public final class MemoryStore {
             self.at = at
         }
 
-        /// The same entry, one of them read from the file: it keeps whole seconds.
-        func isCopy(_ e: Entry) -> Bool {
-            text == e.text && at.timeIntervalSince1970.rounded(.down) == e.at.timeIntervalSince1970.rounded(.down)
+        /// The file keeps whole seconds.
+        func hasDate(of e: Entry) -> Bool {
+            at.timeIntervalSince1970.rounded(.down) == e.at.timeIntervalSince1970.rounded(.down)
         }
     }
 
@@ -41,10 +41,12 @@ public final class MemoryStore {
     public private(set) var contents = Contents()
     /// Something recorded is not in the file yet.
     public private(set) var unsaved = false
-    /// When the person last cleared it: nothing from before then is merged back.
-    private var cleared: Date?
-    /// What was cleared with a date after that (another Mac's clock is ahead).
-    private var clearedLater: [Entry] = []
+    /// What the person cleared in this run, and when last: none of it is merged back.
+    private var cleared: [Entry] = []
+    private var clearedAt = Date.distantPast
+    /// When the person last cleared a file that could not be read. What it
+    /// held is not known, so everything up to then counts as cleared.
+    private var clearedUnread: Date?
 
     public static var defaultDirectory: URL {
         (TestRun.folder ?? FileManager.default.homeDirectoryForCurrentUser).appendingPathComponent(".skynet")
@@ -64,6 +66,7 @@ public final class MemoryStore {
         if file.forgotten, contents.isEmpty {
             try? readFile(late: true)  // another program may have added something since
             if contents.isEmpty {
+                guard !file.unread else { return contents }  // maybe half written
                 try? file.removeForgotten()  // the notice names what could not be deleted
                 return contents
             }
@@ -89,21 +92,34 @@ public final class MemoryStore {
     /// but for what was cleared. `late`: not at start, so the entries pass
     /// `clean` again like everything this run added.
     private func readFile(late: Bool) throws {
-        let read = try file.read { data -> Contents in
-            try UserFile.refuseNewer(data, than: Contents().version)
-            return try JSONDecoder.memory.decode(Contents.self, from: data)
-        }
-        guard let held = read else { return }
-        func wanted(_ entries: [Entry]) -> [Entry] {
-            guard let cleared else { return entries }
-            return entries.filter { e in e.at > cleared && !clearedLater.contains { $0.isCopy(e) } }
-        }
-        contents.tasks = Self.merged(contents.tasks, with: wanted(held.tasks), late: late, cap: Self.maxTasks)
-        contents.preferences = Self.merged(contents.preferences, with: wanted(held.preferences), late: late, cap: Self.maxPreferences)
-        if cleared != nil, contents.isEmpty, !held.isEmpty { file.discard() }  // only what was cleared
+        guard let held = try readHeld() else { return }
+        var wanted = held
+        wanted.tasks.removeAll(where: isCleared)
+        wanted.preferences.removeAll(where: isCleared)
+        if wanted.isEmpty, !held.isEmpty { file.discard(clearedUnread == nil ? .onlyCleared : .nothingNewer) }
+        contents.tasks = Self.merged(contents.tasks, with: wanted.tasks, late: late, cap: Self.maxTasks)
+        contents.preferences = Self.merged(contents.preferences, with: wanted.preferences, late: late, cap: Self.maxPreferences)
         // The file lacks something, or holds what it should not.
         if late, !contents.isEmpty, contents.tasks.map(\.text) != held.tasks.map(\.text)
             || contents.preferences.map(\.text) != held.preferences.map(\.text) { unsaved = true }
+    }
+
+    /// What the file holds, unless that is known.
+    private func readHeld() throws -> Contents? {
+        try file.read { data -> Contents in
+            try UserFile.refuseNewer(data, than: Contents().version)
+            return try JSONDecoder.memory.decode(Contents.self, from: data)
+        }
+    }
+
+    /// The person cleared it. The same text with a date after the clear is new.
+    private func isCleared(_ e: Entry) -> Bool {
+        if let clearedUnread, e.at <= clearedUnread { return true }
+        let text = Self.clean(e.text) ?? e.text
+        return cleared.contains { c in
+            (c.text.caseInsensitiveCompare(text) == .orderedSame || c.text.caseInsensitiveCompare(e.text) == .orderedSame)
+                && (e.at <= clearedAt || c.hasDate(of: e))
+        }
     }
 
     /// The newest of both, without repeats; at the same time, `ours` first.
@@ -125,6 +141,7 @@ public final class MemoryStore {
     /// What the person should be told about the file, once.
     public func takeNotice() -> String? { file.takeNotice() }
     public var notice: String? { file.notice }
+    public var cameBackNotice: String? { file.cameBackNotice }
 
     /// Why what the file held is not in `contents`, while that is so.
     public var trouble: String? { file.trouble }
@@ -156,9 +173,13 @@ public final class MemoryStore {
 
     /// Forget everything: the file goes, and any copy of it set aside.
     public func clear() throws {
-        let now = Date()
-        cleared = now
-        clearedLater += (contents.tasks + contents.preferences).filter { $0.at > now }
+        var unsure = file.unread
+        do {  // another program may have added something: that goes too
+            if let held = try readHeld() { cleared += held.tasks + held.preferences }
+        } catch { unsure = true }
+        clearedAt = Date()
+        if unsure { clearedUnread = clearedAt }
+        cleared += contents.tasks + contents.preferences
         contents = Contents()
         unsaved = false
         try file.remove()

@@ -467,8 +467,9 @@ import Testing
         theirs.started = Date(timeIntervalSinceNow: 5)
         try JSONEncoder().encode([theirs] + before + [task("unknown here")]).write(to: url, options: .atomic)
         state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "running"))
-        #expect(state.tasks.map(\.title) == ["theirs", "running"])
-        #expect(HistoryStore(url: url).load().map(\.title) == ["theirs", "running"])
+        // The one that was not here is merged, though it is older than the clear.
+        #expect(state.tasks.map(\.title) == ["theirs", "running", "unknown here"] && state.savedDataNotice == nil)
+        #expect(HistoryStore(url: url).load() == state.tasks)
     }
 
     /// Unread and away while it is cleared: it goes when it is back.
@@ -484,6 +485,7 @@ import Testing
         try move(files, away: false)  // still unreadable
         state.retryFiles(ready: [])
         #expect(!fm.fileExists(atPath: files.history.path) && state.tasks.isEmpty)
+        #expect(state.savedDataNotice?.contains("could not read it, so SkyNet deleted it") == true)
         #expect(fm.fileExists(atPath: files.memory.path))
     }
 
@@ -575,13 +577,42 @@ import Testing
         state.clearHistory()
         try before.write(to: url)
         state.historyOpened()
-        #expect(state.tasks.isEmpty && !fm.fileExists(atPath: url.path) && state.savedDataNotice == nil)
+        #expect(state.tasks.isEmpty && !fm.fileExists(atPath: url.path))
+        #expect(state.savedDataNotice?.contains("history.json came back after you cleared it. It held only what you cleared") == true)
+        state.dismissSavedDataNotice()
+        state.historyOpened()
+        #expect(state.savedDataNotice == nil)  // once
+        // Only in this run: after the next start a backup is read normally.
+        try before.write(to: url)
+        #expect(app(dir).tasks.map(\.title) == ["ahead", "old"])
         // That clock does not hide what is new since.
         var theirs = task("theirs", session: "mac2")
         theirs.started = Date(timeIntervalSinceNow: 5)
         try JSONEncoder().encode([ahead, theirs]).write(to: url)
         state.saveBeforeQuit()
         #expect(HistoryStore(url: url).load().map(\.title) == ["theirs"])
+    }
+
+    /// Deleted while SkyNet quits: the card is there at the next start, until dismissed.
+    @Test @MainActor func aFileDeletedAtQuitIsSaidAtTheNextStart() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        let suite = "skynet.tests.deleted.\(UUID().uuidString)"
+        let store = try #require(UserDefaults(suiteName: suite))
+        defer {
+            store.removePersistentDomain(forName: suite)
+            try? fm.removeItem(at: dir)
+        }
+        _ = HistoryStore(url: url).save([task("old")], session: "old")
+        let before = try Data(contentsOf: url)
+        let state = testAppState(store: store, in: dir)
+        state.clearHistory()
+        try before.write(to: url)
+        state.saveBeforeQuit()
+        #expect(!fm.fileExists(atPath: url.path))
+        let next = testAppState(store: store, in: dir)
+        #expect(next.savedDataNotice?.contains("only what you cleared") == true)
+        next.dismissSavedDataNotice()
+        #expect(testAppState(store: store, in: dir).savedDataNotice == nil)
     }
 
     /// Cleared while away, back and still unreadable, with a new task to save.

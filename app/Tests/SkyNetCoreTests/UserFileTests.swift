@@ -264,11 +264,12 @@ import Testing
         let m = MemoryStore(directory: dir), old = Date(timeIntervalSinceNow: -1000)
         m.record(task: "secret plan", at: old)
         try m.clear()
-        // A sync tool puts it back, with one entry from after the clear.
+        // A sync tool puts it back, with one entry from after the clear and an
+        // older one that was not here: both are merged.
         try replace(m.url, tasks: [("theirs", Date(timeIntervalSinceNow: 5)), ("secret plan", old), ("unknown here", old)])
-        #expect(m.load().tasks.map(\.text) == ["theirs"])
+        #expect(m.load().tasks.map(\.text) == ["theirs", "unknown here"] && m.notice == nil)
         m.record(task: "new", at: Date(timeIntervalSinceNow: 6))
-        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["new", "theirs"])
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["new", "theirs", "unknown here"])
         #expect(try !String(contentsOf: m.url, encoding: .utf8).contains("secret plan"))
     }
 
@@ -295,16 +296,25 @@ import Testing
         }
     }
 
-    /// Nothing else to save: what was cleared is gone at the next start too.
+    /// What was cleared includes what another program had just added.
+    /// Nothing else to save: it is gone at the next start too.
     @Test func aRestoredMemoryWithOnlyClearedEntriesIsDeleted() throws {
         let dir = try scratch()
         defer { try? fm.removeItem(at: dir) }
         let m = MemoryStore(directory: dir), ahead = Date(timeIntervalSinceNow: 86_400)
-        m.record(task: "from a clock that is ahead", at: ahead)
+        m.record(task: "ours")
+        let held = [("from a clock that is ahead", ahead), ("old", Date(timeIntervalSinceNow: -1000))]
+        try replace(m.url, tasks: held)
         try m.clear()
-        try replace(m.url, tasks: [("from a clock that is ahead", ahead), ("old", Date(timeIntervalSinceNow: -1000))])
+        try replace(m.url, tasks: held)
         #expect(m.load().isEmpty)
-        #expect(!fm.fileExists(atPath: m.url.path) && m.notice == nil)
+        #expect(!fm.fileExists(atPath: m.url.path))
+        let said = try #require(m.takeNotice())
+        #expect(said.contains("memory.json") && said.contains("only what you cleared") && said.contains("while SkyNet is closed"))
+        #expect(m.load().isEmpty && m.notice == nil)  // once
+        // Only in this run: after the next start a backup is read normally.
+        try replace(m.url, tasks: held)
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == held.map(\.0))
         // That clock does not hide what is new since.
         try replace(m.url, tasks: [("theirs", Date(timeIntervalSinceNow: 5))])
         #expect(m.load().tasks.map(\.text) == ["theirs"])
@@ -476,7 +486,7 @@ import Testing
         #expect(m.load().isEmpty)
         try fm.moveItem(at: away, to: url)
         #expect(m.load().isEmpty)
-        #expect(!fm.fileExists(atPath: url.path) && m.notice == nil)
+        #expect(!fm.fileExists(atPath: url.path) && m.notice?.contains("nothing newer than the clear") == true)
         #expect(MemoryStore(directory: dir).contents.isEmpty)
     }
 

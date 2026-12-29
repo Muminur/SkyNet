@@ -1338,11 +1338,15 @@ final class AppState: ObservableObject {
     /// Shows what there is to say about the saved data now, in its own card.
     /// (The log has it too.)
     func tellAboutFiles() {
-        let all = [settingsNotice, history.notice, memory.notice].compactMap { $0 }
+        let all = [settingsNotice, defaults.string(forKey: Self.deletedKey), history.notice, memory.notice].compactMap { $0 }
         let text = all.isEmpty ? nil : all.joined(separator: "\n")
         if text != savedDataNotice { savedDataNotice = text }
         planFileRetry()
     }
+
+    /// A file that came back after a clear was deleted while SkyNet quit, or
+    /// the card was still up then: said at the next start, until dismissed.
+    private static let deletedKey = "clearedFileDeletedUnseen"
 
     /// Seconds between two tries at a file there is trouble with.
     static let fileRetryEvery: TimeInterval = 5
@@ -1384,6 +1388,7 @@ final class AppState: ObservableObject {
             defaults.removeObject(forKey: "unknownSettingsUnseen")
         }
         settingsNotice = nil
+        defaults.removeObject(forKey: Self.deletedKey)
         _ = history.takeNotice()
         _ = memory.takeNotice()
         tellAboutFiles()
@@ -1395,6 +1400,8 @@ final class AppState: ObservableObject {
         history.quitting()
         if history.unsaved || history.changed { saveHistory() }
         if memory.needsLoadAtQuit { memory.loadAtQuit() }
+        let deleted = [defaults.string(forKey: Self.deletedKey), history.cameBackNotice, memory.cameBackNotice].compactMap { $0 }
+        if !deleted.isEmpty { defaults.set(deleted.joined(separator: "\n"), forKey: Self.deletedKey) }
     }
 
     // MARK: - Task bookkeeping
@@ -1418,7 +1425,7 @@ final class AppState: ObservableObject {
     func clearHistory() {
         let running = current
         clearedRuns.formUnion(tasks.compactMap { $0.id == running?.id ? nil : $0.run })
-        try? history.clear(tasks)  // the notice names what could not be deleted
+        try? history.clear(tasks, keeping: running)  // the notice names what could not be deleted
         tasks = running.map { [$0] } ?? []
         saveHistory()
     }
@@ -1546,10 +1553,11 @@ final class HistoryStore {
     /// The file, or a copy of it set aside, is there to be cleared.
     var leftOnDisk: Bool { on && file.leftOnDisk }
     var url: URL { file.url }
-    /// When the person last cleared it: no task from before then is merged back.
-    private var cleared: Date?
-    /// What was cleared with a start after that (another Mac's clock is ahead).
-    private var clearedLater = Set<String>()
+    /// What the person cleared in this run (`TaskBook.key`): none of it is merged back.
+    private var cleared = Set<String>()
+    /// When the person last cleared a file that could not be read. What it
+    /// held is not known, so everything up to then counts as cleared.
+    private var clearedUnread: Date?
     /// SkyNet quits: the next save is the last one.
     func quitting() { file.quitting = true }
     /// Why the tasks it held are not shown, while that is so.
@@ -1581,12 +1589,16 @@ final class HistoryStore {
         return (try? read()) ?? []
     }
 
-    /// Forgets every task there is: the file goes, and any copy of it.
-    func clear(_ tasks: [TaskRecord]) throws {
+    /// Forgets every task there is but `running`: the file goes, and any copy of it.
+    func clear(_ tasks: [TaskRecord], keeping running: TaskRecord?) throws {
         guard on else { return }
-        let now = Date()
-        cleared = now
-        clearedLater.formUnion(tasks.filter { $0.started > now }.map(TaskBook.key))
+        var unsure = file.unread
+        do {  // another program may have added something: that goes too
+            cleared.formUnion((try read() ?? []).map(TaskBook.key))
+        } catch { unsure = true }
+        if unsure { clearedUnread = Date() }
+        cleared.formUnion(tasks.map(TaskBook.key))
+        if let running { cleared.remove(TaskBook.key(running)) }
         unsaved = false
         try file.remove()
     }
@@ -1599,11 +1611,13 @@ final class HistoryStore {
         var merged: [TaskRecord]?
         unsaved = !tasks.isEmpty
         do {
-            if var held = try read() {
-                let some = !held.isEmpty
-                if let cleared { held.removeAll { $0.started <= cleared || clearedLater.contains(TaskBook.key($0)) } }
-                let all = TaskBook.merged(tasks, older: held, session: session)
-                if some, all.isEmpty { file.discard() }  // it came back with only what was cleared
+            if let held = try read() {
+                let wanted = held.filter { t in
+                    if let clearedUnread, t.started <= clearedUnread { return false }
+                    return !cleared.contains(TaskBook.key(t))
+                }
+                if wanted.isEmpty, !held.isEmpty { file.discard(clearedUnread == nil ? .onlyCleared : .nothingNewer) }
+                let all = TaskBook.merged(tasks, older: wanted, session: session)
                 (merged, unsaved) = (all, !all.isEmpty)
             }
             // Never an empty file: one that is away for a moment would be
@@ -1632,6 +1646,7 @@ final class HistoryStore {
     /// What the person should be told about the file, once.
     func takeNotice() -> String? { file.takeNotice() }
     var notice: String? { file.notice }
+    var cameBackNotice: String? { file.cameBackNotice }
 }
 
 /// Permission checks; none of these prompt.

@@ -457,13 +457,15 @@ Windows is the main platform. The other two are previews, built and checked on G
   `<file>.unreadable-<time>` in the same folder (the oldest and the newest four
   are kept) and a new one is started. The popover says so. **Clear memory** in
   Settings and **Clear history** in the History window delete the renamed and
-  half-written copies too. Clear history asks first and keeps only a task that
-  is running. Until you quit, nothing from before the clear is merged back from
-  a file that another program restores, and a file that holds nothing newer is
-  deleted when SkyNet next looks at it. If SkyNet could not read the file and
-  it is missing when you clear it, it is removed when it comes back while
-  SkyNet runs. A file that comes back after you quit is read again at the next
-  start: delete it by hand.
+  half-written copies too. Both ask first; Clear history keeps only a task that
+  is running. A copy of the file that is put back while SkyNet is running is
+  deleted as well, if it holds only what you cleared, and the popover says so.
+  To restore a backup, put it back while SkyNet is closed: it is read normally
+  at the next start. If the copy also holds something else, older or newer,
+  that is merged, and what you cleared stays gone. If SkyNet could not read the
+  file when you cleared it, only the dates tell: everything up to the clear
+  counts as cleared, and if the file was missing then and cannot be read when it
+  comes back, it is deleted unread.
   All this was tested on GitHub's Macs with changes made by the tests, never
   with a real sync tool.
 - **Linux:** a command-line client in Rust, for X11 and Wayland ([`clients/README.md`](clients/README.md)). [Download the AppImage](#-download-for-linux-preview), or build it with `make appimage-linux`.
