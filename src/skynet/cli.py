@@ -16,12 +16,15 @@ from typing import TextIO
 from . import __version__
 from .config import Config, ConfigError, load_config, split_spec
 
+PING_TOKENS = 1000  # a model that thinks first still gets to its one word
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
     "anthropic": "anthropic:claude-haiku-5-5",
     "gemini": "gemini:gemini-3.1-flash-lite",
     "openrouter": "openrouter:google/gemini-3.1-flash-lite",
     "deepseek": "deepseek:deepseek-flash",
+    "groq": "groq:qwen/qwen3.8-27b",
+    "mistral": "mistral:mistral-small-latest",
 }
 
 
@@ -189,13 +192,13 @@ async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
         t0 = time.perf_counter()
         first = None
         text = ""
-        async for chunk in p.stream([Message("user", "Reply with the single word: ok")], max_tokens=20):
+        async for chunk in p.stream([Message("user", "Reply with the single word: ok")], max_tokens=PING_TOKENS):
             if first is None:
                 first = (time.perf_counter() - t0) * 1000
             text += chunk
         total = (time.perf_counter() - t0) * 1000
         if not text.strip():
-            return False, "FAIL no text returned within the 20-token ping limit"
+            return False, f"FAIL no text returned within the {PING_TOKENS}-token ping limit"
         return True, f"ok  first token {first or 0:.0f} ms, total {total:.0f} ms, reply {text.strip()[:20]!r}"
     except Exception as exc:
         return False, f"FAIL {type(exc).__name__}: {str(exc)[:160]}"
@@ -273,6 +276,8 @@ KEY_ENV_FOR = {
     "gemini": "GEMINI_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
     "vercel": "AI_GATEWAY_API_KEY",
 }
 
@@ -632,6 +637,8 @@ def cmd_doctor(args) -> int:
         "gemini",
         "openrouter",
         "deepseek",
+        "groq",
+        "mistral",
         "vercel",
         "openai-compatible",
         "typesafe",

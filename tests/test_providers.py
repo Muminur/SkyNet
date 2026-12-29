@@ -4,10 +4,14 @@ import json
 import httpx
 import pytest
 
+from skynet.brain.loop import BrainConfig
+from skynet.cli import DEFAULT_PING_MODELS
 from skynet.config import Config, load_config, split_spec
 from skynet.decide import get_decider
+from skynet.decide.base import step_done
 from skynet.providers import _http, get_provider
-from skynet.providers.base import Message, ProviderError
+from skynet.providers.base import Message, ProviderError, transient_error
+from skynet.providers.openai_compatible import delta_text
 from skynet.types import Frame
 
 FRAME = Frame(b"jpg", 4, 2, 0.0)
@@ -143,6 +147,167 @@ def test_deepseek_needs_its_key(mock, monkeypatch):
     with pytest.raises(ProviderError, match="DEEPSEEK_API_KEY"):
         collect(get_provider("deepseek:deepseek-flash", Config()))
     assert seen == []
+
+
+def test_groq_stream(mock, monkeypatch):
+    seen = mock(
+        lambda r: sse(
+            [
+                {"choices": [{"delta": {"role": "assistant", "content": "click 1 "}}]},
+                {"choices": [{"delta": {"content": "2\n"}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}], "x_groq": {"id": "req_1"}},
+            ]
+        )
+    )
+    p = get_provider("groq:qwen/qwen3.8-27b", cfg_with(monkeypatch, GROQ_API_KEY="q"))
+    assert p.name == "groq:qwen/qwen3.8-27b"
+    assert "".join(collect(p)) == "click 1 2\n"
+    assert p.timing.cut is None
+    assert str(seen[0].url) == "https://api.groq.com/openai/v1/chat/completions"
+    assert seen[0].headers["authorization"] == "Bearer q"
+    body = json.loads(seen[0].content)
+    assert body["max_completion_tokens"] == 50
+    assert "max_tokens" not in body and "stream_options" not in body
+    parts = body["messages"][-1]["content"]
+    assert parts[0]["image_url"]["url"] == FRAME.data_url()
+    # Which images to leave out is the planner's to say, in its text.
+    assert p.max_images == 3 and len(p.payload(MSGS, [FRAME] * 5, 9)["messages"][-1]["content"]) == 6
+    assert body["reasoning_effort"] == "none"  # thinking would use up the reply
+    assert "reasoning_effort" not in get_provider("groq:openai/gpt-oss-20b", Config()).payload(MSGS, [], 9)
+    assert parts[-1] == {"type": "text", "text": "do it"}
+
+
+@pytest.mark.parametrize(
+    "spec, env", [("groq:qwen/qwen3.8-27b", "GROQ_API_KEY"), ("mistral:mistral-small-latest", "MISTRAL_API_KEY")]
+)
+def test_groq_and_mistral_need_their_key(mock, monkeypatch, spec, env):
+    seen = mock(lambda r: sse([]))
+    monkeypatch.delenv(env, raising=False)
+    with pytest.raises(ProviderError, match=env):
+        collect(get_provider(spec, Config()))
+    assert seen == []
+
+
+def test_mistral_stream(mock, monkeypatch):
+    think = {"type": "thinking", "thinking": [{"type": "text", "text": "click 9 9\n"}]}
+    seen = mock(
+        lambda r: sse(
+            [
+                {"choices": [{"delta": {"role": "assistant", "content": ""}, "finish_reason": None}], "usage": None},
+                # A model that reasons: chunks first, then plain text.
+                {"choices": [{"delta": {"content": [think]}, "finish_reason": None}]},
+                {"choices": [{"delta": {"content": [think, {"type": "text", "text": "click 1 "}]}}]},
+                {
+                    "choices": [{"delta": {"content": "2\n"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 19, "completion_tokens": 7, "total_tokens": 26},
+                },
+            ]
+        )
+    )
+    p = get_provider("mistral:mistral-small-latest", cfg_with(monkeypatch, MISTRAL_API_KEY="m"))
+    assert p.name == "mistral:mistral-small-latest"
+    assert collect(p) == ["click 1 ", "2\n"]  # its reasoning never reaches the command parser
+    assert (p.timing.input_tokens, p.timing.output_tokens, p.timing.cut) == (19, 7, None)
+    assert str(seen[0].url) == "https://api.mistral.ai/v1/chat/completions"
+    assert seen[0].headers["authorization"] == "Bearer m"
+    body = json.loads(seen[0].content)
+    # Mistral refuses a request with a field it does not know.
+    assert set(body) == {"model", "messages", "stream", "max_tokens", "temperature", "reasoning_effort"}
+    assert body["reasoning_effort"] == "none" and body["max_tokens"] == 50
+    assert body["messages"][-1]["content"][0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+@pytest.mark.parametrize("vendor", ["groq", "mistral"])
+def test_groq_and_mistral_answer_decisions(mock, monkeypatch, vendor):
+    reply = '{"answers": [{"name": "step_done", "type": "predicate", "probability": 0.8}]}'
+    seen = mock(lambda r: sse([{"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]}]))
+    cfg = cfg_with(monkeypatch, **{f"{vendor.upper()}_API_KEY": "k"})
+    decider = get_decider(f"structured:{DEFAULT_PING_MODELS[vendor]}", cfg)
+    answers = asyncio.run(decider.decide([step_done()], text="t", images=[FRAME]))
+    assert answers[0].probability == 0.8
+    body = json.loads(seen[0].content)
+    assert body["reasoning_effort"] == "none" and "stream_options" not in body
+    # Room to think and still answer, as in the Rust brain.
+    assert body["max_completion_tokens" if vendor == "groq" else "max_tokens"] == 4000
+
+
+def test_a_model_that_reasons_has_room_to_answer():
+    assert Config().max_tokens == BrainConfig().max_tokens == 4000
+
+
+def test_only_text_chunks_are_the_answer():
+    chunks = [{"type": "thinking", "text": "click 9 9\n"}, {"type": "text", "text": "click 1 2\n"}, {"text": "x"}, 7]
+    assert delta_text(chunks) == "click 1 2\n"
+    assert delta_text(None) == delta_text(7) == ""
+
+
+def test_mistral_asks_again_without_an_effort_the_model_refuses(mock, monkeypatch):
+    refused = {"object": "error", "message": "reasoning_effort none is not supported", "code": "3051"}
+    busy = {"object": "error", "message": "Rate limit exceeded", "type": "rate_limited", "code": "1300"}
+    replies = [
+        httpx.Response(400, json=refused),
+        httpx.Response(400, json=refused),  # not the effort's fault: the next turn tries it again
+        httpx.Response(400, json=refused),
+        httpx.Response(429, json=busy),  # nobody knows whose fault: again
+        httpx.Response(422, json={"detail": [{"loc": ["body", "reasoning_effort"], "msg": "Input should be 'low'"}]}),
+        sse([{"choices": [{"delta": {"content": "done\n"}, "finish_reason": "stop"}]}]),
+        sse([{"choices": [{"delta": {"content": "done\n"}, "finish_reason": "stop"}]}]),
+    ]
+    seen = mock(lambda r: replies.pop(0))
+    p = get_provider("mistral:mistral-small-latest", cfg_with(monkeypatch, MISTRAL_API_KEY="m"))
+    with pytest.raises(ProviderError, match="3051"):
+        collect(p)
+    with pytest.raises(ProviderError, match="1300"):
+        collect(p)
+    assert collect(p) == ["done\n"] and collect(p) == ["done\n"]
+    sent = [json.loads(r.content).get("reasoning_effort") for r in seen]
+    assert sent == ["none", None, "none", None, "none", None, None]
+
+
+@pytest.mark.parametrize(
+    "status, body, says, again",
+    [
+        (
+            429,
+            {"object": "error", "message": "Rate limit exceeded", "type": "rate_limited", "code": "1300"},
+            "1300",
+            True,
+        ),
+        (401, {"detail": "Invalid API Key"}, "Invalid API Key", False),
+        (
+            422,
+            {
+                "detail": [
+                    {
+                        "type": "extra_forbidden",
+                        "loc": ["body", "store"],
+                        "msg": "Extra inputs are not permitted",
+                        "input": "text of the screen",
+                    }
+                ]
+            },
+            ": body.store: Extra inputs are not permitted",
+            False,
+        ),
+        (
+            422,
+            {
+                "object": "error",
+                "message": {"detail": [{"loc": ["body", "store"], "msg": "no", "input": "text of the screen"}]},
+            },
+            ": body.store: no",
+            False,
+        ),
+    ],
+)
+def test_mistral_errors_say_what_is_wrong(mock, monkeypatch, status, body, says, again):
+    mock(lambda r: httpx.Response(status, json=body))
+    p = get_provider("mistral:mistral-small-latest", cfg_with(monkeypatch, MISTRAL_API_KEY="m"))
+    with pytest.raises(ProviderError) as e:
+        collect(p)
+    assert str(e.value).endswith(says) or says in str(e.value)
+    assert "detail" not in str(e.value) and "text of the screen" not in str(e.value)
+    assert transient_error(e.value) is again
 
 
 def test_http_error_is_sanitized(mock, monkeypatch):
