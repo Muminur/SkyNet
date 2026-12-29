@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
 use serde_json::{Value, json};
-use skynet_client_core::protocol::ConfirmRequest;
-use skynet_linux::ask::tty::ask_on;
+use skynet_client_core::protocol::{ConfirmRequest, Mode};
+use skynet_linux::ask::tty::Asker;
 use tungstenite::Message;
 
 /// The end of the question's last line: from here on an answer counts.
@@ -41,6 +41,11 @@ fn request(countdown_s: f64) -> ConfirmRequest {
         countdown_s,
         reason: Some("target is button \"Send\"".into()),
     }
+}
+
+/// One question of a run in Background with an app of its own.
+fn ask_on(input: BorrowedFd, out: &mut dyn Write, r: &ConfirmRequest, stop: &mut dyn FnMut() -> bool) -> bool {
+    Asker::new(Mode::Background, true).ask_on(input, out, r, stop)
 }
 
 /// What the program has written so far.
@@ -97,6 +102,7 @@ fn only_a_typed_yes_with_enter_lets_the_step_run() {
     for keys in [&b"yes\n"[..], b"Y\n"] {
         let (yes, screen) = ask_with(keys, 60.0);
         assert!(yes, "{screen}");
+        assert!(screen.contains("yes: sent"), "{screen}");
         assert!(screen.contains("  | press #1 (button \"Send\")\n") && screen.contains("Type yes and Enter within "), "{screen}");
     }
     // The last two: the end of input (Ctrl+D) after a "yes" without Enter, and alone.
@@ -195,6 +201,45 @@ fn a_terminal_that_fails_is_a_no() {
     assert!(!ask_on(program.as_fd(), &mut Broken, &request(60.0), &mut || false));
 }
 
+#[test]
+fn after_two_questions_without_an_answer_no_more_are_put() {
+    let (person, program) = terminal();
+    let mut asker = Asker::new(Mode::Background, true);
+    let nobody = "nobody answers";
+    let late = |asker: &mut Asker| {
+        let mut screen = Screen::default();
+        assert!(!asker.ask_on(program.as_fd(), &mut screen, &request(0.7), &mut || false));
+        screen.text()
+    };
+    assert!(!late(&mut asker).contains(nobody));
+    // An answer, though a no, begins the count again.
+    let mut screen = Screen::default();
+    let typed = type_after(&screen, person, b"no\n");
+    assert!(!asker.ask_on(program.as_fd(), &mut screen, &request(60.0), &mut || false));
+    let person = typed.join().unwrap();
+    assert!(!late(&mut asker).contains(nobody));
+    let second = late(&mut asker);
+    assert!(second.contains(PROMPT) && second.contains(nobody), "{second}");
+    let began = Instant::now();
+    assert_eq!(late(&mut asker), "", "said once");
+    assert!(began.elapsed() < Duration::from_millis(500), "at once");
+    drop(person);
+}
+
+#[test]
+fn a_step_that_cannot_run_is_refused_without_a_question() {
+    let (_person, program) = terminal();
+    let mut screen = Screen::default();
+    let mut r = request(60.0);
+    r.summary = "click 640 315 (button \"Send\")".into();
+    let began = Instant::now();
+    assert!(!ask_on(program.as_fd(), &mut screen, &r, &mut || false));
+    assert!(began.elapsed() < Duration::from_millis(500), "at once");
+    let said = screen.text();
+    assert!(said.contains("refused without a question") && said.contains("acts on elements only"), "{said}");
+    assert!(!said.contains(PROMPT), "{said}");
+}
+
 /// A late answer must not be left for the shell: `yes` is a command.
 #[test]
 fn a_half_typed_answer_is_not_left_in_the_terminal() {
@@ -211,7 +256,7 @@ fn a_half_typed_answer_is_not_left_in_the_terminal() {
 
 /// A brain that asks about one step of the first request. Its address, and
 /// the client's answer; the task then ends.
-fn asking_brain() -> (String, Receiver<bool>) {
+fn asking_brain(countdown_s: u32) -> (String, Receiver<bool>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
     let (tx, rx) = channel();
@@ -226,11 +271,12 @@ fn asking_brain() -> (String, Receiver<bool>) {
             let v: Value = serde_json::from_str(&text).unwrap();
             if v["type"] == "input.text.append" {
                 let asked = json!({"confirm_id": "k", "cmd_id": "c_1", "summary": "press #1 (button \"Send\")",
-                    "countdown_s": 60, "reason": "target is button \"Send\""});
+                    "countdown_s": countdown_s, "reason": "target is button \"Send\""});
                 ws.send(event("confirm.request", asked)).unwrap();
             } else if v["type"] == "confirm.reply" {
                 assert_eq!(v["data"]["confirm_id"], "k");
                 let _ = tx.send(v["data"]["approved"] == true);
+                ws.send(event("say", json!({"text": SAID.strip_prefix("say: ")}))).unwrap();
                 ws.send(event("task.updated", json!({"task_id": 1, "state": "done", "title": "test"}))).unwrap();
             }
         }
@@ -239,39 +285,76 @@ fn asking_brain() -> (String, Receiver<bool>) {
 }
 
 const CLIENT: &str = env!("CARGO_BIN_EXE_skynet-linux");
-const REPLY: Duration = Duration::from_secs(25);
+/// A sentence of the model that would clear the screen and forge a question.
+const SAID: &str = "say: a\u{1b}[2Jb\n[confirm] c";
 
-fn flags(url: &str) -> [&str; 7] {
-    ["--fake", "--brain", url, "--text", "send it", "--seconds", "20"]
+fn flags(url: &str) -> Vec<String> {
+    let flags = ["--fake", "--brain", url, "--text", "send it", "--mode", "background", "--private", "App", "--seconds", "20"];
+    flags.map(String::from).to_vec()
 }
 
-/// The client as a shell starts it: `setsid --ctty` makes the terminal its
-/// own, with the client in the foreground.
-fn in_a_terminal(keys: &'static [u8], ahead: &[u8]) -> bool {
-    let (url, reply) = asking_brain();
-    let (mut person, program) = terminal();
-    person.write_all(ahead).unwrap();
-    let mut child = Command::new("setsid")
-        .args(["--ctty", "--wait", CLIENT])
-        .args(flags(&url))
-        .stdin(Stdio::from(program.try_clone().unwrap()))
-        .stdout(Stdio::from(program.try_clone().unwrap()))
-        .stderr(Stdio::from(program))
-        .spawn()
-        .expect("setsid (util-linux)");
-    let screen = Screen::default();
-    let (mut from, mut to) = (person.try_clone().unwrap(), screen.clone());
-    spawn(move || {
-        let mut bytes = [0u8; 1024];
-        while let Ok(n @ 1..) = from.read(&mut bytes) {
-            to.write_all(&bytes[..n]).unwrap();
-        }
-    });
-    let typed = type_after(&screen, person, keys);
-    let approved = reply.recv_timeout(REPLY).unwrap_or_else(|e| panic!("{e}: {}", screen.text()));
-    let _person = typed.join().unwrap();
-    assert!(child.wait().unwrap().success(), "{}", screen.text());
-    assert!(!screen.text().contains("No terminal to ask in"), "{}", screen.text());
+/// A program with a terminal of its own, as a shell starts it: `setsid
+/// --ctty` makes the terminal the program's, with the program in front.
+struct Session {
+    child: std::process::Child,
+    person: File,
+    screen: Screen,
+}
+
+impl Session {
+    /// `stderr`: another terminal for the error output.
+    fn start(program: &str, args: Vec<String>, ahead: &[u8], stderr: Option<OwnedFd>) -> Session {
+        let (mut person, end) = terminal();
+        person.write_all(ahead).unwrap();
+        let child = Command::new("setsid")
+            .args(["--ctty", "--wait", program])
+            .args(args)
+            .stdin(Stdio::from(end.try_clone().unwrap()))
+            .stdout(Stdio::from(end.try_clone().unwrap()))
+            .stderr(Stdio::from(stderr.unwrap_or(end)))
+            .spawn()
+            .expect("setsid (util-linux)");
+        let screen = Screen::default();
+        let (mut from, mut to) = (person.try_clone().unwrap(), screen.clone());
+        spawn(move || {
+            let mut bytes = [0u8; 1024];
+            while let Ok(n @ 1..) = from.read(&mut bytes) {
+                to.write_all(&bytes[..n]).unwrap();
+            }
+        });
+        Session { child, person, screen }
+    }
+
+    /// Types `keys` well after the question has thrown away what came before it.
+    fn answers(&mut self, keys: &[u8]) {
+        self.screen.shows(PROMPT);
+        sleep(Duration::from_millis(300));
+        self.person.write_all(keys).unwrap();
+    }
+
+    fn reply(&self, reply: &Receiver<bool>, within: u64) -> bool {
+        reply.recv_timeout(Duration::from_secs(within)).unwrap_or_else(|e| panic!("{e}: {}", self.screen.text()))
+    }
+
+    fn ends_well(&mut self) {
+        assert!(self.child.wait().unwrap().success(), "{}", self.screen.text());
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn in_a_terminal(keys: &[u8], ahead: &[u8]) -> bool {
+    let (url, reply) = asking_brain(60);
+    let mut s = Session::start(CLIENT, flags(&url), ahead, None);
+    s.answers(keys);
+    let approved = s.reply(&reply, 25);
+    s.ends_well();
+    assert!(!s.screen.text().contains("No terminal to ask in"), "{}", s.screen.text());
     approved
 }
 
@@ -280,6 +363,98 @@ fn the_client_asks_in_its_terminal_and_sends_the_answer() {
     assert!(in_a_terminal(b"yes\n", b""));
     assert!(!in_a_terminal(b"n\n", b""));
     assert!(!in_a_terminal(b"\n", b"yes\nyes\n"), "typed before the question");
+}
+
+/// The client stands still (Ctrl+Z, here SIGSTOP) while the answer is typed,
+/// and goes on after the time is over.
+#[test]
+fn an_answer_read_after_the_time_is_over_is_a_no() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let (url, reply) = asking_brain(3);
+    let mut s = Session::start(CLIENT, flags(&url), b"", None);
+    s.screen.shows(PROMPT);
+    sleep(Duration::from_millis(300));
+    // `setsid` became the client: the process id is the same.
+    let client = Pid::from_child(&s.child);
+    kill_process(client, Signal::STOP).unwrap();
+    s.person.write_all(b"yes\n").unwrap();
+    sleep(Duration::from_secs(4));
+    kill_process(client, Signal::CONT).unwrap();
+    assert!(!s.reply(&reply, 10));
+    s.ends_well();
+    assert!(s.screen.text().contains("no answer in time"), "{}", s.screen.text());
+}
+
+/// A shell that starts the client: what is typed at the question and not read
+/// must not become the shell's next command.
+#[test]
+fn nothing_typed_at_a_question_is_left_for_the_shell() {
+    for (keys, yes) in [(&b"yes\nyes\n"[..], true), (b"no\nyes\n", false)] {
+        let (url, reply) = asking_brain(60);
+        let script = "\"$0\" \"$@\"; echo BACK; IFS= read -r line; echo \"shell got <$line>\"";
+        let mut args = vec!["-c".to_string(), script.into(), CLIENT.into()];
+        args.extend(flags(&url));
+        let mut s = Session::start("bash", args, b"", None);
+        s.answers(keys);
+        assert_eq!(s.reply(&reply, 25), yes);
+        s.screen.shows("BACK");
+        s.person.write_all(b"next\n").unwrap();
+        s.screen.shows("shell got <");
+        s.screen.shows(">");
+        s.ends_well();
+        s.screen.shows("shell got <next>");
+    }
+}
+
+/// Another process takes the terminal's foreground while the question waits.
+#[test]
+fn a_question_ends_when_the_client_loses_the_foreground() {
+    let (url, reply) = asking_brain(60);
+    let go = std::env::temp_dir().join(format!("skynet-ask-{}", std::process::id()));
+    let _ = std::fs::remove_file(&go);
+    // With `set -m` each command has a process group of its own.
+    let script = r#"set -m
+(trap '' TTOU; exec python3 -c 'import os, sys, time
+while not os.path.exists(sys.argv[1]): time.sleep(0.02)
+os.tcsetpgrp(0, os.getpgrp())
+time.sleep(3)' "$1") &
+shift
+"$0" "$@""#;
+    let mut args = vec!["-c".to_string(), script.into(), CLIENT.into(), go.to_str().unwrap().into()];
+    args.extend(flags(&url));
+    let s = Session::start("bash", args, b"", None);
+    s.screen.shows(PROMPT);
+    std::fs::write(&go, "").unwrap();
+    let approved = s.reply(&reply, 10);
+    let _ = std::fs::remove_file(&go);
+    assert!(!approved);
+    s.screen.shows("stopped: refused");
+}
+
+#[test]
+fn the_question_needs_one_terminal_for_keys_and_words() {
+    // The words would go to another terminal than the one that takes the keys.
+    let (url, reply) = asking_brain(60);
+    let (_other, stderr) = terminal();
+    let mut s = Session::start(CLIENT, flags(&url), b"", Some(stderr));
+    assert!(!s.reply(&reply, 10), "a question would wait 30 s");
+    s.ends_well();
+}
+
+/// The model's sentences: cleaned on a terminal, byte for byte in a pipe.
+#[test]
+fn what_the_model_says_cannot_steer_the_terminal() {
+    let (url, _reply) = asking_brain(60);
+    let out = Command::new(CLIENT).args(flags(&url)).stdin(Stdio::null()).output().unwrap();
+    assert!(String::from_utf8(out.stdout).unwrap().contains(SAID));
+
+    let (url, _reply) = asking_brain(60);
+    let mut s = Session::start(CLIENT, flags(&url), b"", None);
+    s.answers(b"no\n");
+    s.ends_well();
+    s.screen.shows("say: a?[2Jb");
+    s.screen.shows("  | [confirm] c");
+    assert!(!s.screen.text().contains('\u{1b}'), "{:?}", s.screen.text());
 }
 
 #[test]
@@ -293,7 +468,7 @@ fn a_pipe_is_never_asked() {
     to.write_all(b"yes\n").unwrap();
     let (_screen, stderr) = terminal();
     for (stdin, stderr) in [(Stdio::from(from), Stdio::from(stderr)), (Stdio::from(program), Stdio::from(same))] {
-        let (url, reply) = asking_brain();
+        let (url, reply) = asking_brain(60);
         let mut child = Command::new(CLIENT).args(flags(&url)).stdin(stdin).stdout(Stdio::null()).stderr(stderr).spawn().unwrap();
         assert!(!reply.recv_timeout(Duration::from_secs(10)).expect("an answer at once"));
         assert!(child.wait().unwrap().success());

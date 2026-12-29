@@ -288,7 +288,7 @@ fn a_yes_runs_the_line_and_a_no_refuses_it() {
 
     let script = repo().join(".scratch").join(format!("ask-script-{}.txt", std::process::id()));
     std::fs::create_dir_all(script.parent().unwrap()).unwrap();
-    std::fs::write(&script, "click 640 315\n---\nclick 640 315\n---\ndone \"finished\"\n").unwrap();
+    std::fs::write(&script, "press #1\n---\npress #1\n---\ndone \"finished\"\n").unwrap();
     let started = brain_with("fake:script", Some(&script));
     let Some(b) = started else { return };
     let (backends, h) = fakes::backends(Some(FAKE_TARGET));
@@ -316,7 +316,8 @@ fn a_yes_runs_the_line_and_a_no_refuses_it() {
     assert_eq!(asked.len(), 2, "{ran:?} {asked:?} {out:?}");
     assert!(asked[0].0.contains("button \"Send\""), "{asked:?}");
     assert!(asked[0].1.as_deref().is_some_and(|why| why.contains("Send")), "{asked:?}");
-    let clicks = h.posted.borrow().iter().filter(|(_, e)| format!("{e:?}").contains("Down")).count();
-    assert_eq!(clicks, 1, "the yes ran once, the no never: {:?} {out:?}", h.posted.borrow());
+    assert_eq!(h.acted.borrow().len(), 1, "the yes ran once, the no never: {:?} {out:?}", h.acted.borrow());
+    assert_eq!(h.acted.borrow()[0].0, "Send");
+    assert!(h.posted.borrow().is_empty(), "no pointer, no keys");
     assert_eq!(out.iter().filter(|l| l.contains("ok=true")).count(), 1, "{out:?}");
 }

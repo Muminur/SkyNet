@@ -78,9 +78,19 @@ fails are a no. Nothing is asked, and the step is refused, unless standard
 input and the error output are the same terminal and the client is in its
 foreground. The step's words come from the model and the app: they stand on
 lines that begin with `  | `, characters that move the cursor or cannot be seen
-become `?`, and more than 200 characters are cut, with a note. The text a step
-would type is not shown, since it may be a password. A waiting question does not
-use up `--seconds`.
+become `?`, and more than 600 characters are cut, with a note. The text of a
+`type #N` is shown, since it is often the danger itself. It is not when the
+field's name or the brain's reason speaks of a password, a code, a card, a key
+or another credential: then the question says so, with the length of the text
+and whether a line break is in it. (The Rust brain sends dots instead of the
+text; the Python brain in the AppImage sends the text.)
+
+A step that Background mode on Linux cannot run anyway (a click at a position,
+`press` with keys, `type` without an element, `open`, anything that takes the
+focus) is refused at once, with the reason and without a question. After two
+questions in a row without an answer every further one is refused, too. A
+waiting question does not use up `--seconds`. On a terminal the run's own output
+(`say:` lines and results) is cleaned the same way; a pipe gets it as it is.
 
 While a task runs the client looks at the screen every 250 ms and right after
 each command: 50 ms after it, then every 80 ms until two looks are the same, for

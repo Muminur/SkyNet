@@ -52,6 +52,8 @@ pub mod pw;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
+use std::io::IsTerminal;
+
 use skynet_client_core::backend::Backends;
 use skynet_client_core::fakes;
 use skynet_client_core::privacy::TargetBinding;
@@ -126,8 +128,10 @@ pub fn main() -> i32 {
             return 2;
         }
     };
-    let print = |line: String| println!("{line}");
-    let confirmer = ask::usable().then(ask::confirmer);
+    // On a terminal the model's sentences may not steer it; a pipe gets every byte.
+    let terminal = std::io::stdout().is_terminal();
+    let print = |line: String| println!("{}", if terminal { ask::output_line(&line) } else { line });
+    let confirmer = ask::usable().then(|| ask::confirmer(a.mode, a.private.is_some()));
     if a.text.is_some() && confirmer.is_none() {
         eprintln!("No terminal to ask in: a step that needs your yes is refused.");
     }
@@ -139,7 +143,8 @@ pub fn main() -> i32 {
         run_real(&a, confirmer, print)
     };
     ask::finish();
-    runner::exit_code(result)
+    let errors = std::io::stderr().is_terminal();
+    runner::exit_code(result.map_err(|e| if errors { ask::output_line(&e) } else { e }))
 }
 
 /// The Linux backends for this session.
