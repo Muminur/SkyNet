@@ -13,7 +13,29 @@ real-desktop tests of the final code did when they were started again (every
 start stopped at a locked desktop, so none of those starts ran them), and the
 last section lists what has not been confirmed on a real PC. "The final
 code" there means the code of 2026-12-20: it has changed since, and no
-run of the real-desktop tests on the later code is on record.
+run of the real-desktop tests on the later code is on record for a person's PC.
+GitHub's machine runs them for every pull request (next section). The steps for
+a person are in [`owner-checks.md`](owner-checks.md).
+
+## The real-desktop tests on GitHub's machine
+
+The check "Rust on Windows" of every pull request runs on a Windows Server 2022
+machine with a real, unlocked desktop and one monitor. The gated tests run there
+for real, one that would skip fails, and a red check stops the merge. In the run of
+2026-12-29 on commit 2ab21d9 all of these passed:
+
+| Tests | Passed | What they use |
+|---|---|---|
+| `e2e_background.rs` | 39 | the project's own test window, once with the real `skynet-brain.exe` |
+| `e2e_windows.rs` (with Drive's drag, scroll and held keys, and Esc twice through the hooks) | 6 | the test window |
+| `capture_windows.rs` | 8 | the test window and real captures of the screen |
+| `brain_platform.rs` | 1 | the Python brain |
+
+Since pull request 87 `e2e_background` also checks a password field in a page of
+its own in Microsoft Edge and in a WPF window of its own (`tests/real_apps`).
+
+What this does not show: Windows 10 or 11, display scaling, several monitors, a
+person's apps, accounts, microphone and hand on the mouse.
 
 ## The 0.2.0 setup on Windows 11 (recorded 2026-12-21 and 2026-12-22)
 
@@ -437,19 +459,13 @@ Where a test or an earlier build covers part of an item, that is said.
   lines, about a page, for the 69.) The foreground window and the pointer were
   the same before and after. No other app was tried, no sideways scroll, and
   no scroll in Drive.
-- **The final tree's gated tests (`e2e_background.rs`).** Started 12 times
+- **The gated tests (`e2e_background.rs`) on a person's PC.** They run on
+  GitHub's machine (second section). On a real PC they were started 12 times
   (twice on the evening of 2026-12-19, once on 2026-12-20 at about 02:00, and
   nine times on 2026-12-20 on the final code): every time 22 of 23 stopped on
-  a locked desktop (above), so no full run on the final code is on record. No
-  run on a desktop is on record in any form for
-  `a_tab_in_typed_text_that_reaches_the_password_field_stops_the_line_there`
-  and `a_line_confirmed_for_a_password_field_is_refused_at_a_plain_field`.
-  Not confirmed since the focus check changed (the wait after UI Automation element
-  actions, the budget of 8 s plus 200 ms for each later part of a typed
-  text, at most 20 s): the other 20, including `type #N`, the unknown-focus
-  and hung-UI-Automation tests and the real brain's question before typing
-  into the password field. The fixture is the only target any of them ever
-  had.
+  a locked desktop (above), so no full run of the later code on a real PC is on
+  record. `clients/scripts/desktop-checks.ps1` makes one and writes the table for
+  this page.
 - **The brain's 7-second wait for a focus answer.** When a client that offers
   `focus.kind` does not answer within 7 s, the brain treats the focus as
   unknown and asks. That path has no test.

@@ -400,9 +400,9 @@ HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `s
 | `skynet_observe` | Latest screen frame plus mode and tasks |
 | `skynet_run_task` | Start a task; returns a task id |
 | `skynet_task_status`, `skynet_tasks` | Follow one task or list them |
-| `skynet_elements` | What is in the app you chose in SkyNet, as numbered lines (`#3 button "Save" @120,40`): the same list the model gets, without password fields. No app chosen, no list |
-| `skynet_act` | Send command lines, through the safety gate. With the `table` that `skynet_elements` gave, `press #3` runs only while those numbers still hold; else nothing is sent |
-| `skynet_wait` | Wait up to 50 seconds until a task ends or SkyNet asks you something ("Waiting for you"). The other program is told that you are asked; only you can answer, in SkyNet |
+| `skynet_elements` | (after version 0.3.1) What is in the app you chose in SkyNet, as numbered lines (`#3 button "Save" @120,40`): the same list the model gets, without password fields. No app chosen, no list |
+| `skynet_act` | Send command lines, through the safety gate. With the `table` that `skynet_elements` gave (after version 0.3.1), lines such as `press #3` are sent only if those numbers still hold when the call begins; else nothing is sent. That is checked once, not again before each line of the call |
+| `skynet_wait` | (after version 0.3.1) Wait up to 50 seconds until a task ends or SkyNet asks you something ("Waiting for you"). The other program is told that you are asked; only you can answer, in SkyNet |
 | `skynet_decide` | Ask the decision model typed questions about the frame |
 | `skynet_point` | Hand one pointer step to the optional pointer lane |
 | `skynet_stop` | Stop the planner and cancel pending commands, at once even while another call still runs. Live stays on, but should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet) |
@@ -467,7 +467,8 @@ Windows is the main platform. The other two are previews, built and checked on G
   To restore a backup, put it back while SkyNet is closed: it is read normally
   at the next start. If the copy also holds something else, older or newer,
   that is merged, and what you cleared stays gone. Clearing on one of two Macs
-  that sync the file does not clear the other: do it on both. If SkyNet had not
+  that sync the file does not clear the other: do it on both, or the other Mac
+  brings back what you cleared once SkyNet has started again here. If SkyNet had not
   been able to read the file before you cleared it, only the dates tell: everything up to the clear
   counts as cleared, and if the file was missing then and cannot be read when it
   comes back, it is deleted unread, unless SkyNet has saved something new in
@@ -517,7 +518,7 @@ The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET
 - [x] Native Windows tray app in Rust: popover, first-run setup, settings, history, memory and app notes, light and dark
 - [x] The whole brain in Rust (`skynet-brain`): planner and providers, safety gate, decision models, memory, voice, Live, MCP, CLI
 - [x] One per-user setup, released as `SkyNet-Setup.exe`: no admin rights, no Python
-- [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC (an earlier build); Background and the password-field checks were re-run on Windows 11 against the project's own test window, on an earlier stage of the code only. The 0.2.0 setup was installed on a Windows 11 PC by 2026-12-21, where the app started and its windows were looked through, and a newer build on 2026-12-22. The author has also run 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished (2026-12-22). The real-desktop tests were last started on 2026-12-20, nine times, and stopped at a locked desktop each time. See [`docs/windows-verification.md`](docs/windows-verification.md)
+- [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC (an earlier build); Background and the password-field checks were re-run on Windows 11 against the project's own test window, on an earlier stage of the code only. The real-desktop tests now run on GitHub's Windows Server 2022 machine for every pull request, against the project's own test windows and test page; on a real PC they were last started on 2026-12-20, nine times, and stopped at a locked desktop each time. The 0.2.0 setup was installed on a Windows 11 PC by 2026-12-21, where the app started and its windows were looked through, and a newer build on 2026-12-22. The author has also run 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished (2026-12-22). See [`docs/windows-verification.md`](docs/windows-verification.md)
 - [x] Esc twice and Stop, checked on a real PC (an earlier build)
 - [x] On-device speech (Parakeet) and spoken replies with Windows voices
 - [x] Drive mode behind a consent dialog
@@ -528,14 +529,19 @@ The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET
 - [x] The app reconnects to its brain by itself
 - [x] Preview downloads for macOS (DMG, unsigned) and Linux (AppImage), built and checked on GitHub's machines
 
+- [x] More providers: `mistral:` in both brains, and `groq:` on macOS and Linux too (tested with stand-ins only)
+- [x] More MCP tools: `skynet_elements` and `skynet_wait` (tested with a scripted app, a stand-in for yours)
+
 **Next**
 
-- [ ] The new code in 0.3.0 and 0.3.1 run on a real Windows desktop with real apps, a real microphone and real providers
-- [ ] The macOS and Linux previews run on a real Mac and a real Linux desktop
-- [ ] Drive mode and several monitors checked on a real desk (tested with fakes today)
-- [ ] Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in UWP apps and in other browsers and apps than the test's own page in Microsoft Edge and its own WPF window (both checked on GitHub's Windows machine only), checked on a real PC (see the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
-- [ ] Code-signed Windows setup, signed and notarized macOS app, and a public update key, so signed updates install in one click
-- [ ] `mistral:` tried with a real Mistral account, then offered in setup
+Most of what is left needs a person at a real desk. [`docs/owner-checks.md`](docs/owner-checks.md) lists it step by step, the quick checks first: anybody can help.
+
+- [ ] The new code since 0.3.0 run on a real Windows desktop with real apps, a real microphone and real providers ([checklist](docs/owner-checks.md#windows-quick-5-minutes-each))
+- [ ] The macOS and Linux previews run on a [real Mac](docs/owner-checks.md#a-mac-about-30-minutes) and a [real Linux desktop](docs/owner-checks.md#a-linux-desktop-about-30-minutes)
+- [ ] Drive mode and several monitors checked on a [real desk](docs/owner-checks.md#windows-with-one-of-your-apps-about-10-minutes-each) (today: fakes, and on GitHub's machine the project's own test window on one monitor)
+- [ ] Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in UWP apps and in other browsers and apps than the test's own page in Microsoft Edge and its own WPF window (both checked on GitHub's Windows machine only), checked on a real PC ([checklist](docs/owner-checks.md#with-an-account-at-a-provider-about-15-minutes-each), and the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
+- [ ] Code-signed Windows setup, signed and notarized macOS app, and a public update key, so signed updates install in one click. Prepared: the tool that makes the update key and signs a release with it, and the places in the build where the Windows files get their signature (tried with a test certificate). To do by the owner: the key and the certificates ([checklist](docs/owner-checks.md#only-the-owner-of-the-repository-about-60-minutes-each-once))
+- [ ] `mistral:` tried with a real Mistral account, then offered in setup ([checklist](docs/owner-checks.md#with-an-account-at-a-provider-about-15-minutes-each))
 
 ## 🤝 Contributing
 
