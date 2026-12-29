@@ -208,6 +208,18 @@ class WireGate(SafetyGate):
         return await super().finalize(cmd, v)
 
 
+STALE_TABLE = (
+    "stale_target: this is not the newest table of the app's elements, so its numbers may mean something else "
+    "now; nothing was sent. Call skynet_elements again"
+)
+
+
+def names_element(line):
+    """Whether a line is about an element by its number (`press #3`)."""
+    words = line.split(None, 2)
+    return len(words) > 1 and words[1][:1] == "#" and "0" <= words[1][1:2] <= "9"
+
+
 class DryRunOnly(ValueError):
     """A scripted (fake:) planner asked to act outside dry-run."""
 
@@ -691,14 +703,27 @@ class SessionBrain(Brain):
         target = f"\nThe Live model names the target: {', '.join(named)}" if named else ""
         return f"Task: {one_line(self.about.task)}{target}\nRecent: {'; '.join(recent)}"
 
-    async def raw(self, lines, about=None):
-        """`about`: what the gate is to know of a Live call (live.LiveAct)."""
+    async def raw(self, lines, about=None, table_id=None):
+        """`about`: what the gate is to know of a Live call (live.LiveAct).
+        `table_id`: the table the `#N` in `lines` were read from; if it is not
+        the newest, nothing is sent."""
         self.about = about
         frame = (about and about.frame) or self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
         table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
+        old = False
+        if table_id is not None:
+            # The client reads the elements after it sent the picture: until
+            # they are here, nobody knows whether the numbers still hold.
+            seen = frame.seq, frame.width, frame.height
+            table = await self.elements.wait_for(*seen) if self.elements else None
+            old = table is None or table.frame_seq < frame.seq or table_id != self.executor.s.element_table_id(table)
+        if old and any(names_element(line) for line in lines):
+            raise ValueError(STALE_TABLE)
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+        if old and any(isinstance(c, Command) and "el" in c.args for c in commands):
+            raise ValueError(STALE_TABLE)
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
         self.task = about.task if about else "Direct commands"

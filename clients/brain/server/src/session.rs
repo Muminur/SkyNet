@@ -8,13 +8,13 @@
 //! through one channel back to the connection thread, in order.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use skynet_lines::elements::ElementStore;
+use skynet_lines::elements::{ElementStore, ElementTable, MAX_ELEMENTS};
 use skynet_protocol::brain::{ClientEvent, Incoming, Point, encode_brain};
 use skynet_protocol::{FocusKind, ev};
 use serde_json::{Map, Value, json};
@@ -296,13 +296,17 @@ impl State {
         resolve_platform(self.platform.as_deref()).to_string()
     }
 
+    fn task_state(&self, id: i64) -> Option<String> {
+        let t = self.tasks.get(id)?;
+        Some(if self.stopped.contains(&id) { "stopped".into() } else { t.status.clone() })
+    }
+
     fn describe(&self, id: i64) -> Option<Value> {
         let t = self.tasks.get(id)?;
-        let state = if self.stopped.contains(&id) { "stopped".to_string() } else { t.status.clone() };
         Some(json!({
             "task_id": t.id,
             "title": t.title,
-            "state": state,
+            "state": self.task_state(id)?,
             "notes": self.tasks.notes(id),
             "origin": if self.user_tasks.contains(&id) { "user" } else { "model" },
         }))
@@ -409,6 +413,29 @@ pub struct Session {
     closed: Arc<AtomicBool>,
     /// The `decide` calls that wait for a model: a stop ends them.
     asks: Mutex<Vec<Arc<AtomicBool>>>,
+    /// The `wait` calls on their way, each on a thread of its own.
+    waits: AtomicUsize,
+}
+
+/// The longest a `wait` call takes (seconds), and how many may wait at a time.
+pub const WAIT_MOST_S: u64 = 50;
+const MAX_WAITS: usize = 8;
+const UNKNOWN_TASK: &str = "unknown task: not started in this app session";
+
+/// One of the [`MAX_WAITS`] places; dropping it lets go.
+struct WaitPlace<'a>(&'a AtomicUsize);
+
+impl<'a> WaitPlace<'a> {
+    fn take(waits: &'a AtomicUsize) -> Option<WaitPlace<'a>> {
+        waits.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_WAITS).then_some(n + 1)).ok()?;
+        Some(WaitPlace(waits))
+    }
+}
+
+impl Drop for WaitPlace<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The acting turn a Live batch holds; dropping it lets go.
@@ -445,6 +472,7 @@ impl Session {
             frame_guard: Mutex::new(None),
             closed: closed.clone(),
             asks: Mutex::new(vec![]),
+            waits: AtomicUsize::new(0),
             cfg: Config { session_closed: Some(closed), ..cfg },
             clock: SessionClock::new(),
             hub,
@@ -1634,9 +1662,12 @@ impl Session {
                 st.tasks.done(cur);
             }
             st.stopping = false;
+            // At once: a `wait` that sees the task stopped tells this label.
+            if notify {
+                self.label_in(&mut st, "Paused");
+            }
         }
         if notify {
-            self.label("Paused");
             self.publish_tasks();
         }
     }
@@ -1649,8 +1680,8 @@ impl Session {
 
     // ------------------------------------------------------------ control (MCP)
 
-    /// One control operation (`Session.call`): observe, tasks, task_status,
-    /// set_mode, stop, run_task, act, decide. Err is the message the caller sees.
+    /// One control operation (`Session.call`): observe, elements, tasks,
+    /// task_status, wait, set_mode, stop, run_task, act, decide. Err is the message the caller sees.
     pub fn call(self: &Arc<Self>, op: &str, args: &Map<String, Value>) -> Result<Value, String> {
         let text = |e: EventError| event_error_text(&e);
         let str_arg = |k: &str| -> Result<Option<String>, String> {
@@ -1678,8 +1709,10 @@ impl Session {
                 let id = args.get("id").and_then(Value::as_i64).ok_or("invalid id")?;
                 // Ids are unique per brain: an unknown one is from an earlier
                 // app session (or none at all), never another task.
-                self.describe(id).ok_or_else(|| "unknown task: not started in this app session".to_string())
+                self.describe(id).ok_or_else(|| UNKNOWN_TASK.to_string())
             }
+            "elements" => self.control_elements(),
+            "wait" => self.control_wait(args),
             "set_mode" => {
                 let mode = str_arg("mode")?.ok_or("invalid mode")?;
                 let mut st = self.lock();
@@ -1715,7 +1748,8 @@ impl Session {
                     .iter()
                     .map(|l| l.as_str().map(str::to_string).ok_or("invalid lines"))
                     .collect::<Result<_, _>>()?;
-                self.control_act(lines).map(|out| json!(out))
+                let table = str_arg("table")?;
+                self.control_act(lines, table).map(|out| json!(out))
             }
             "decide" => {
                 let qs = args.get("questions").and_then(Value::as_array).ok_or("invalid questions")?;
@@ -1762,9 +1796,78 @@ impl Session {
         }
     }
 
+    /// The client's table for `frame`, waiting (bounded) for one read at or
+    /// after it when the newest is older (`ElementStore.wait_for`).
+    pub fn element_table(&self, frame: &Frame, cancel: Option<&AtomicBool>) -> Result<Option<ElementTable>, Cancelled> {
+        let (seq, w, h) = (frame.seq as i64, frame.width as i64, frame.height as i64);
+        self.wait_until(cancel, Duration::from_millis(300), |st| {
+            let t = st.elements.latest.as_ref()?;
+            (t.frame_seq >= seq || st.elements.received == 0).then_some(())
+        })?;
+        Ok(self.lock().elements.for_frame(w, h).cloned())
+    }
+
+    /// The client counts its tables from the start each time it connects:
+    /// with this session's id, no other session's table has the same name.
+    pub fn element_table_id(&self, table: &ElementTable) -> String {
+        format!("{}@{}", table.table, &self.id[2..10])
+    }
+
+    /// Control `elements`: what the planner would be told of the chosen app
+    /// now, and no more.
+    fn control_elements(&self) -> Result<Value, String> {
+        if self.lock().target_app.is_none() {
+            return Err("no app is chosen in SkyNet: only a chosen app's elements are listed".into());
+        }
+        if self.guard_tripped() {
+            return Err("the frame guard tripped: this session shows no more of the app".into());
+        }
+        let frame = self.wait_first(None).ok().flatten().ok_or("no screen frame")?;
+        let table = self
+            .element_table(&frame, None)
+            .ok()
+            .flatten()
+            .ok_or("the app's elements have not been read yet: try again, or use the picture")?;
+        Ok(json!({"table": self.element_table_id(&table), "lines": table.lines("pixels", MAX_ELEMENTS),
+                  "truncated": table.truncated}))
+    }
+
+    /// Control `wait`: how the task stands once it is no longer active, the
+    /// user is asked something, or the time is up. It only looks: the answer
+    /// to a question is the user's.
+    fn control_wait(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        let id = args.get("task").and_then(Value::as_i64).ok_or("invalid task")?;
+        let seconds = match args.get("seconds") {
+            None | Some(Value::Null) => WAIT_MOST_S,
+            Some(v) => v
+                .as_u64()
+                .filter(|s| (1..=WAIT_MOST_S).contains(s))
+                .ok_or_else(|| format!("seconds must be 1 to {WAIT_MOST_S}"))?,
+        };
+        let _place =
+            WaitPlace::take(&self.waits).ok_or_else(|| format!("too many calls wait already (at most {MAX_WAITS})"))?;
+        let stands = |st: &State| -> Result<Value, String> {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err("the app went away".into());
+            }
+            let said = st.task_state(id).ok_or(UNKNOWN_TASK)?;
+            // Its plan still runs, or a stop has yet to say that it is
+            // stopped, whatever the model called it.
+            let runs = st.current == Some(id) && (st.stopping || st.job_running());
+            Ok(json!({"state": if runs { "active" } else { &said }, "label": st.status}))
+        };
+        let caller = crate::cancel::current();
+        let told = self.wait_until(caller.as_deref(), Duration::from_secs(seconds), |st| match stands(st) {
+            Ok(v) if v["state"] == "active" && v["label"] != "Waiting for you" => None,
+            told => Some(told),
+        });
+        told.map_err(|_| crate::cancel::STOPPED.to_string())?.unwrap_or_else(|| stands(&self.lock()))
+    }
+
     /// Control `act`: the lines through the gate as the session's job, so a
-    /// stop cancels them; the caller waits for the results.
-    fn control_act(self: &Arc<Self>, lines: Vec<String>) -> Result<Vec<String>, String> {
+    /// stop cancels them; the caller waits for the results. `table`: the one
+    /// the `#N` in them were read from.
+    fn control_act(self: &Arc<Self>, lines: Vec<String>, table: Option<String>) -> Result<Vec<String>, String> {
         self.demo_acts(None).map_err(|e| event_error_text(&e))?;
         let (tx, rx) = std::sync::mpsc::channel();
         {
@@ -1785,7 +1888,7 @@ impl Session {
                         me.fresh(Some(&c)).map_err(|_| "interrupted".to_string())?;
                         let mut b = planner::Brain::new(me.clone(), None, decider, c.clone());
                         let lock = b.acting().map_err(|e| e.message())?;
-                        let r = b.raw(&lines);
+                        let r = b.raw_from(&lines, table.as_deref());
                         drop(lock);
                         r
                     })();
@@ -2263,6 +2366,28 @@ mod tests {
         s.create(create).unwrap();
         assert_eq!(s.lock().owner, owner);
         (s, rx)
+    }
+
+    /// A stop on its way has taken the job but not yet said that the task is
+    /// stopped: a wait does not call it done meanwhile, as the model did.
+    #[test]
+    fn a_task_being_stopped_is_not_over_yet() {
+        let (s, _rx) = session("fake:x", None, false);
+        {
+            let mut st = s.lock();
+            st.tasks.add(1, "tidy up", true);
+            st.tasks.done(1);
+            (st.current, st.stopping) = (Some(1), true);
+        }
+        let args = json!({"task": 1, "seconds": 5});
+        let waiting = {
+            let (s, args) = (s.clone(), args.as_object().unwrap().clone());
+            std::thread::spawn(move || s.call("wait", &args))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        s.stop(true);
+        assert_eq!(waiting.join().unwrap(), Ok(json!({"state": "stopped", "label": "Paused"})));
     }
 
     /// A stop between the first look and the start of an instant command.

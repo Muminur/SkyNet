@@ -44,6 +44,11 @@ from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
 
+UNKNOWN_TASK = "unknown task: not started in this app session"
+# The longest a `wait` call takes, and how many may wait at a time.
+WAIT_MOST_S = 50
+MAX_WAITS = 8
+
 HEADER = struct.Struct(">BdI")
 ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
@@ -299,6 +304,8 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        self.closed = False
+        self.waits = 0  # `wait` calls on their way
         self.asks = set()  # `decide` calls that wait for a model: a stop ends them
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
@@ -1695,6 +1702,7 @@ class Session:
             await asyncio.gather(*self.live_tasks, return_exceptions=True)
 
     async def close(self):
+        self.closed = True
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
@@ -1710,6 +1718,56 @@ class Session:
             self._queue.clear()  # what still waited for a stop starts nothing any more
             if self._worker is not None:
                 await asyncio.wait({self._worker})
+
+    def element_table_id(self, table):
+        """The client counts its tables from the start each time it connects:
+        with this session's id, no other session's table has the same name."""
+        return f"{table.table}@{self.id[2:10]}"
+
+    async def _elements(self):
+        """What the planner would be told of the chosen app now, and no more."""
+        if not self.target_app or self.local:
+            raise ValueError("no app is chosen in SkyNet: only a chosen app's elements are listed")
+        if self.guard_tripped():
+            raise ValueError("the frame guard tripped: this session shows no more of the app")
+        if not await self.ring.wait_first():
+            raise ValueError("no screen frame")
+        f = self.ring.newest()
+        table = await self.elements.wait_for(f.seq, f.width, f.height)
+        if table is None:
+            raise ValueError("the app's elements have not been read yet: try again, or use the picture")
+        return dict(table=self.element_table_id(table), lines=table.lines("pixels"), truncated=table.truncated)
+
+    async def _wait(self, key, seconds=None):
+        """How the task stands once it is no longer active, the user is asked
+        something, or the time is up. It only looks: the answer to a question
+        is the user's."""
+        if type(key) is not int:
+            raise ValueError("invalid task")
+        seconds = WAIT_MOST_S if seconds is None else seconds
+        if type(seconds) is not int or not 1 <= seconds <= WAIT_MOST_S:
+            raise ValueError(f"seconds must be 1 to {WAIT_MOST_S}")
+        if self.waits >= MAX_WAITS:
+            raise ValueError(f"too many calls wait already (at most {MAX_WAITS})")
+        self.waits += 1
+        try:
+            end = time.monotonic() + seconds
+            while True:
+                if self.closed:
+                    raise ValueError("the app went away")
+                t = self.tasks.get(key)
+                if t is None:
+                    raise ValueError(UNKNOWN_TASK)
+                state = "stopped" if t.id in self.stopped else t.status
+                if self.current == t.id and (self.stopping or self.job is not None and not self.job.done()):
+                    # Its plan still runs, or a stop has yet to say that it is
+                    # stopped, whatever the model called it.
+                    state = "active"
+                if state != "active" or self.status == "Waiting for you" or time.monotonic() >= end:
+                    return dict(state=state, label=self.status)
+                await asyncio.sleep(0.05)
+        finally:
+            self.waits -= 1
 
     async def call(self, op, **args):
         if self.local and op == "run_task":
@@ -1751,8 +1809,12 @@ class Session:
                 if t is None:
                     # Ids are unique per brain, so this is an id from an
                     # earlier app session (or none at all): never another task.
-                    raise ValueError("unknown task: not started in this app session")
+                    raise ValueError(UNKNOWN_TASK)
                 return self.describe(t)
+            case "elements":
+                return await self._elements()
+            case "wait":
+                return await self._wait(args.get("task"), args.get("seconds"))
             case "set_mode":
                 self.idle()
                 self.validate_mode(args["mode"])
@@ -1775,12 +1837,15 @@ class Session:
                             raise
                 return await self.start(**args, user=False)  # an MCP client, not the user
             case "act":
+                table = args.get("table")
+                if table is not None and not isinstance(table, str):
+                    raise ValueError("invalid table")
                 self.idle()
                 self.validate_mode(self.mode)
 
                 async def act():
                     await self.fresh()
-                    return await self.brain().raw(args["lines"])
+                    return await self.brain().raw(args["lines"], table_id=table)
 
                 self.job = asyncio.create_task(act())
                 try:

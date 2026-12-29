@@ -373,6 +373,15 @@ fn target(cmd: &Command, frame: &Frame) -> Option<Value> {
     }))
 }
 
+const STALE_TABLE: &str = "stale_target: this is not the newest table of the app's elements, so its numbers may mean \
+                           something else now; nothing was sent. Call skynet_elements again";
+
+/// Whether a line is about an element by its number (`press #3`).
+fn names_element(line: &str) -> bool {
+    let at = line.split_whitespace().nth(1).and_then(|w| w.strip_prefix('#'));
+    at.is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// How a planned task ended (`RunResult`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunResult {
@@ -2363,13 +2372,7 @@ impl Brain {
         if !self.elements_on {
             return Ok(None);
         }
-        let (seq, w, h) = (frame.seq as i64, frame.width as i64, frame.height as i64);
-        let got = self.s.wait_until(self.cancel(), Duration::from_millis(300), |st| {
-            let t = st.elements.latest.as_ref()?;
-            (t.frame_seq >= seq || st.elements.received == 0).then_some(())
-        })?;
-        let _ = got;
-        Ok(self.s.lock().elements.for_frame(w, h).cloned())
+        self.s.element_table(frame, self.cancel())
     }
 
     /// Start this turn's needs_replan watch (live modes, not Guide).
@@ -3317,38 +3320,63 @@ impl Brain {
     /// Direct lines (instant commands, Insert): each through the gate and the
     /// client, stopping at the first refusal.
     pub fn raw(&mut self, lines: &[String]) -> Result<Vec<String>, String> {
-        self.raw_with(lines, None, None)
+        self.raw_with(lines, None, None, None)
+    }
+
+    /// `raw` for lines whose `#N` were read from the table `id`
+    /// (`Session::element_table_id`): if it is not the newest, nothing is sent.
+    pub fn raw_from(&mut self, lines: &[String], id: Option<&str>) -> Result<Vec<String>, String> {
+        self.raw_with(lines, None, None, id)
     }
 
     /// `raw` for lines planned on `seen` (their points are its pixels); None: the newest frame.
     pub fn raw_on(&mut self, lines: &[String], seen: Option<Frame>) -> Result<Vec<String>, String> {
-        self.raw_with(lines, seen, None)
+        self.raw_with(lines, seen, None, None)
     }
 
     /// `raw` for Live's lines: `about` is what the gate is to know of them, and
     /// the frame their points are from.
     pub fn raw_about(&mut self, lines: &[String], about: Option<LiveAct>) -> Result<Vec<String>, String> {
         let seen = about.as_ref().and_then(|a| a.frame.clone());
-        self.raw_with(lines, seen, about)
+        self.raw_with(lines, seen, about, None)
     }
 
-    fn raw_with(&mut self, lines: &[String], seen: Option<Frame>, about: Option<LiveAct>) -> Result<Vec<String>, String> {
+    fn raw_with(
+        &mut self,
+        lines: &[String],
+        seen: Option<Frame>,
+        about: Option<LiveAct>,
+        table_id: Option<&str>,
+    ) -> Result<Vec<String>, String> {
         self.about = about;
         let frame = seen.or_else(|| self.s.lock().ring.newest().cloned()).ok_or("need a frame and at least one command")?;
         if lines.is_empty() {
             return Err("need a frame and at least one command".into());
         }
-        let table = self.s.lock().elements.for_frame(frame.width as i64, frame.height as i64).cloned();
+        let table = match table_id {
+            None => self.s.lock().elements.for_frame(frame.width as i64, frame.height as i64).cloned(),
+            Some(_) => self.element_table(&frame).map_err(|_| "interrupted")?,
+        };
+        // The client reads the elements after it sent the picture: until they
+        // are here, nobody knows whether the numbers still hold.
+        let holds = |t: &ElementTable, id: &str| t.frame_seq >= frame.seq as i64 && self.s.element_table_id(t) == id;
+        let old = table_id.is_some_and(|id| !table.as_ref().is_some_and(|t| holds(t, id)));
         let elements = table.as_ref().map(|t| Elements {
             table: Value::String(t.table.clone()),
             items: t.elements.iter().map(|(n, el)| (*n, Value::Object(el.clone()))).collect(),
         });
+        if old && lines.iter().any(|l| names_element(l)) {
+            return Err(STALE_TABLE.into());
+        }
         let mut cmds = vec![];
         for (i, line) in lines.iter().enumerate() {
             match parse_line(line, Some(frame.width as i64), Some(frame.height as i64), i as i64, elements.as_ref(), cfg!(windows)) {
                 Some(Parsed::Command(c)) if !line.contains('\n') && !line.contains('\r') => cmds.push(c),
                 _ => return Err("invalid command batch".into()),
             }
+        }
+        if old && cmds.iter().any(|c| command_element(c).is_some()) {
+            return Err(STALE_TABLE.into());
         }
         self.task = self.about.as_ref().map_or("Direct commands".into(), |a| a.task.clone());
         self.direct = true;
