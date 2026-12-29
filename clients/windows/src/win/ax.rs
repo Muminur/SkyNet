@@ -71,7 +71,8 @@ const MAX_DEPTH: usize = 40;
 /// may take. An element line reads and then acts, and a read for a frame may
 /// be in progress before it: all three stay inside the brain's 30 s wait.
 const TREE_DEADLINE: Duration = Duration::from_secs(8);
-const ACT_DEADLINE: Duration = Duration::from_secs(5);
+/// (`type #N` searches its field twice, before and after it reads the text.)
+const ACT_DEADLINE: Duration = Duration::from_secs(8);
 
 /// No field is searched for a password field once a read has taken this long.
 /// A search walks about what the request for the tree just did at most, so one
@@ -507,13 +508,10 @@ impl Reader {
     }
 
     /// The check that let a value be read (`look`), once more after the read.
-    /// An edit with nothing inside (`bare`) answers for itself, in one call.
-    /// Any other field can have given the text of one inside it, so all of the
-    /// check is made again; when it is too late for that, the value is held back.
-    fn check_again(&self, e: &IUIAutomationElement, look: Look, bare: bool) -> (Look, Option<bool>) {
-        if bare {
-            return (look, self.own_password(e));
-        }
+    /// All of it: the field can have given the text of one inside it, and the
+    /// tree that was read may lack that one ([`uia::look`]). When it is too
+    /// late for that, the value is held back.
+    fn check_again(&self, e: &IUIAutomationElement, look: Look) -> (Look, Option<bool>) {
         let until = if look == Look::Alone { STEP_UNTIL } else { SEARCH_UNTIL };
         let late = (self.now)() - self.began >= until;
         self.check(e, if late { Look::Withhold } else { look })
@@ -641,7 +639,7 @@ impl Reader {
                 Self::run_for(&mut self.after_read, &out.automation_id);
                 if look != Look::Withhold {
                     read = uia::kept_value(read, || {
-                        let (now, live) = self.check_again(e, look, inside == 0 && !combo_box);
+                        let (now, live) = self.check_again(e, look);
                         look = now;
                         live
                     });
@@ -1406,6 +1404,22 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn a_password_field_that_appears_inside_an_empty_field_during_its_read_is_seen() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let (into, moved) = (window.control(PLAIN_ID).0 as isize, window.control(PASSWORD_ID).0 as isize);
+        reader.after_read = Some(("1", Box::new(move || {
+            // SAFETY: both are windows of the test's own process.
+            unsafe { SetParent(probe::hwnd(moved), Some(probe::hwnd(into))) }.unwrap();
+        })));
+        window.read(&mut reader);
+        assert!(reader.after_read.is_none(), "it ran");
+        let field = window.stored(&reader, PLAIN_ID).1;
+        assert!(reader.asked.contains(&field.handle), "it was read");
+        assert!(field.is_password && field.value.is_none(), "it counts as one");
+    }
+
     /// The same for what is inside the field: it says of itself that it is no
     /// password field all the time.
     #[test]
@@ -1464,7 +1478,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_second_check_costs_one_question_for_each_value_read() {
+    fn the_second_check_costs_no_more_than_the_first() {
         const MORE: usize = 40;
         let window = TestWindow::open();
         let larger = TestWindow::start(None, MORE);
@@ -1475,8 +1489,8 @@ pub(super) mod tests {
         };
         let (few, many) = (cost(&window), cost(&larger));
         assert_eq!(many.0 - few.0, MORE, "each value is read once");
-        assert_eq!(many.1 - few.1, MORE, "each field is searched once");
-        assert_eq!(many.2 - few.2, 2 * MORE, "asked for itself before and after");
+        assert_eq!(many.1 - few.1, 2 * MORE, "each field is searched before and after");
+        assert_eq!(many.2 - few.2, 2 * MORE, "and asked for itself");
     }
 
     /// A field over the limit is listed without its text. One plain field
