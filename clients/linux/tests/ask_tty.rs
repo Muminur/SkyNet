@@ -394,7 +394,7 @@ fn a_run_without_a_limit_says_how_to_stop_and_ctrl_c_does_it() {
     let mut args = flags(&url);
     args.truncate(args.len() - 2); // --seconds 20
     let mut s = Session::start(CLIENT, args, b"", None);
-    s.screen.shows("To stop: Ctrl+C in this terminal. The run lasts until the task ends");
+    s.screen.shows("To stop: Ctrl+C here. The run lasts until the task ends");
     s.answers(b"\x03");
     let began = Instant::now();
     let status = s.child.wait().unwrap();

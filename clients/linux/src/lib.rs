@@ -81,8 +81,8 @@ pub fn disclosure(a: &Args) -> String {
 /// limit of its own. `keys`: the keys that stop it anywhere, if there are any.
 pub fn how_to_stop(a: &Args, keys: Option<&str>) -> String {
     let stop = match keys {
-        Some(keys) => format!("To stop: {keys}, or Ctrl+C in this terminal."),
-        None => "To stop: Ctrl+C in this terminal.".into(),
+        Some(keys) => format!("To stop: {keys}, or Ctrl+C here."),
+        None => "To stop: Ctrl+C here.".into(),
     };
     match (&a.text, a.seconds) {
         (Some(_), None) => format!("{stop} The run lasts until the task ends (--seconds N limits it)."),
@@ -336,9 +336,9 @@ mod tests {
         let full = runner::parse_args(&["--fake".to_string()]).unwrap();
         assert!(disclosure(&full).contains("full screen"));
         let endless = runner::parse_args(&["--text".to_string(), "hi".to_string()]).unwrap();
-        assert_eq!(how_to_stop(&full, None), "To stop: Ctrl+C in this terminal.");
+        assert_eq!(how_to_stop(&full, None), "To stop: Ctrl+C here.");
         let said = how_to_stop(&endless, Some("press Esc twice"));
-        assert!(said.starts_with("To stop: press Esc twice, or Ctrl+C in this terminal. The run lasts until"), "{said}");
+        assert!(said.starts_with("To stop: press Esc twice, or Ctrl+C here. The run lasts until"), "{said}");
         assert_eq!(stop_keys(false), None, "no monitor: no keys are promised");
         let private = runner::parse_args(&["--private".to_string(), "gedit".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of gedit"));

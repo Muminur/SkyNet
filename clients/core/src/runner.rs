@@ -22,7 +22,7 @@ use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, CommandResult, DEFAULT_BRAIN_URL, Mode};
 use crate::safety::ConfirmPolicy;
 use crate::session::{Client, ClientConfig, Confirmer, UserMonitor};
-use crate::transport::{Transport, WsTransport};
+use crate::transport::{NO_ANSWER, Pings, Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -122,7 +122,7 @@ pub enum Kind {
     Stopped,
     /// `--seconds` ran out.
     TimeOver,
-    /// Nothing came from the brain for [`SILENT`].
+    /// The brain hangs: it reads nothing, or answered no ping for [`SILENT`].
     Silent,
 }
 
@@ -141,6 +141,9 @@ impl Failure {
 
 impl From<String> for Failure {
     fn from(why: String) -> Self {
+        if why == NO_ANSWER {
+            return Failure::new(Kind::Silent, "the brain stopped answering");
+        }
         Failure::new(Kind::Error, why)
     }
 }
@@ -254,7 +257,19 @@ pub fn run_asking(
     backends: Backends,
     hooks: RunHooks,
     confirmer: Option<Confirmer>,
+    output: impl FnMut(String),
+) -> Outcome {
+    run_watched(client_name, a, backends, hooks, confirmer, output, Pings { every: Duration::from_secs(30), limit: SILENT })
+}
+
+fn run_watched(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    mut confirmer: Option<Confirmer>,
     mut output: impl FnMut(String),
+    pings: Pings,
 ) -> Outcome {
     // Don't submit a task the client would abandon at once.
     if a.text.is_some() && a.seconds == Some(0) {
@@ -281,11 +296,11 @@ pub fn run_asking(
             name: name.clone(),
         };
     }
-    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+    let t = WsTransport::connect_watched(&a.brain, Duration::from_secs(5), Some(pings))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
     let asked = Rc::new(Asked::default());
-    let (tally, mut confirmer) = (asked.clone(), confirmer);
+    let tally = asked.clone();
     c.set_confirmer(Box::new(move |request, stop| {
         let began = Instant::now();
         let approved = confirmer.as_mut().is_some_and(|ask| ask(request, stop));
@@ -374,8 +389,8 @@ fn ask<T: Transport>(
 
 /// Answer the brain until the task ends. `Ok` when it is done or the user
 /// pressed Esc twice. A failure when the brain stopped the task or did not
-/// take the request (an error and no word of a task), when it says nothing
-/// for [`SILENT`], or when `budget` ran out. Polls take the remaining budget,
+/// take the request (an error and no word of a task), when it hangs
+/// ([`SILENT`]), or when `budget` ran out. Polls take the remaining budget,
 /// so a huge `--seconds` never overflows an `Instant`. When the app of Private
 /// mode exits, the task may have been to close it: the brain gets
 /// [`AFTER_CLOSE`] to say so, and nothing is looked at any more.
@@ -389,8 +404,6 @@ fn wait_for_task<T: Transport>(
     let mut captures = Captures::default();
     // When the app was found to have exited.
     let mut closed: Option<Duration> = None;
-    // When the brain last said something.
-    let mut heard = Duration::ZERO;
     // It took the request: an error then comes with the end of the task.
     let mut taken = false;
     // When its first error came.
@@ -414,7 +427,6 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(Ended::ByPerson); // Esc twice while a batch ran
         }
-        let answered = event.is_some();
         match event {
             Some(BrainEvent::TaskUpdated(t)) => {
                 taken = true;
@@ -440,9 +452,6 @@ fn wait_for_task<T: Transport>(
         }
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
-        if answered {
-            heard = now;
-        }
         if now >= budget {
             break;
         }
@@ -457,10 +466,6 @@ fn wait_for_task<T: Transport>(
             && now.saturating_sub(at) >= TASK_FOLLOWS
         {
             return Err(Failure::new(Kind::Error, format!("the brain did not take the request: {why}")));
-        }
-        if now.saturating_sub(heard) >= SILENT {
-            let why = format!("the brain stopped answering: nothing came from it for {} minutes", SILENT.as_secs() / 60);
-            return Err(Failure::new(Kind::Silent, why));
         }
         if c.results_mark() > done {
             captures.looks.command_ran(now);
@@ -504,8 +509,9 @@ const PUMP: Duration = Duration::from_millis(100);
 /// An error may come just before the word that its task began or stopped. With
 /// no such word after this long there is no task (a missing key, for one).
 const TASK_FOLLOWS: Duration = Duration::from_secs(2);
-/// A brain that says nothing for this long will not end the task any more: its
-/// own limits for one answer of the model are far shorter.
+/// A brain that answers no ping for this long will not end the task any more.
+/// One that answers them is waited for: a slow model on this computer may think
+/// longer than this without a word. Time in which the PC slept hardly counts.
 pub const SILENT: Duration = Duration::from_secs(600);
 /// Captures may fail for this long before the run ends, and this often: a
 /// long command between two looks does not make two failures a lasting one.
@@ -1066,15 +1072,44 @@ mod tests {
         assert_eq!(until_the_end(&mut c, &Asked::default(), 200_000), Ok(Ended::Done));
     }
 
+    /// A brain whose model thinks for longer than the limit answers the pings,
+    /// and its task ends well. One that hangs ends a run without a cap.
     #[test]
     fn a_silent_brain_ends_a_run_without_a_cap() {
-        let (mut c, mut brain, _) = flaky(&[]);
-        task(&mut brain, "active");
-        let (kind, why) = failure(until_the_end(&mut c, &Asked::default(), 20_000));
-        assert_eq!((kind, why.contains("stopped answering"), why.contains("10 minutes")), (Kind::Silent, true, true), "{why}");
-        // The cap still comes first when it is shorter.
-        let short = wait_for_task(&mut c, Duration::from_secs(60), &Asked::default(), ticking(20_000), &mut |_| ());
-        assert_eq!(failure(short), (Kind::TimeOver, TASK_TIMEOUT.into()));
+        for hangs in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("ws://{}{}", listener.local_addr().unwrap(), crate::protocol::SESSION_PATH);
+            let (over, wait) = std::sync::mpsc::channel::<()>();
+            let brain = std::thread::spawn(move || {
+                use tungstenite::Message;
+                let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+                let said = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>, kind: &str, data| {
+                    ws.send(Message::text(encode(kind, Some("s_1"), 1.0, 1, &data))).unwrap()
+                };
+                ws.read().unwrap();
+                said(&mut ws, ev::SESSION_CREATED, json!({"session": "s_1", "brain": "test"}));
+                said(&mut ws, ev::TASK_UPDATED, json!({"task_id": 1, "state": "active", "title": "test"}));
+                ws.get_ref().set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+                let began = Instant::now();
+                while began.elapsed() < Duration::from_secs(if hangs { 2 } else { 6 }) {
+                    let _ = ws.read(); // answers the pings
+                }
+                if !hangs {
+                    said(&mut ws, ev::TASK_UPDATED, json!({"task_id": 1, "state": "done", "title": "test"}));
+                }
+                let _ = wait.recv(); // connected, and reads no more
+            });
+            let a = parse_args(&s(&["--fake", "--brain", &url, "--text", "hi"])).unwrap();
+            let pings = Pings { every: Duration::from_millis(200), limit: Duration::from_secs(3) };
+            let ran = run_watched("test", &a, fakes::backends(None).0, RunHooks::fake(), None, |_| (), pings);
+            drop(over);
+            brain.join().unwrap();
+            if hangs {
+                assert_eq!(failure(ran), (Kind::Silent, "the brain stopped answering".into()));
+            } else {
+                assert_eq!(ran, Ok(Ended::Done));
+            }
+        }
     }
 
     #[test]

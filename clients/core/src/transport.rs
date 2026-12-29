@@ -128,7 +128,7 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const DROPPED_CHECK: Duration = Duration::from_secs(1);
 
 /// Why a connection ends whose brain does not read or does not answer.
-const NO_ANSWER: &str = "the brain does not answer";
+pub(crate) const NO_ANSWER: &str = "the brain does not answer";
 
 /// How a client finds out that its brain hangs while it has nothing to say to
 /// it: a WebSocket ping every `every`, which any brain answers from the

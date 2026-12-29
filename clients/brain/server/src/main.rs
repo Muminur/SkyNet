@@ -227,7 +227,10 @@ fn command(cmd: &str, mut cfg: Config, args: Vec<String>) -> i32 {
                 yes_live: flag("--yes-live"),
                 private: value("--private"),
                 client: value("--client"),
-                seconds: value("--seconds").and_then(|s| s.parse().ok()),
+                seconds: flag("--seconds").then(|| {
+                    // Without a limit the run lasts until the task ends: a mistyped one must not become none.
+                    value("--seconds").and_then(|s| s.parse().ok()).unwrap_or_else(|| fail("seconds must be a number"))
+                }),
             };
             cli::run(cfg, a, &mut std::io::stdin().lock(), &mut out)
         }

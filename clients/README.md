@@ -109,7 +109,7 @@ between a question and its answer. The exit status, shared with
 | 4 | the task stopped at a step that got no yes |
 | 5 | the brain stopped the task for another reason |
 | 6 | `--seconds` ran out |
-| 7 | nothing came from the brain for 10 minutes |
+| 7 | the brain hangs: it takes nothing more, or answered no ping for 10 minutes (a slow model is no reason: the brain answers while it waits) |
 
 Ctrl+C ends the program by its signal, which a shell reports as 130.
 
