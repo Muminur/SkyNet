@@ -55,6 +55,7 @@ SKIPS: dict[str, dict[str, list[str]]] = {
         "POSIX permission bits": [
             "test_app_notes.py::test_the_notes_file_is_owner_only",
             "test_macos_signing.py::test_the_files_are_for_this_user_only",
+            "test_macos_app.py::test_links_inside_the_app_stay",
         ],
         "pseudo-terminals are POSIX": [
             "test_confirm_typeahead.py::test_a_yes_typed_before_the_prompt_opens_does_not_approve",

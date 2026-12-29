@@ -44,11 +44,13 @@ on:
       - "clients/app/installer/**"
       - "clients/linux/packaging/**"
       - "clients/scripts/build-msi.ps1"
+      - "packaging/macos/**"
       - "packaging/windows/**"
       - "scripts/brain-lock*.txt"
       - "scripts/build_dmg.sh"
       - "scripts/check_dmg.sh"
       - "scripts/ci/install-wix.ps1"
+      - "scripts/ci/macos_app.py"
       - "scripts/ci/macos_signing.py"
       - "scripts/ci/msi.ps1"
       - "scripts/ci/release.py"
@@ -197,35 +199,163 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-  # Unsigned, an ad-hoc signature, unless the owner put the six Apple secrets
-  # into the protected environment "release" (CONTRIBUTING.md). Only a run that
-  # publishes a tag enters that environment, so a pull request and a dry run can
-  # not read them, and `env.SIGN` keeps any other secret of these names out too.
-  macos:
-    name: Build and check the macOS DMG
+  # The Mac app in three jobs, each on a machine of its own, so that nothing the
+  # build ran (compilers, the brain's packages) is near the owner's certificate:
+  #   macos-app    builds it; no secrets
+  #   macos        signs and packs it; takes the app as data and starts nothing of it
+  #   macos-check  mounts the DMG and runs what is inside; no secrets
+  # Without the six Apple secrets the same three run with an ad-hoc signature.
+  macos-app:
+    name: Build the macOS app
     needs: plan
     runs-on: macos-26 # Apple silicon
-    timeout-minutes: 120 # Apple's notary may take 30 minutes, twice
-    environment: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) && 'release' || '' }}
+    timeout-minutes: 60
     outputs:
-      team_id: ${{ steps.dmg.outputs.team_id }}
-    env:
-      SIGN: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
 
-      - uses: ./.github/actions/macos-dmg # zizmor: ignore[self-repository]
-        id: dmg
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
-          cert_p12_base64: ${{ env.SIGN == 'true' && secrets.MACOS_CERT_P12_BASE64 || '' }}
-          cert_password: ${{ env.SIGN == 'true' && secrets.MACOS_CERT_PASSWORD || '' }}
-          sign_id: ${{ env.SIGN == 'true' && secrets.MACOS_SIGN_ID || '' }}
-          notary_key_p8_base64: ${{ env.SIGN == 'true' && secrets.MACOS_NOTARY_KEY_P8_BASE64 || '' }}
-          notary_key_id: ${{ env.SIGN == 'true' && secrets.MACOS_NOTARY_KEY_ID || '' }}
-          notary_issuer_id: ${{ env.SIGN == 'true' && secrets.MACOS_NOTARY_ISSUER_ID || '' }}
+          python-version: "3.13"
+
+      - name: Show macOS, Xcode, the SDK and Swift
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --show-sdk-version
+          swift --version
+
+      - name: Build the app with its brain
+        run: scripts/build_dmg.sh --stage
+
+      - name: Pack it for the job that signs
+        id: pack
+        run: python3 scripts/ci/macos_app.py pack build/dmg/stage/SkyNet.app SkyNet.app.tar
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-app
+          path: SkyNet.app.tar
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+
+  # The only job that enters the protected environment "release" (CONTRIBUTING.md),
+  # and only in a run that publishes a tag. A pull request and a dry run cannot
+  # read its secrets, and `env.PUBLISH` keeps any other secret of these names out.
+  macos:
+    name: Sign and pack the macOS DMG
+    needs: [plan, macos-app]
+    runs-on: macos-26 # Apple silicon
+    timeout-minutes: 120 # Apple's notary may take 30 minutes, twice
+    environment: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) && 'release' || '' }}
+    outputs:
+      signature: ${{ steps.sign.outputs.signature }}
+      team_id: ${{ steps.sign.outputs.team_id }}
+      sha256: ${{ steps.name.outputs.sha256 }}
+    env:
+      PUBLISH: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-app
+          path: app-from-build
+
+      - name: Unpack the app, as data
+        env:
+          SHA256: ${{ needs.macos-app.outputs.sha256 }}
+        run: python3 scripts/ci/macos_app.py unpack app-from-build/SkyNet.app.tar build/dmg/stage --sha256 "$SHA256"
+
+      - name: Sign it if there are secrets, and pack the DMG
+        id: sign
+        env:
+          MACOS_CERT_P12_BASE64: ${{ env.PUBLISH == 'true' && secrets.MACOS_CERT_P12_BASE64 || '' }}
+          MACOS_CERT_PASSWORD: ${{ env.PUBLISH == 'true' && secrets.MACOS_CERT_PASSWORD || '' }}
+          MACOS_SIGN_ID: ${{ env.PUBLISH == 'true' && secrets.MACOS_SIGN_ID || '' }}
+          MACOS_NOTARY_KEY_P8_BASE64: ${{ env.PUBLISH == 'true' && secrets.MACOS_NOTARY_KEY_P8_BASE64 || '' }}
+          MACOS_NOTARY_KEY_ID: ${{ env.PUBLISH == 'true' && secrets.MACOS_NOTARY_KEY_ID || '' }}
+          MACOS_NOTARY_ISSUER_ID: ${{ env.PUBLISH == 'true' && secrets.MACOS_NOTARY_ISSUER_ID || '' }}
+        run: python3 scripts/ci/macos_signing.py run -- scripts/build_dmg.sh --finish
+
+      # The step before deletes it itself. Here once more, if it was killed.
+      - name: Delete the signing keychain
+        if: always()
+        run: python3 scripts/ci/macos_signing.py cleanup
+
+      # The name docs/install.sh downloads.
+      - name: Give it its release name and checksum
+        id: name
+        run: |
+          mkdir -p dist/macos
+          cp dist/SkyNet.dmg dist/macos/SkyNet-macOS.dmg
+          cd dist/macos
+          shasum -a 256 SkyNet-macOS.dmg | tee SHA256SUMS.txt
+          echo "sha256=$(cut -d ' ' -f 1 SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: |
+            dist/macos/SkyNet-macOS.dmg
+            dist/macos/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  macos-check:
+    name: Check the macOS DMG
+    needs: [plan, macos]
+    runs-on: macos-26 # Apple silicon
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos
+          path: dist/macos
+
+      # Checks the signature and the versions, and runs the app's own self-test:
+      # its bundled brain, the Demo model, one dry run, no permission.
+      - name: Mount it and run what is inside
+        env:
+          SHA256: ${{ needs.macos.outputs.sha256 }}
+          SKYNET_EXPECT_SIGNATURE: ${{ needs.macos.outputs.signature }}
+          SKYNET_EXPECT_TEAM: ${{ needs.macos.outputs.team_id }}
+        run: |
+          echo "$SHA256  dist/macos/SkyNet-macOS.dmg" | shasum -a 256 --check
+          SKYNET_EXPECT_VERSION=$(python3 scripts/ci/versions.py --print)
+          export SKYNET_EXPECT_VERSION
+          scripts/check_dmg.sh dist/macos/SkyNet-macOS.dmg
+
+      - name: Keep the self-test's output when something failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-logs
+          path: build/dmg/check
+          if-no-files-found: ignore
+          retention-days: 7
 
   linux:
     name: Build and check the Linux AppImage
@@ -245,7 +375,7 @@ jobs:
 
   gather:
     name: Gather all three files and their checksums
-    needs: [plan, setup, macos, linux]
+    needs: [plan, setup, macos, macos-check, linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -274,7 +404,10 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           TEAM_ID: ${{ needs.macos.outputs.team_id }} # empty: not signed
+          DMG_SHA256: ${{ needs.macos.outputs.sha256 }}
         run: |
+          # The one that was signed: the job that ran it afterwards gave nothing back.
+          echo "$DMG_SHA256  parts/macos/SkyNet-macOS.dmg" | sha256sum --check --strict
           published=$(TZ=UTC git show --no-patch --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD)
           python3 scripts/ci/release_files.py gather parts dist --tag "v$VERSION" --published "$published" --team-id "$TEAM_ID"
           cat dist/SHA256SUMS.txt dist/skynet-update.json

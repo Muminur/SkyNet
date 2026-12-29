@@ -197,13 +197,16 @@ def test_gather_is_all_or_nothing(tmp_path, parts, build):
 
 WORKFLOW = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 JOBS = dict(
-    re.findall(r"^  ([a-z]+):\n(.*?)(?=^  (?:#.*\n  )*[a-z]+:\n|\Z)", WORKFLOW.split("\njobs:\n", 1)[1], re.M | re.S)
+    re.findall(r"^  ([a-z-]+):\n(.*?)(?=^  (?:#.*\n  )*[a-z-]+:\n|\Z)", WORKFLOW.split("\njobs:\n", 1)[1], re.M | re.S)
 )
 PUBLISHES = "github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)"
 
 
 def test_release_yml_has_the_jobs_these_tests_read():
-    assert list(JOBS) == ["plan", "setup", "macos", "linux", "gather", "release"]
+    assert list(JOBS) == ["plan", "setup", "macos-app", "macos", "macos-check", "linux", "gather", "release"]
+    assert {
+        re.search(r"^    name: (.+)$", job, re.M).group(1) for job in JOBS.values()
+    } == release_files.update_key.JOBS
 
 
 def test_the_downloads_have_the_names_the_installer_asks_for():
@@ -240,10 +243,11 @@ def test_release_yml_runs_from_the_commit_of_the_run():
 
 def test_release_yml_publishes_all_builds_or_nothing():
     for build in release_files.BUILDS:
-        assert "\n    needs: plan\n" in "\n" + JOBS[build], build
+        first = "macos-app" if build == "macos" else build
+        assert "\n    needs: plan\n" in "\n" + JOBS[first], build
         assert "ref: ${{ needs.plan.outputs.commit }}" in JOBS[build], build
         assert f"          name: {build}\n          path: parts/{build}\n" in JOBS["gather"], build
-    assert "    needs: [plan, setup, macos, linux]\n" in JOBS["gather"]
+    assert "    needs: [plan, setup, macos, macos-check, linux]\n" in JOBS["gather"]
     assert 'python3 scripts/ci/release_files.py gather parts dist --tag "v$VERSION"' in JOBS["gather"]
     assert "    needs: [plan, gather]\n" in JOBS["release"]
     # A status function would run a job although one it needs failed.
@@ -279,42 +283,81 @@ macos_signing = importlib.util.module_from_spec(SIGNING)
 SIGNING.loader.exec_module(macos_signing)
 
 
+def steps_of(job: str) -> list[str]:
+    return re.split(r"\n(?=      - )", JOBS[job].split("    steps:\n", 1)[1])
+
+
 def test_only_a_published_tag_gets_the_signing_secrets():
-    """They are the environment's, and only a run that publishes enters it."""
+    """They are the environment's, and only the job that signs a release enters it."""
     job = JOBS["macos"]
     assert f"\n    environment: ${{{{ ({PUBLISHES}) && 'release' || '' }}}}\n" in job
-    assert f"\n      SIGN: ${{{{ {PUBLISHES} }}}}\n" in job
-    named = re.findall(r"^          (\w+): \$\{\{ env\.SIGN == 'true' && secrets\.(\w+) \|\| '' \}\}$", job, re.M)
-    assert sorted(secret for _, secret in named) == sorted(macos_signing.NAMES)
-    assert all(secret == f"MACOS_{name.upper()}" for name, secret in named)
+    assert f"\n      PUBLISH: ${{{{ {PUBLISHES} }}}}\n" in job
+    named = re.findall(r"^          (\w+): \$\{\{ env\.PUBLISH == 'true' && secrets\.(\w+) \|\| '' \}\}$", job, re.M)
+    assert [name for name, _ in named] == [secret for _, secret in named] == list(macos_signing.NAMES)
+    assert len([s for s in steps_of("macos") if "secrets." in s]) == 1, "one step of it"
     # Nowhere else in the workflows, and no way to hand all of them on.
     texts = {p: p.read_text(encoding="utf-8") for p in (ROOT / ".github").rglob("*.yml")}
     assert sum(len(re.findall(r"\bsecrets\b\s*[.\[]", t)) for t in texts.values()) == len(named) == 6
     assert "toJSON(secrets" not in str(texts) and "secrets: inherit" not in str(texts)
-    assert WORKFLOW.count("environment:") == 1
-    # A pull request reaches none of it, and a tag's plan comes first.
-    assert "pull_request_target" not in WORKFLOW and "    needs: plan\n" in job
+    assert WORKFLOW.count("\n    environment:") == 1 and "pull_request_target" not in WORKFLOW
+
+
+def test_the_job_that_signs_builds_nothing_and_starts_nothing_of_the_app():
+    build, sign, check = (JOBS[name] for name in ("macos-app", "macos", "macos-check"))
+    # Each on a machine of its own, from a fresh checkout of the commit.
+    for job in (build, sign, check):
+        assert "\n    runs-on: macos-26" in job and "ref: ${{ needs.plan.outputs.commit }}" in job
+        assert "actions/cache" not in job
+    runs = re.findall(r"^        run: (.*(?:\n          .*)*)", sign, re.M)
+    assert [run.splitlines()[0] for run in runs] == [
+        'python3 scripts/ci/macos_app.py unpack app-from-build/SkyNet.app.tar build/dmg/stage --sha256 "$SHA256"',
+        "python3 scripts/ci/macos_signing.py run -- scripts/build_dmg.sh --finish",
+        "python3 scripts/ci/macos_signing.py cleanup",
+        "|",
+    ]
+    assert "check_dmg" not in sign and "make " not in sign and "pip" not in sign and "./.github/actions" not in sign
+    used = re.findall(r"uses: ([\w/-]+)@", sign)
+    assert used == ["actions/checkout", "actions/setup-python", "actions/download-artifact", "actions/upload-artifact"]
+    # Before the secrets come: the app the build job made, by its checksum.
+    assert "SHA256: ${{ needs.macos-app.outputs.sha256 }}" in sign
+    assert "sha256: ${{ steps.pack.outputs.sha256 }}" in build
+    assert "scripts/build_dmg.sh --stage\n" in build
+    unpack, signing, clean = (
+        next(i for i, s in enumerate(steps_of("macos")) if x in s) for x in (" unpack ", " run -- ", "cleanup")
+    )
+    assert unpack < signing and clean == signing + 1 and "\n        if: always()\n" in steps_of("macos")[clean]
 
 
 def test_signing_is_all_or_nothing():
-    """The build says what it made, and the check wants exactly that."""
-    steps = (ROOT / ".github/actions/macos-dmg/action.yml").read_text(encoding="utf-8").split("\n    - ")
-    build, clean, check = (
-        next(s for s in steps if t in s) for t in ("--finish\n", "signing.py cleanup", "make dmg-check")
-    )
-    assert "run: python3 scripts/ci/macos_signing.py run -- scripts/build_dmg.sh --finish\n" in build
-    # Compilers and downloaded packages run before the secrets are there.
-    before = steps[steps.index(build) - 1]
-    assert "\n      run: scripts/build_dmg.sh --stage\n" in before and "inputs." not in before
-    for name in macos_signing.NAMES:
-        assert f"{name}: ${{{{ inputs.{name.removeprefix('MACOS_').lower()} }}}}\n" in build, name
-        assert f"  {name.removeprefix('MACOS_').lower()}: {{" in steps[0], name
-        assert not [s for s in steps if name in s and s is not build], "only the build gets it"
-    # The keychain is gone before anything that was built runs, whatever happened.
-    assert steps.index(build) + 1 == steps.index(clean) < steps.index(check)
-    assert "\n      if: always()\n" in clean
-    assert "SKYNET_EXPECT_SIGNATURE: ${{ steps.build.outputs.signature }}\n" in check
-    assert "SKYNET_EXPECT_TEAM: ${{ steps.build.outputs.team_id }}\n" in check and "\n      if:" not in check
+    """The signing job says what it made, and the check wants exactly that."""
+    sign, check, gather = (JOBS[name] for name in ("macos", "macos-check", "gather"))
+    for name in ("signature", "team_id"):
+        assert f"      {name}: ${{{{ steps.sign.outputs.{name} }}}}\n" in sign
+    assert "SKYNET_EXPECT_SIGNATURE: ${{ needs.macos.outputs.signature }}\n" in check
+    assert "SKYNET_EXPECT_TEAM: ${{ needs.macos.outputs.team_id }}\n" in check
+    assert "scripts/check_dmg.sh dist/macos/SkyNet-macOS.dmg\n" in check
+    # The check runs the app. So what is released is what was signed, not what the check has.
+    assert "sha256: ${{ steps.name.outputs.sha256 }}" in sign and "SHA256: ${{ needs.macos.outputs.sha256 }}" in check
+    assert "DMG_SHA256: ${{ needs.macos.outputs.sha256 }}" in gather
+    assert '"$DMG_SHA256  parts/macos/SkyNet-macOS.dmg" | sha256sum --check --strict' in gather
+    assert re.findall(r"name: (macos[\w-]*)\n          path", check) == ["macos", "macos-logs"]
+
+
+UNSIGNED = {"docs/install.sh": "is an unsigned preview", "README.md": "The app is unsigned"}
+
+
+def outdated(team: str) -> list[str]:
+    """The texts for users that are wrong once a team signs the Mac app."""
+    return [f for f, text in UNSIGNED.items() if text in (ROOT / f).read_text(encoding="utf-8")] if team else []
+
+
+def test_the_texts_for_users_say_whether_the_mac_app_is_signed():
+    """Red with the pull request that fills in packaging/macos/team-id: change them
+    there, and let docs/install.sh leave the quarantine flag alone."""
+    assert outdated(macos_signing.expected_team()) == []
+    if not macos_signing.expected_team():
+        assert outdated("TESTTEAM01") == list(UNSIGNED), "this test would find them"
+        assert "xattr -dr com.apple.quarantine" in (ROOT / "docs/install.sh").read_text(encoding="utf-8")
 
 
 def test_the_manifest_names_the_team_that_signed_the_mac_app(tmp_path, parts):
@@ -326,7 +369,7 @@ def test_the_manifest_names_the_team_that_signed_the_mac_app(tmp_path, parts):
         assert update.parse_manifest((dist / MANIFEST).read_bytes()).assets["macos-arm64"].team_id == want
         assert release_files.main(["check", str(dist)]) == 0
     assert "TEAM_ID: ${{ needs.macos.outputs.team_id }}" in JOBS["gather"] and '--team-id "$TEAM_ID"' in JOBS["gather"]
-    assert "      team_id: ${{ steps.dmg.outputs.team_id }}\n" in JOBS["macos"] and "        id: dmg\n" in JOBS["macos"]
+    assert "      team_id: ${{ steps.sign.outputs.team_id }}\n" in JOBS["macos"]
 
 
 # ---------------------------------------------------------------- code signing on Windows
@@ -520,7 +563,7 @@ def test_run_scripts_take_no_text_from_expressions():
 
 def test_both_actions_build_check_then_upload():
     for name, build, check, upload in (
-        ("macos-dmg", " run -- scripts/build_dmg.sh --finish\n", "make dmg-check\n", "SkyNet-macOS.dmg"),
+        ("macos-dmg", "run: make dmg\n", "make dmg-check\n", "SkyNet-macOS.dmg"),
         ("linux-appimage", "run: make appimage-linux\n", "check-appimage.sh\n", "SkyNet-linux-x86_64.AppImage"),
     ):
         text = (ROOT / ".github" / "actions" / name / "action.yml").read_text(encoding="utf-8")
@@ -530,11 +573,10 @@ def test_both_actions_build_check_then_upload():
 
 
 def test_a_macos_build_without_secrets_says_it_is_unsigned():
-    assert "      - uses: ./.github/actions/macos-dmg" in JOBS["macos"]
-    # ci.yml gives it nothing at all.
-    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    after = ci.split("uses: ./.github/actions/macos-dmg", 1)[1].split("\n", 2)[1]
-    assert not after.strip(), "no `with:`"
+    """ci.yml's build, on one machine: it has no secrets and takes none."""
+    action = (ROOT / ".github" / "actions" / "macos-dmg" / "action.yml").read_text(encoding="utf-8")
+    assert "inputs" not in action and "\n        SKYNET_EXPECT_SIGNATURE: adhoc\n" in action
+    assert len(re.findall(r'^        SKYNET_\w+: ""$', action, re.M)) == 5
     check = (ROOT / "scripts" / "check_dmg.sh").read_text(encoding="utf-8")
     assert "UNSIGNED BUILD" in check and "SKYNET_EXPECT_SIGNATURE" in check
     sys.path.insert(0, str(ROOT / "scripts"))

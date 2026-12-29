@@ -50,7 +50,9 @@ WORKFLOW = ".github/workflows/release.yml"
 JOBS = {
     "Check the tag, the versions and the notes",
     "Build and try the setup",
-    "Build and check the macOS DMG",
+    "Build the macOS app",
+    "Sign and pack the macOS DMG",
+    "Check the macOS DMG",
     "Build and check the Linux AppImage",
     "Gather all three files and their checksums",
     "Publish the release",

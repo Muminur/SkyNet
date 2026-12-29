@@ -7,8 +7,9 @@
 #   scripts/build_dmg.sh --stage     only build the app with its brain, unsigned
 #   scripts/build_dmg.sh --finish    only sign, notarize and pack what --stage left
 #
-# In two parts for CI: compilers and the brain's packages run in the first one,
-# which has no credentials; the second one has them and starts nothing it built.
+# In two parts for a release, on two machines: compilers and the brain's packages
+# run in the first one, which has no credentials; the second one has them, takes
+# the app as data and starts nothing of it.
 #
 # The build machine needs what `make app` needs (Command Line Tools with
 # Swift 6, Python 3.11+ to run the helper) plus network for the pinned runtime
@@ -50,7 +51,10 @@ START=$(date +%s)
 command -v swift >/dev/null 2>&1 || fail "Swift is missing on this build machine: xcode-select --install"
 
 pick_python() {
-  for p in "$ROOT/.venv/bin/python" "$(command -v python3.13 || true)" "$(command -v python3.12 || true)" \
+  # --finish takes no Python that a build may have left here.
+  VENV="$ROOT/.venv/bin/python"
+  [ "$PART" != finish ] || VENV=""
+  for p in "$VENV" "$(command -v python3.13 || true)" "$(command -v python3.12 || true)" \
            "$(command -v python3.11 || true)" "$(command -v python3 || true)"; do
     [ -n "$p" ] && [ -x "$p" ] || continue
     if "$p" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
@@ -105,8 +109,19 @@ notarize() (  # file
   IFS='
 '
   set -f
+  SAID="$WORK/notary.json"
+  # It ends with 0 also when Apple refused: only the status says "Accepted".
   # shellcheck disable=SC2086
-  xcrun notarytool submit "$1" $NOTARY_ARGS --wait --timeout 30m
+  xcrun notarytool submit "$1" $NOTARY_ARGS --wait --timeout 30m --output-format json > "$SAID" || true
+  STATUS="$(plutil -extract status raw -o - "$SAID" 2>/dev/null || true)"
+  ID="$(plutil -extract id raw -o - "$SAID" 2>/dev/null || true)"
+  echo "    Apple's notary: ${STATUS:-no answer} (submission ${ID:-unknown})"
+  [ "$STATUS" != Accepted ] || exit 0
+  cat "$SAID" >&2
+  # shellcheck disable=SC2086
+  [ -z "$ID" ] || xcrun notarytool log "$ID" $NOTARY_ARGS >&2 || true
+  echo "error: Apple did not notarize $1" >&2
+  exit 1
 )
 
 if [ "$MODE" = notarize ]; then

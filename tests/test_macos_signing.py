@@ -77,6 +77,9 @@ def mac(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     fake = Security()
     monkeypatch.setattr(tool, "security", fake)
+    # A run that publishes, once packaging/macos/team-id names the team.
+    monkeypatch.setenv("PUBLISH", "true")
+    monkeypatch.setattr(tool, "expected_team", lambda: TEAM)
     # signal.signal() would outlive the test.
     monkeypatch.setattr(tool.signal, "signal", lambda *a: None)
     return fake
@@ -127,11 +130,55 @@ def test_all_six_secrets_sign_and_notarize(tmp_path, mac, secrets):
     assert dmg_brain.plan({k: got[k] for k in READS})["mode"] == "notarize"
 
 
-def test_no_secret_is_an_ad_hoc_build(tmp_path, mac):
+@pytest.mark.parametrize("publish", ["true", "false", None])
+def test_no_secret_is_an_ad_hoc_build(tmp_path, mac, monkeypatch, publish):
+    monkeypatch.setattr(tool, "expected_team", lambda: "" if publish == "true" else TEAM)
+    monkeypatch.delenv("PUBLISH") if publish is None else monkeypatch.setenv("PUBLISH", publish)
     assert build(tmp_path) == 0
     assert [seen(tmp_path)[name] for name in READS] == [""] * 5
     assert (tmp_path / "output").read_text() == "signature=adhoc\nteam_id=\n"
     assert mac.input == []
+
+
+def test_a_release_never_goes_back_to_unsigned_silently(tmp_path, mac, capsys):
+    """The team is in the file, and the secrets are gone."""
+    assert build(tmp_path) == 1
+    said = capsys.readouterr().out
+    assert "would be signed by nobody" in said and f"team-id says {TEAM}" in said
+    assert not (tmp_path / "seen.json").exists() and not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("want", ["", "OTHERTEAM1"])
+def test_only_the_team_in_the_file_signs_a_release(tmp_path, mac, secrets, monkeypatch, capsys, want):
+    monkeypatch.setattr(tool, "expected_team", lambda: want)
+    assert build(tmp_path) == 1
+    said = capsys.readouterr().out
+    assert f"signed by the team {TEAM}" in said and f"says {want or 'nobody'}" in said
+    assert not (tmp_path / "seen.json").exists() and mac.input == []
+
+
+@pytest.mark.parametrize("publish", ["false", "", None])
+def test_the_secrets_are_refused_in_a_run_that_does_not_publish(tmp_path, mac, secrets, monkeypatch, capsys, publish):
+    monkeypatch.delenv("PUBLISH") if publish is None else monkeypatch.setenv("PUBLISH", publish)
+    assert build(tmp_path) == 1
+    assert "only for a run that publishes" in capsys.readouterr().out
+    assert not (tmp_path / "seen.json").exists() and mac.input == []
+
+
+def test_the_team_file_has_one_team_or_none(tmp_path):
+    file = tmp_path / tool.TEAM_FILE
+    file.parent.mkdir(parents=True)
+    for text, team in (("", ""), ("# why\n\n", ""), (f"# why\n{TEAM}\n", TEAM), (f"  {TEAM}  ", TEAM)):
+        file.write_text(text)
+        assert tool.expected_team(tmp_path) == team
+    for text in ("testteam01", "SHORT", f"{TEAM}\nOTHERTEAM1", f"{TEAM} # ours"):
+        file.write_text(text)
+        with pytest.raises(tool.Refused):
+            tool.expected_team(tmp_path)
+    file.unlink()
+    with pytest.raises(OSError):  # gone is not "none yet"
+        tool.expected_team(tmp_path)
+    tool.expected_team(ROOT)  # the real one can be read
 
 
 @pytest.mark.parametrize("missing", tool.NAMES)
@@ -222,6 +269,8 @@ def test_no_secret_is_printed_or_on_a_command_line(tmp_path, monkeypatch, capfd)
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("PUBLISH", "true")
+    monkeypatch.setattr(tool, "expected_team", lambda: TEAM)
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     monkeypatch.setattr(tool.signal, "signal", lambda *a: None)
     monkeypatch.setattr(tool.subprocess, "run", run)
@@ -243,6 +292,11 @@ def test_the_files_are_for_this_user_only(tmp_path, mac, secrets):
 
 # ---------------------------------------------------------------- the real tools
 on_a_mac = pytest.mark.skipif(sys.platform != "darwin", reason="needs macOS security and codesign")
+# They change the list of keychains while they run: never on somebody's own Mac.
+on_githubs_mac = pytest.mark.skipif(
+    sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS") != "true",
+    reason="changes the user's list of keychains: only on GitHub's machines",
+)
 
 
 @pytest.fixture
@@ -250,6 +304,8 @@ def real(tmp_path, monkeypatch):
     """The real `security`, and a certificate with the name of a Developer ID that no Mac trusts."""
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    monkeypatch.setenv("PUBLISH", "true")
+    monkeypatch.setattr(tool, "expected_team", lambda: TEAM)
     monkeypatch.setattr(tool.signal, "signal", lambda *a: None)
     config = tmp_path / "test.cnf"
     config.write_text(
@@ -276,6 +332,7 @@ def identities() -> str:
 
 
 @on_a_mac
+@on_githubs_mac
 def test_on_a_real_mac_the_build_can_sign_and_nothing_is_left(tmp_path, real):
     before = tool.keychains()
     assert before
@@ -292,6 +349,7 @@ def test_on_a_real_mac_the_build_can_sign_and_nothing_is_left(tmp_path, real):
 
 
 @on_a_mac
+@on_githubs_mac
 def test_on_a_real_mac_a_wrong_password_stops_the_build(tmp_path, real, monkeypatch, capsys):
     before = tool.keychains()
     monkeypatch.setenv("MACOS_CERT_PASSWORD", "another")

@@ -70,20 +70,48 @@ else
 fi
 printf '%s\n' "$VERDICT" | sed 's/^/   spctl: /'
 if [ "$EXPECT" = developer-id ]; then
-  # Each on its own: "accepted" alone may only mean that this machine's checks are off.
-  DETAILS="$(codesign -dvv "$APP" 2>&1)"
   has() { printf '%s\n' "$1" | grep -q -E "$2"; }
-  has "$SIGNATURE" "^Authority=Developer ID Application: .* \($SKYNET_EXPECT_TEAM\)\$" || fail "the app is not signed with a Developer ID of $SKYNET_EXPECT_TEAM"
-  has "$DETAILS" "^TeamIdentifier=$SKYNET_EXPECT_TEAM\$" || fail "the app's team is not $SKYNET_EXPECT_TEAM"
-  has "$DETAILS" 'flags=[^ ]*[(,]runtime[,)]' || fail "the app is signed without the hardened runtime"
-  has "$DETAILS" '^Timestamp=' || fail "the app's signature has no secure timestamp"
-  has "$VERDICT" ': accepted$' && has "$VERDICT" '^source=Notarized Developer ID$' || fail "Gatekeeper does not accept the app as notarized"
+  # Gatekeeper's answer for the app or the DMG. Its status is documented; when it
+  # is off it accepts everything and says so, which proves nothing.
+  gatekeeper() { # what, its answer
+    case "$(spctl --status 2>&1 || true)" in
+      "assessments enabled")
+        has "$2" ': accepted$' && has "$2" '^source=Notarized Developer ID$' || fail "Gatekeeper does not accept $1 as notarized" ;;
+      "assessments disabled")
+        has "$2" ': accepted$' && has "$2" '^override=security disabled$' || fail "Gatekeeper is off here, and its answer for $1 is not one we know"
+        echo "   NOT CHECKED: Gatekeeper is off on this machine, so its word on $1 says nothing. Apple's ticket is checked next." ;;
+      *) fail "cannot tell whether Gatekeeper is on" ;;
+    esac
+  }
+  has "$SIGNATURE" "^Authority=Developer ID Application: .* \\($SKYNET_EXPECT_TEAM\\)\$" || fail "the app is not signed with a Developer ID of $SKYNET_EXPECT_TEAM"
+  signed_by_us() { # what, file
+    codesign --verify --strict "$2" || fail "the signature of $1 does not verify"
+    DETAILS="$(codesign -dvv "$2" 2>&1 || true)"
+    has "$DETAILS" "^TeamIdentifier=$SKYNET_EXPECT_TEAM\$" || fail "the team of $1 is not $SKYNET_EXPECT_TEAM"
+    has "$DETAILS" '^Timestamp=' || fail "the signature of $1 has no secure timestamp"
+  }
+  hardened() { has "$DETAILS" 'flags=[^ ]*[(,]runtime[,)]' || fail "$1 is signed without the hardened runtime"; }
+  signed_by_us "the app" "$APP"
+  hardened "the app"
+  # Every program and library inside, also those of the bundled Python: --deep
+  # above does not look everywhere, and says nothing about whose they are.
+  find "$APP" -type f > "$OUT/files"
+  COUNT=0
+  while IFS= read -r f; do
+    KIND="$(file -b "$f")"
+    case "$KIND" in *Mach-O*) ;; *) continue ;; esac
+    COUNT=$((COUNT + 1))
+    signed_by_us "${f#"$APP"/}" "$f"
+    case "$KIND" in *executable*) hardened "${f#"$APP"/}" ;; esac
+  done < "$OUT/files"
+  [ "$COUNT" -gt 1 ] || fail "found $COUNT programs and libraries in the app: there must be more"
+  echo "   $COUNT programs and libraries, each signed by $SKYNET_EXPECT_TEAM with a timestamp"
+  gatekeeper "the app" "$VERDICT"
   xcrun stapler validate "$APP" || fail "the app has no notarization ticket"
-  codesign --verify --strict "$DMG" || fail "the DMG's signature does not verify"
-  has "$(codesign -dvv "$DMG" 2>&1)" "^TeamIdentifier=$SKYNET_EXPECT_TEAM\$" || fail "the DMG's team is not $SKYNET_EXPECT_TEAM"
+  signed_by_us "the DMG" "$DMG"
   VERDICT="$(spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG" 2>&1 || true)"
   printf '%s\n' "$VERDICT" | sed 's/^/   spctl: /'
-  has "$VERDICT" ': accepted$' && has "$VERDICT" '^source=Notarized Developer ID$' || fail "Gatekeeper does not accept the DMG as notarized"
+  gatekeeper "the DMG" "$VERDICT"
   xcrun stapler validate "$DMG" || fail "the DMG has no notarization ticket"
   echo "   Developer ID of $SKYNET_EXPECT_TEAM, hardened runtime, notarized: the app and the DMG"
 fi

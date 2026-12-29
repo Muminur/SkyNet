@@ -166,7 +166,7 @@ jobs:
       - name: Tests of the one-line installer, the DMG scripts and spoken requests, and of the update key
         env:
           SKYNET_REQUIRE_TESTS: "1"
-        run: .venv/bin/python -m pytest -v -p no:cacheprovider tests/test_install_script.py tests/test_dmg_scripts.py tests/test_voice_local.py tests/test_update_key.py tests/test_macos_signing.py
+        run: .venv/bin/python -m pytest -v -p no:cacheprovider tests/test_install_script.py tests/test_dmg_scripts.py tests/test_voice_local.py tests/test_update_key.py tests/test_macos_signing.py tests/test_macos_app.py
 
       - name: Build and check the DMG
         uses: ./.github/actions/macos-dmg # zizmor: ignore[self-repository]

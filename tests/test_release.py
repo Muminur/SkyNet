@@ -398,6 +398,9 @@ def run(monkeypatch, dist, tmp_path):
     root = tmp_path / "root"
     (root / "docs" / "release-notes").mkdir(parents=True)
     (root / "docs" / "release-notes" / f"{TAG}.md").write_text(NOTES)
+    team = root / release.macos_signing.TEAM_FILE
+    team.parent.mkdir(parents=True)
+    team.write_text("# none yet\n")
     monkeypatch.setattr(release, "ROOT", root)
     monkeypatch.setenv("GITHUB_REF", f"refs/tags/{TAG}")
     monkeypatch.setenv("GITHUB_REF_NAME", TAG)
@@ -661,6 +664,21 @@ def test_a_setup_signed_for_a_dry_run_is_never_published(hub, run, dist, capsys)
         assert command() == 1
         assert "signed with the certificate of a dry run" in capsys.readouterr().out
     assert hub.releases == []
+
+
+@pytest.mark.parametrize("file, signed", [("TESTTEAM01", None), ("TESTTEAM01", "OTHERTEAM1"), ("", "TESTTEAM01")])
+def test_a_release_whose_mac_app_another_team_signed_is_never_published(hub, run, dist, capsys, file, signed):
+    """Above all: once a team signs, no release goes back to unsigned."""
+    (release.ROOT / release.macos_signing.TEAM_FILE).write_text(file)
+    raw = files.update_key.manifest(TAG, "2026-12-20T10:00:00Z", dist, signed)
+    (dist / files.MANIFEST).write_bytes(raw)
+    for command in (lambda: release.main(["ready", str(dist)]), run):
+        assert command() == 1
+        said = capsys.readouterr().out
+        assert f"signed by {signed or 'nobody'}" in said and f"team-id says {file or 'nobody'}" in said
+    assert hub.releases == []
+    (release.ROOT / release.macos_signing.TEAM_FILE).write_text(signed or "")
+    assert run() == 0
 
 
 def test_two_releases_for_one_tag_are_refused(hub, run):

@@ -1,5 +1,6 @@
 """Run the build of SkyNet-macOS.dmg with the owner's Apple certificate, if
-release.yml was given one. Stdlib and macOS's own `security` only.
+release.yml was given one. Stdlib and macOS's own `security` only. That job
+builds nothing and starts nothing of the app: it gets it from another job.
 
     python3 scripts/ci/macos_signing.py run -- scripts/build_dmg.sh --finish
     python3 scripts/ci/macos_signing.py cleanup           again, whatever happened
@@ -10,6 +11,8 @@ only while the command runs, and the command gets what scripts/build_dmg.sh
 reads (SKYNET_SIGN_ID, SKYNET_NOTARY_*). None: an ad-hoc signature, as before
 there was a certificate. Some of them: an error that names the missing ones,
 because a release that is only half signed looks signed until somebody opens it.
+In a run that publishes (PUBLISH=true), who signs must also be who
+packaging/macos/team-id says: that team, or nobody while the file names none.
 
 No secret is printed or put on a command line, where every program on the
 machine can read it: `security` gets its commands on its input. The certificate
@@ -18,8 +21,7 @@ the keychain are deleted when the command ends, also when it fails or is
 stopped; the `cleanup` step does it once more in case this program was killed.
 
 Other programs of the same user could read this one's environment while it runs.
-So the command must start nothing that was just built or downloaded: that ran in
-a step before, which has no secrets.
+So the command must start nothing that was built or downloaded.
 """
 
 from __future__ import annotations
@@ -47,6 +49,8 @@ SIGN_ID = re.compile(r"Developer ID Application: [^\"\\\n]+ \(([A-Z0-9]{10})\)")
 # What needs no quoting in a command to `security`, however it reads quotes.
 PASSWORD = re.compile(r"[A-Za-z0-9._+=@%:,/-]+")
 SECURITY = "/usr/bin/security"
+ROOT = Path(__file__).resolve().parents[2]
+TEAM_FILE = "packaging/macos/team-id"
 
 
 class Refused(Exception):
@@ -71,6 +75,30 @@ def keychains() -> list[str]:
 
 def search(paths: list[str]) -> None:
     security("list-keychains -d user -s " + " ".join(f'"{p}"' for p in paths))
+
+
+def expected_team(root: Path = ROOT) -> str:
+    """The Apple team that must sign a release, or "" for none yet."""
+    lines = (root / TEAM_FILE).read_text(encoding="utf-8").splitlines()
+    teams = [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+    if not teams:
+        return ""
+    if len(teams) != 1 or not re.fullmatch(r"[A-Z0-9]{10}", teams[0]):
+        raise Refused(f"{TEAM_FILE} does not have one team id like TEAMID1234")
+    return teams[0]
+
+
+def check_team(team: str) -> None:
+    """`team` signs this build; "" when there are no secrets."""
+    if os.environ.get("PUBLISH") != "true":
+        if team:
+            raise Refused("the signing secrets are only for a run that publishes a release")
+        return
+    if team != (want := expected_team()):
+        raise Refused(
+            f"this release would be signed by {'the team ' + team if team else 'nobody'}, and {TEAM_FILE} "
+            f"says {want or 'nobody'}. Change that file in a pull request, or the secrets."
+        )
 
 
 def given(env: dict[str, str]) -> dict[str, str]:
@@ -98,8 +126,6 @@ def write(path: Path, data: bytes) -> None:
 
 def prepare(values: dict[str, str], work: Path) -> dict[str, str]:
     """The keychain and the notary key in `work`, and what the build reads."""
-    if not SIGN_ID.fullmatch(values["MACOS_SIGN_ID"]):
-        raise Refused("MACOS_SIGN_ID is not like 'Developer ID Application: Name (TEAMID1234)'")
     if not PASSWORD.fullmatch(values["MACOS_CERT_PASSWORD"]):
         raise Refused("MACOS_CERT_PASSWORD may have letters, digits and ._+=@%:,/- only: export the .p12 with another")
     certificate, notary = decoded(values, "MACOS_CERT_P12_BASE64"), decoded(values, "MACOS_NOTARY_KEY_P8_BASE64")
@@ -157,6 +183,11 @@ def output(**values: str) -> None:
 def run(command: list[str]) -> int:
     values = given(dict(os.environ))
     env = {k: v for k, v in os.environ.items() if k not in NAMES}
+    match = SIGN_ID.fullmatch(values.get("MACOS_SIGN_ID", ""))
+    team = match.group(1) if match else ""
+    if values and not team:
+        raise Refused("MACOS_SIGN_ID is not like 'Developer ID Application: Name (TEAMID1234)'")
+    check_team(team)
     if not values:
         print("No macOS signing secrets: an ad-hoc signature, not notarized.", flush=True)
         empty = ("SIGN_ID", "NOTARY_PROFILE", "NOTARY_KEY", "NOTARY_KEY_ID", "NOTARY_ISSUER")
@@ -167,8 +198,7 @@ def run(command: list[str]) -> int:
         raise Refused(f"{work} is there already")
     try:
         env |= prepare(values, work)
-        team = SIGN_ID.fullmatch(values["MACOS_SIGN_ID"])
-        output(signature="developer-id", team_id=team.group(1) if team else "")
+        output(signature="developer-id", team_id=team)
         print("All six macOS signing secrets are set: signing and notarizing.", flush=True)
         return subprocess.run(command, env=env).returncode
     finally:

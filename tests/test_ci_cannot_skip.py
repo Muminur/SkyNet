@@ -190,6 +190,7 @@ def job(name):
                 "tests/test_voice_local.py",
                 "tests/test_update_key.py",
                 "tests/test_macos_signing.py",
+                "tests/test_macos_app.py",
             ],
         ),
         ("linux", ["run: make lint-linux"]),

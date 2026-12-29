@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import macos_signing
 import release_files
 import versions
 
@@ -231,11 +232,24 @@ def complete(release: dict, dist: Path) -> bool:
     return not release["draft"] and len(up) == len(assets) and up == mine
 
 
+def check_team(dist: Path) -> None:
+    """The Mac app is signed by the team in packaging/macos/team-id, or that
+    file names none: no release goes back to unsigned without anybody saying so."""
+    want = macos_signing.expected_team(ROOT)
+    said = release_files.update_key.update.parse_manifest((dist / release_files.MANIFEST).read_bytes())
+    if (got := said.assets["macos-arm64"].team_id or "") != want:
+        raise Refused(
+            f"the macOS app is signed by {got or 'nobody'}, and {macos_signing.TEAM_FILE} says {want or 'nobody'}"
+        )
+
+
 def ready(repo: str, tag: str, dist: Path | None = None) -> dict | None:
     """The tag's release if there is one, or Refused when it can neither take
     the files in dist nor has them already. `plan` has no files yet."""
     if dist and TEST_SIGNER in (dist / SETUP).read_bytes():
         raise Refused(f"{SETUP} is signed with the certificate of a dry run: it may never be published")
+    if dist:
+        check_team(dist)
     found = [r for r in releases(repo) if r["tag_name"] == tag]
     if len(found) > 1:
         raise Refused(f"{tag} has {len(found)} releases or drafts: delete the wrong ones by hand first")

@@ -153,50 +153,74 @@ workflow; any other file that the workflow did not upload does.
 ### Signing the macOS app
 
 This is ready but has never run with a real certificate, because there is none
-yet: the first signed release is its first real test. With the certificate of a
-Developer ID, `release.yml` signs `SkyNet-macOS.dmg` and has Apple notarize it.
-The owner does this once:
+yet: the first signed release is its first real test. `release.yml` makes the
+macOS download in three jobs, each on a machine of its own, with or without a
+certificate:
+
+1. **Build the macOS app**: the compiler and the brain's packages run here. No
+   secrets.
+2. **Sign and pack the macOS DMG**: takes the app as data, checked by its
+   SHA-256 and unpacked by `scripts/ci/macos_app.py`, which refuses anything that
+   could land outside its folder. It builds nothing and starts nothing of the
+   app. Only this job enters the environment `release`, and only in a run that
+   publishes a tag.
+3. **Check the macOS DMG**: mounts it, checks every signature in it and runs the
+   app's self-test. No secrets. What is released is the file of job 2.
+
+The owner sets it up once, in this order:
 
 1. Join the Apple Developer Program. Make a "Developer ID Application"
    certificate and export it with its key as a `.p12`, with a password of
    letters and digits. Make an App Store Connect API key (`.p8`).
-2. In Settings > Environments make the environment **`release`**, or open it if
-   a release has made it already. Add these rules **before** any secret: yourself
-   as a required reviewer, and only tags `v*` under "Deployment branches and tags".
-3. Add these six as secrets **of that environment**. Never as repository
+2. **Before any secret is there:** Settings > Environments > `release` (make it,
+   or open it if a release has made it already):
+   - Required reviewers: the owner. "Prevent self-review" off, or nobody can
+     approve.
+   - "Allow administrators to bypass configured protection rules" off.
+   - Deployment branches and tags: "Selected", with one **tag** rule `v*` and no
+     branch.
+3. Settings > Rules > Rulesets: a tag ruleset for `v*` that restricts creations,
+   with only the owner on its bypass list.
+4. Add these six as secrets **of that environment** only. Never as repository
    secrets: every workflow on every branch could read those.
 
-| Secret | What it is |
-|---|---|
-| `MACOS_CERT_P12_BASE64` | the `.p12`: `base64 -i certificate.p12` |
-| `MACOS_CERT_PASSWORD` | its password |
-| `MACOS_SIGN_ID` | `Developer ID Application: Name (TEAMID1234)`, as `security find-identity` shows it |
-| `MACOS_NOTARY_KEY_P8_BASE64` | the `.p8`: `base64 -i AuthKey_XXXX.p8` |
-| `MACOS_NOTARY_KEY_ID` | its key id |
-| `MACOS_NOTARY_ISSUER_ID` | its issuer id |
+   | Secret | What it is |
+   |---|---|
+   | `MACOS_CERT_P12_BASE64` | the `.p12`: `base64 -i certificate.p12` |
+   | `MACOS_CERT_PASSWORD` | its password |
+   | `MACOS_SIGN_ID` | `Developer ID Application: Name (TEAMID1234)`, as `security find-identity` shows it |
+   | `MACOS_NOTARY_KEY_P8_BASE64` | the `.p8`: `base64 -i AuthKey_XXXX.p8` |
+   | `MACOS_NOTARY_KEY_ID` | its key id |
+   | `MACOS_NOTARY_ISSUER_ID` | its issuer id |
 
-All six: signed and notarized, and the check fails unless both are really so.
-None: unsigned, as before. Some of them: the build fails and names the missing
-ones. Only a run that publishes a tag enters the environment. A pull request
-and a dry run cannot read the secrets, so they always build an unsigned app.
+5. Put the team id into `packaging/macos/team-id` in a pull request. A test then
+   names the texts for users that still say "unsigned"; `docs/install.sh` must
+   also stop removing the quarantine flag.
+
+**At each release** GitHub asks the owner to approve job 2. Look first at the
+tag, at the commit it names, and at what changed under `.github` and `scripts`
+since the last release. Approve only what you released yourself.
+
+All six secrets: signed and notarized, and the check fails unless every program
+and library in the app is signed by that team. None: unsigned. Some: the job
+fails and names the missing ones. In a release the signature must also be what
+`packaging/macos/team-id` says. So once a team is in that file, a release cannot
+go back to unsigned because a secret is gone: that takes a pull request. It
+would also leave people behind, because a signed app installs only updates that
+the same team signed.
 
 `scripts/ci/macos_signing.py` puts the certificate into a keychain that exists
-only while the DMG is built, and deletes it before anything that was built is
-checked. The secrets are never printed and never on a command line, with one
-exception: Apple's `notarytool` takes the key id and the issuer id as arguments.
-They only name the key and are of no use without it. The app is built in a step
-before, without the secrets, and the step that has them starts nothing that was
-built. What this does not prevent: both steps run on the same machine. Code
-that went bad (this repository's own Swift code, or one of the brain's Python
-packages, which are pinned by hash and started once in the first step) could
-stay behind there, wait, and take the certificate. Only a job of its own for the
-signing would prevent that. It is not built; consider it before you add the
-secrets. If a certificate may have been taken, revoke it at Apple.
+only while the DMG is signed and packed. The secrets are never printed and never
+on a command line, with one exception: Apple's `notarytool` takes the key id and
+the issuer id as arguments. They only name the key and are of no use without it.
 
-Once a signed app is out, do not go back to an unsigned one: it accepts only
-updates that the same team signed, and the manifest names that team. The first
-signed release also has to change the words "unsigned" in the README and
-`docs/install.sh`, and the installer must stop removing the quarantine flag.
+**What this does not prevent.** The signature says who signed the app, not that
+the app is good: code that went bad in this repository or in one of the brain's
+packages is signed like the rest. Whoever can change the scripts of job 2 in a
+commit that the owner then tags and approves gets the certificate; so can one of
+the GitHub actions that job uses, which are pinned by commit, and GitHub itself.
+If the account is taken over, or the certificate may have been taken: revoke the
+certificate and the notary key at Apple, not only on GitHub.
 
 ## Rules
 
