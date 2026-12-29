@@ -26,7 +26,7 @@ ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 # The fixture needs PyGObject, which the distribution's Python has.
 FIXTURE_PYTHON=${FIXTURE_PYTHON:-/usr/bin/python3}
 # The longest the desktop and the test may take together, without the build.
-LIMIT_S=180
+LIMIT_S=${LIMIT_S:-180}
 TEST=(cargo test --locked --manifest-path "$ROOT/clients/Cargo.toml" -p skynet-linux --features pipewire --test wayland_e2e)
 
 if [ "$(uname -s)" != "Linux" ]; then
@@ -43,9 +43,16 @@ if [ -z "${SKYNET_WAYLAND_INNER:-}" ]; then
   fi
   # A socket's path may have 107 characters, so not below the checkout.
   RUN=$(mktemp -d /tmp/skynet-wl.XXXXXXXX)
-  remove_folders() {
-    local result=$?
+  finish() {
+    local result=$? log
     trap - EXIT
+    if [ "$result" -ne 0 ]; then
+      for log in "$RUN/log"/*.log; do
+        [ -f "$log" ] || continue
+        printf -- '---- %s (its last lines)\n' "${log##*/}" >&2
+        tail -n 60 "$log" >&2
+      done
+    fi
     # The document portal, which the bus starts, mounts a folder here. It ends
     # with the bus, a moment later.
     for _ in $(seq 30); do
@@ -56,17 +63,18 @@ if [ -z "${SKYNET_WAYLAND_INNER:-}" ]; then
     echo "could not remove $RUN" >&2
     exit "$result"
   }
-  trap remove_folders EXIT
+  trap finish EXIT
   mkdir -m 700 "$RUN/run"
   mkdir "$RUN/config" "$RUN/data" "$RUN/state" "$RUN/cache" "$RUN/log" "$RUN/portals"
-  # `timeout` ends its whole process group: nothing outlives the limit.
+  # `timeout` signals its whole process group, and waits for the inner script
+  # to stop its programs before the folder with their logs goes.
   env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
     SKYNET_WAYLAND_INNER="$RUN" \
     XDG_RUNTIME_DIR="$RUN/run" XDG_CONFIG_HOME="$RUN/config" XDG_DATA_HOME="$RUN/data" \
     XDG_STATE_HOME="$RUN/state" XDG_CACHE_HOME="$RUN/cache" \
     XDG_CURRENT_DESKTOP=skynet-test XDG_SESSION_TYPE=wayland \
     GSETTINGS_BACKEND=memory XDG_DESKTOP_PORTAL_DIR="$RUN/portals" \
-    timeout --kill-after=20 "$LIMIT_S" dbus-run-session -- "$0" "$@"
+    dbus-run-session -- timeout --kill-after=20 "$LIMIT_S" "$0" "$@"
   exit
 fi
 
@@ -83,12 +91,6 @@ cleanup() {
     sleep 0.1
   done
   for p in "${PIDS[@]}"; do kill -KILL "$p" 2>/dev/null || true; done
-  if [ "$result" -ne 0 ]; then
-    for p in "$LOG"/*.log; do
-      printf -- '---- %s (its last lines)\n' "${p##*/}" >&2
-      tail -n 60 "$p" >&2
-    done
-  fi
   exit "$result"
 }
 trap cleanup EXIT
@@ -145,6 +147,17 @@ BACKEND=org.freedesktop.impl.portal.desktop.skynet_test
 printf '[portal]\nDBusName=%s\nInterfaces=org.freedesktop.impl.portal.ScreenCast\nUseIn=skynet-test\n' "$BACKEND" \
   >"$XDG_DESKTOP_PORTAL_DIR/skynet.portal"
 printf '[preferred]\ndefault=skynet\n' >"$XDG_DESKTOP_PORTAL_DIR/portals.conf"
+
+# WirePlumber links the streams. It must leave this machine's sound cards,
+# Bluetooth and cameras alone: the first two files are for 0.4, the last for 0.5.
+mkdir -p "$XDG_CONFIG_HOME"/wireplumber/{main.lua.d,bluetooth.lua.d,wireplumber.conf.d}
+printf '%s_monitor.enabled = false\n' alsa v4l2 libcamera \
+  >"$XDG_CONFIG_HOME/wireplumber/main.lua.d/51-no-hardware.lua"
+printf '%s_monitor.enabled = false\n' bluez bluez_midi \
+  >"$XDG_CONFIG_HOME/wireplumber/bluetooth.lua.d/51-no-hardware.lua"
+printf 'wireplumber.profiles = { main = { %s } }\n' \
+  "hardware.audio = disabled, hardware.bluetooth = disabled, hardware.video-capture = disabled" \
+  >"$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d/no-hardware.conf"
 
 start pipewire pipewire
 wait_for "PipeWire's socket" socket pipewire-0
