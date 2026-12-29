@@ -7,7 +7,6 @@
 
 mod common;
 
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -208,7 +207,7 @@ fn doctor_suggests_the_on_device_model_the_installer_brings() {
     app_settings(&home, r#"{"stt": "whisper-local"}"#);
     let mut c = brain(&home);
     // A port nothing listens on.
-    c.arg("doctor").env("SKYNET_WHISPER_LOCAL_BASE_URL", format!("http://127.0.0.1:{}/v1", closed_port()));
+    c.arg("doctor").env("SKYNET_WHISPER_LOCAL_BASE_URL", format!("http://127.0.0.1:{}/v1", CLOSED_PORT));
     let (code, text, _) = run(c);
     assert_eq!(code, Some(0));
     let fix = text.lines().find(|l| l.contains("no local Whisper server answers")).unwrap_or_else(|| panic!("{text}"));
@@ -302,10 +301,10 @@ fn json_reply(status: u16, body: &str) -> Reply {
     Reply { status, content_type: "application/json", body: body.into(), chunk: 4096 }
 }
 
-/// A loopback port nothing is listening on.
-fn closed_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
+/// A loopback port nothing is listening on, and nothing comes to: one that was
+/// free a moment ago may be another test's server by now, but no system hands
+/// out one this low.
+const CLOSED_PORT: u16 = 1;
 
 fn models(home: &Path, vendor: &str, base_url_var: &str, base: &str, extra: &[&str]) -> (Option<i32>, String, String) {
     let mut c = brain(home);
@@ -398,7 +397,7 @@ fn a_server_that_is_not_running_is_said_to_be_not_running() {
         ("openai-compatible", "SKYNET_OPENAI_COMPATIBLE_BASE_URL", "The OpenAI-compatible server"),
     ] {
         let home = home();
-        let base = format!("http://127.0.0.1:{}/v1", closed_port());
+        let base = format!("http://127.0.0.1:{}/v1", CLOSED_PORT);
         let (code, out, err) = models(&home, vendor, var, &base, &[]);
         assert_eq!(code, Some(1), "{vendor}: {out}{err}");
         let said = format!("{out}{err}");
@@ -455,7 +454,7 @@ fn models_never_asks_a_server_on_another_computer_over_plain_http() {
 fn the_public_catalogs_and_unknown_vendors_are_as_they_were() {
     let home = home();
     // No catalog cached and nobody to fetch it from.
-    let (code, _, err) = models(&home, "openrouter", "SKYNET_OPENROUTER_BASE_URL", &format!("http://127.0.0.1:{}/v1", closed_port()), &[]);
+    let (code, _, err) = models(&home, "openrouter", "SKYNET_OPENROUTER_BASE_URL", &format!("http://127.0.0.1:{}/v1", CLOSED_PORT), &[]);
     assert_eq!(code, Some(2));
     assert!(err.contains("could not fetch the openrouter catalog"), "{err}");
     let (code, out, err) = args(&home, &["models", "nosuchvendor"]);
