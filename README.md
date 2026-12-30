@@ -76,9 +76,9 @@
 
 **macOS and Linux are a preview: built and checked on GitHub's machines, not yet run on a real Mac or Linux desktop.**
 
-These links lead to the latest release, 0.3.1. [Release notes and all files](https://github.com/Muminur/SkyNet/releases/latest) · [`SHA256SUMS.txt`](https://github.com/Muminur/SkyNet/releases/latest/download/SHA256SUMS.txt) · [Check the download](#check-the-download)
+These links lead to the latest release, 0.4.0. [Release notes and all files](https://github.com/Muminur/SkyNet/releases/latest) · [`SHA256SUMS.txt`](https://github.com/Muminur/SkyNet/releases/latest/download/SHA256SUMS.txt) · [Check the download](#check-the-download)
 
-SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. Version 0.3.0 fixes two faults of 0.2.0: it could request the text of a masked field inside an editable combo box, and it could overwrite a history or memory file that it could not read. In 0.3.1, a stop in Live also drops the actions that had not started yet. The new code in 0.3.0 and 0.3.1 passed the automated tests, but has not been run with real apps, a real microphone or real providers yet. What was and was not checked: [0.3.1](docs/release-notes/v0.3.1.md#what-was-and-was-not-checked), [0.3.0](docs/release-notes/v0.3.0.md#what-was-and-was-not-checked), [0.2.0](docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc).
+SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. Version 0.3.0 fixes two faults of 0.2.0: it could request the text of a masked field inside an editable combo box, and it could overwrite a history or memory file that it could not read. In 0.3.1, a stop in Live also drops the actions that had not started yet. Version 0.4.0 closes a privacy gap: every version before it could read the hidden copy of a password that some login windows keep ([what to do](docs/release-notes/v0.4.0.md#privacy-hidden-password-boxes-windows-all-versions-up-to-031)). The new code since 0.3.0 passed the automated tests, but nobody has run it with everyday apps, a real microphone or real providers yet. What was and was not checked: [0.4.0](docs/release-notes/v0.4.0.md#what-was-and-was-not-checked), [0.3.1](docs/release-notes/v0.3.1.md#what-was-and-was-not-checked), [0.3.0](docs/release-notes/v0.3.0.md#what-was-and-was-not-checked), [0.2.0](docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc).
 
 ### 🪟 Download for Windows
 
@@ -102,7 +102,7 @@ You need macOS 14 or later on Apple silicon. The app is unsigned and Apple has n
 3. **Allow it.** Open **System Settings > Privacy & Security**, scroll down, and click **Open Anyway** next to the message about SkyNet. If the button is not there, try to open SkyNet again first.
 4. **Confirm** that you want to open it. macOS may ask for your password. After that it opens like any other app.
 
-Setup then asks for the macOS permissions SkyNet needs and lets you pick a model. **On a Mac, SkyNet shares the whole screen by default while it runs.** A new install starts in Dry-run: it plans, and clicks nothing until you pick another mode. Version 0.3.1 and older start in Background mode, which acts: choose Dry-run there if you only want to see a plan. An update does not change the mode you use.
+Setup then asks for the macOS permissions SkyNet needs and lets you pick a model. **On a Mac, SkyNet shares the whole screen by default while it runs.** A new install starts in Dry-run: it plans, and clicks nothing until you pick another mode. An update does not change the mode you use: older versions started in Background mode, which acts, so choose Dry-run if you only want to see a plan.
 
 ### 🐧 Download for Linux (preview)
 
@@ -381,8 +381,8 @@ The model step in setup offers **OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek
 | `gemini:<model>` | Google Gemini, streamed |
 | `openrouter:<model id>` | any model on OpenRouter |
 | `deepseek:<model>` | DeepSeek, streamed |
-| `groq:<model>` | Groq's OpenAI-compatible endpoint (up to version 0.3.1 on Windows only). Its one vision model open to everyone, `qwen/qwen3.8-27b`, is a preview at Groq: it may change or go at short notice |
-| `mistral:<model>` | Mistral, for example `mistral:mistral-small-latest` (after version 0.3.1). Tested with stand-ins only, not yet with a Mistral account, so setup and the model list do not offer it: choose Custom in Settings > Models and type it |
+| `groq:<model>` | Groq's OpenAI-compatible endpoint. Its one vision model open to everyone, `qwen/qwen3.8-27b`, is a preview at Groq: it may change or go at short notice |
+| `mistral:<model>` | Mistral, for example `mistral:mistral-small-latest`. Tested with stand-ins only, not yet with a Mistral account, so setup and the model list do not offer it: choose Custom in Settings > Models and type it |
 | `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:` | local or self-hosted servers, no key needed. At an `http://` address, a model gets up to 5 minutes to load before its first word |
 | `vercel:<model>` | Vercel AI Gateway |
 | `chatgpt:` | your ChatGPT plan, no API key, through the Codex CLI you signed in with; locked down to one tool that returns command lines. Codex starts when SkyNet opens a session (also for `structured:chatgpt:` as the decision model), and a later `codex login` counts from the next task on |
@@ -410,9 +410,9 @@ HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `s
 | `skynet_observe` | Latest screen frame plus mode and tasks |
 | `skynet_run_task` | Start a task; returns a task id |
 | `skynet_task_status`, `skynet_tasks` | Follow one task or list them |
-| `skynet_elements` | (after version 0.3.1) What is in the app you chose in SkyNet, as numbered lines (`#3 button "Save" @120,40`): the same list the model gets, without password fields. No app chosen, no list |
-| `skynet_act` | Send command lines, through the safety gate. With the `table` that `skynet_elements` gave (after version 0.3.1), lines such as `press #3` are sent only if those numbers still hold when the call begins; else nothing is sent. That is checked once, not again before each line of the call; each `#N` is still used only in the same window and dialog |
-| `skynet_wait` | (after version 0.3.1) Wait up to 50 seconds until a task ends or SkyNet asks you something ("Waiting for you"). The other program is told that you are asked; only you can answer, in SkyNet |
+| `skynet_elements` | What is in the app you chose in SkyNet, as numbered lines (`#3 button "Save" @120,40`): the same list the model gets, without password fields. No app chosen, no list |
+| `skynet_act` | Send command lines, through the safety gate. With the `table` that `skynet_elements` gave, lines such as `press #3` are sent only if those numbers still hold when the call begins; else nothing is sent. That is checked once, not again before each line of the call; each `#N` is still used only in the same window and dialog |
+| `skynet_wait` | Wait up to 50 seconds until a task ends or SkyNet asks you something ("Waiting for you"). The other program is told that you are asked; only you can answer, in SkyNet |
 | `skynet_decide` | Ask the decision model typed questions about the frame |
 | `skynet_point` | Hand one pointer step to the optional pointer lane |
 | `skynet_stop` | Stop the planner and cancel pending commands, at once even while another call still runs. Live stays on, but should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet) |

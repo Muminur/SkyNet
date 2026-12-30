@@ -28,6 +28,17 @@ def test_the_download_section_names_the_version_in_pyproject():
     assert f"version {VERSION}." in LLMS.split("\nRepository:")[0]
 
 
+def test_the_notes_of_this_version_have_no_open_mark():
+    # release.yml publishes this file as it is.
+    notes = (ROOT / f"docs/release-notes/v{VERSION}.md").read_text(encoding="utf-8")
+    marks = [
+        f"line {n}: {line}"
+        for n, line in enumerate(notes.splitlines(), 1)
+        if re.search(r"\b(BENCHMARK|SIZE|TODO)\b", line)
+    ]
+    assert not marks and "<!--" not in notes, "\n".join(marks)
+
+
 def test_nothing_that_is_released_is_called_newer_than_a_release():
     owner = OWNER.read_text(encoding="utf-8")
     for name, text in (("README.md", README), ("docs/llms.txt", LLMS), ("docs/owner-checks.md", owner)):
