@@ -299,7 +299,8 @@ def step_wait(runs_dir: Path) -> list[str]:
         "### The wait between two steps",
         "",
         "SkyNet asks the model for the next step only once the app has finished drawing. Since 0.4.0 the client says "
-        "when the screen is at rest, instead of a fixed wait of 300 ms. The same recorded tasks, but "
+        "when the screen is at rest, and after typing that ends the wait of 300 ms. After a click or a key it does not, "
+        "since what they open may come a moment later. The same recorded tasks, but "
         "`background-type-1turn` takes two model calls: its reply holds an action and `done`, and the model looks "
         "at the result once more.",
         "",
@@ -316,9 +317,6 @@ def step_wait(runs_dir: Path) -> list[str]:
         "| screen | before | after |",
         "|---|---:|---:|",
         *("| {} | {} of {} | {} of {} |".format(s, *before["too_early"][s], *after["too_early"][s]) for s in early),
-        "",
-        "The last row got worse: an app that draws a large part, pauses for longer than about 160 ms and then draws "
-        "the rest is now taken to be done sooner.",
     ]
 
 

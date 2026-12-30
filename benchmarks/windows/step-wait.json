@@ -6,94 +6,118 @@
  "before": {
   "commit": "0ef7a9c",
   "mean": [
-   634.8,
-   617.1
+   624.68,
+   604.12
   ],
   "cases": {
    "background-type-1turn": [
-    570.8,
-    500.7
+    547.1,
+    539.2
    ],
    "background-type-3turns": [
-    1106.5,
-    1049.9
+    1062.4,
+    1022.3
    ],
    "background-type-3turns-slowtree": [
-    1175.8,
-    1194.6
+    1193.8,
+    1129.9
    ],
    "drive-notepad-3turns": [
-    896.5,
-    903.6
+    893.1,
+    886.2
    ],
    "dryrun-notepad": [
-    35.1,
-    29.6
+    32.1,
+    24.6
    ],
    "guide-format-menu": [
-    24.0,
-    24.3
+    19.6,
+    22.5
    ]
   },
   "too_early": {
-   "a button lights up, its page comes 250 ms later": [
-    33,
+   "a button lights up, its page comes 250 ms later, after a click or key": [
+    37,
     60
    ],
-   "two halves, 150 ms apart": [
-    5,
-    100
+   "a button lights up, its page comes 250 ms later, after typing": [
+    0,
+    40
    ],
-   "two halves, 250 ms apart": [
-    32,
-    100
+   "two halves, 150 ms apart, after a click or key": [
+    4,
+    60
+   ],
+   "two halves, 150 ms apart, after typing": [
+    0,
+    40
+   ],
+   "two halves, 250 ms apart, after a click or key": [
+    25,
+    60
+   ],
+   "two halves, 250 ms apart, after typing": [
+    15,
+    40
    ]
   }
  },
  "after": {
-  "commit": "80d0442",
+  "commit": "6ad73bc",
   "mean": [
-   489.33,
-   490.62
+   591.41,
+   550.6
   ],
   "cases": {
    "background-type-1turn": [
-    410.2,
-    370.6
+    574.0,
+    541.7
    ],
    "background-type-3turns": [
-    710.7,
-    740.5
+    903.0,
+    844.7
    ],
    "background-type-3turns-slowtree": [
-    1125.0,
-    1142.7
+    1237.6,
+    1118.6
    ],
    "drive-notepad-3turns": [
-    634.9,
-    633.2
+    772.3,
+    762.5
    ],
    "dryrun-notepad": [
-    31.8,
-    33.1
+    36.9,
+    17.8
    ],
    "guide-format-menu": [
-    23.4,
-    23.4
+    24.7,
+    18.3
    ]
   },
   "too_early": {
-   "a button lights up, its page comes 250 ms later": [
+   "a button lights up, its page comes 250 ms later, after a click or key": [
     0,
     60
    ],
-   "two halves, 150 ms apart": [
+   "a button lights up, its page comes 250 ms later, after typing": [
     0,
-    100
+    40
    ],
-   "two halves, 250 ms apart": [
-    58,
-    100
+   "two halves, 150 ms apart, after a click or key": [
+    0,
+    60
+   ],
+   "two halves, 150 ms apart, after typing": [
+    0,
+    40
+   ],
+   "two halves, 250 ms apart, after a click or key": [
+    0,
+    60
+   ],
+   "two halves, 250 ms apart, after typing": [
+    17,
+    40
    ]
   }
  }
