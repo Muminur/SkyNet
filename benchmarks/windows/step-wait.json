@@ -1,0 +1,160 @@
+{
+ "what": "local time per task in ms (model time left out), one value per run; on simulated screens: spinner, the median ms the brain waits after an action beside a spinner, one value per run, and too_early, model requests planned on a picture that was not finished, of so many",
+ "date": "2026-12-30",
+ "machine": "Intel Core i5-10500, Windows 11, 1920x1080",
+ "rounds": 5,
+ "before": {
+  "commit": "4b536a8",
+  "mean": [
+   631.07,
+   623.72
+  ],
+  "cases": {
+   "background-type-1turn": [
+    550.7,
+    566.7
+   ],
+   "background-type-3turns": [
+    1018.9,
+    1092.9
+   ],
+   "background-type-3turns-slowtree": [
+    1267.2,
+    1144.9
+   ],
+   "drive-notepad-3turns": [
+    893.0,
+    885.1
+   ],
+   "dryrun-notepad": [
+    32.7,
+    30.2
+   ],
+   "guide-format-menu": [
+    23.9,
+    22.5
+   ]
+  },
+  "spinner": {
+   "after a click or key, Drive": [
+    1076,
+    1088
+   ],
+   "after a click or key, Background": [
+    1079,
+    1087
+   ],
+   "after typing, Drive": [
+    1091,
+    1070
+   ],
+   "after typing, Background": [
+    1007,
+    1080
+   ]
+  },
+  "too_early": {
+   "a button lights up, its page comes 250 ms later, after a click or key": [
+    35,
+    60
+   ],
+   "a button lights up, its page comes 250 ms later, after typing": [
+    0,
+    40
+   ],
+   "two halves, 150 ms apart, after a click or key": [
+    7,
+    60
+   ],
+   "two halves, 150 ms apart, after typing": [
+    4,
+    40
+   ],
+   "two halves, 250 ms apart, after a click or key": [
+    26,
+    60
+   ],
+   "two halves, 250 ms apart, after typing": [
+    16,
+    40
+   ]
+  }
+ },
+ "after": {
+  "commit": "71dcefd",
+  "mean": [
+   606.57,
+   609.65
+  ],
+  "cases": {
+   "background-type-1turn": [
+    547.8,
+    535.6
+   ],
+   "background-type-3turns": [
+    969.5,
+    977.9
+   ],
+   "background-type-3turns-slowtree": [
+    1197.1,
+    1184.8
+   ],
+   "drive-notepad-3turns": [
+    869.4,
+    909.4
+   ],
+   "dryrun-notepad": [
+    32.7,
+    26.2
+   ],
+   "guide-format-menu": [
+    23.1,
+    24.0
+   ]
+  },
+  "spinner": {
+   "after a click or key, Drive": [
+    482,
+    399
+   ],
+   "after a click or key, Background": [
+    526,
+    546
+   ],
+   "after typing, Drive": [
+    483,
+    453
+   ],
+   "after typing, Background": [
+    515,
+    572
+   ]
+  },
+  "too_early": {
+   "a button lights up, its page comes 250 ms later, after a click or key": [
+    0,
+    60
+   ],
+   "a button lights up, its page comes 250 ms later, after typing": [
+    0,
+    40
+   ],
+   "two halves, 150 ms apart, after a click or key": [
+    0,
+    60
+   ],
+   "two halves, 150 ms apart, after typing": [
+    0,
+    40
+   ],
+   "two halves, 250 ms apart, after a click or key": [
+    0,
+    60
+   ],
+   "two halves, 250 ms apart, after typing": [
+    0,
+    40
+   ]
+  }
+ }
+}

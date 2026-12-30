@@ -94,11 +94,24 @@ const EARLY_DONE_THRESHOLD: f64 = 0.8;
 /// action, when the decider cannot judge the screen (`loop.UNSEEN_DONE`).
 const UNSEEN_DONE: &str = "You wrote done in the same reply as an action, so you have not seen its result. Look at the \
                            new screenshot: if the task is complete, reply with done alone; otherwise continue.";
+/// The same, for the user, when the task ends and they have not run since
+/// (`loop.NOT_RUN_TWICE`; without the lines, which may hold typed text).
+const NOT_RUN_TWICE: &str = "the actions it wrote a second time were not run again";
+/// What it is told when it wrote the same action lines and `done` once more:
+/// they are not run a second time (`loop.not_run_again`).
+fn not_run_again(lines: &[String]) -> String {
+    format!(
+        "{} already ran and was not run again. Look at the new screenshot: if the task is complete, reply with done \
+         alone. If you want it once more, write it without done.",
+        lines.join("; ")
+    )
+}
 /// After an action the next turn is planned from a picture at rest, whatever
 /// the decider (`loop.QUIET_LEAST_S`): no new pixels for `QUIET_LEAST`. While
 /// the early step_done question is out there is time for more: no change for
 /// `QUIET`. `QUIET_MOST` at most (a page that never rests). `QUIET_LEAST` is
 /// longer than the 250 ms between two pictures of a client that sends four a second.
+/// What keeps moving by itself is not waited for (`FrameRing::moving`).
 const QUIET_LEAST: Duration = Duration::from_millis(300);
 const QUIET: Duration = Duration::from_millis(400);
 const QUIET_MOST: Duration = Duration::from_millis(1000);
@@ -391,6 +404,8 @@ pub struct RunResult {
     pub turns: u32,
     pub commands: u32,
     pub failed_model: String,
+    /// Status "done": what the user is to know besides (`NOT_RUN_TWICE`).
+    pub notice: &'static str,
 }
 
 impl RunResult {
@@ -402,6 +417,7 @@ impl RunResult {
             turns: 0,
             commands: 0,
             failed_model: String::new(),
+            notice: "",
         }
     }
 }
@@ -525,6 +541,23 @@ pub struct Brain {
     line_ack_s: f64,
     /// This turn sent a line that may have changed the app.
     turn_posted: bool,
+    /// The part of the picture that was moving by itself before this turn's first action.
+    moving: Option<crate::frames::Moving>,
+    /// This turn's action lines, and whether each ran.
+    turn_acts: Vec<(String, bool)>,
+    /// Those of a turn whose `done` was not taken because nobody had seen what
+    /// they did (`UNSEEN_DONE`), all of them run, until another one runs.
+    unseen_acts: Vec<String>,
+    /// While this turn's lines are those again, they wait here, with their
+    /// clocks, for how it goes on (`handle`).
+    held_back: Vec<(Command, LineMarks)>,
+    /// This turn's lines are not those again.
+    differs: bool,
+    /// They were, with `done`, and were not run a second time (as shown).
+    not_run: Vec<String>,
+    /// The lines of this task that were not run a second time and have not run
+    /// since: the user hears of them when the task ends.
+    left_out: Vec<String>,
     /// The waits before the coming turn, for the run log: `settle_ms`, `quiet_ms`.
     waited: Map<String, Value>,
     /// The line in `timings` whose effect on the screen is waited for.
@@ -583,7 +616,7 @@ pub struct Brain {
     turn_frame_t: f64,
     request_t: f64,
     headers_t: Option<f64>,
-    line_marks: (Option<f64>, Option<f64>),
+    line_marks: LineMarks,
     timings: Vec<crate::telemetry::ActionTiming>,
     /// `inspect` zooms for the next turn: the crop and its label.
     extra_images: Vec<(Image, String)>,
@@ -744,6 +777,13 @@ impl Brain {
             holding: false,
             line_ack_s: 0.0,
             turn_posted: false,
+            moving: None,
+            turn_acts: vec![],
+            unseen_acts: vec![],
+            held_back: vec![],
+            differs: false,
+            not_run: vec![],
+            left_out: vec![],
             waited: Map::new(),
             watched: None,
             changes_at_mutation: 0,
@@ -2565,6 +2605,17 @@ impl Brain {
                 }
                 elsewhere += self.s.now() - now;
             }
+            if !stopped && self.turn_cut.is_none() {
+                // The same lines without `done`: the model wants them once more.
+                self.run_held(&frame, &mut n, &mut done_queued)?;
+            } else if !self.held_back.is_empty() {
+                // Nobody knows whether `done` was to follow.
+                let held: Vec<String> = self.held_back.iter().filter(|(c, _)| acts(c)).map(|(c, _)| self.shown(c)).collect();
+                self.leave_out();
+                self.held_back.clear();
+                self.feedback.push(not_run_again(&held));
+                self.not_run = held;
+            }
             Ok(())
         })();
         let model_ms = ms(self.s.now() - self.request_t - elsewhere);
@@ -2618,6 +2669,7 @@ impl Brain {
                         // The lines after it were written for a screen it was to change
                         // (`click #99`, then `type "x"`): they do not run (Guide never acts).
                         // Nor is the task done yet, whatever ran before it.
+                        self.run_held(frame, n, done_queued)?;
                         (self.turn_halted, self.refused_turn) = (true, true);
                     }
                 }
@@ -2631,19 +2683,86 @@ impl Brain {
                 Ok(())
             }
             Parsed::Command(cmd) => {
-                if !matches!(cmd.verb.as_str(), "note" | "task") {
-                    let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or_default();
-                    self.turn_question = cmd.verb == "say" && text.trim_end().ends_with(['?', '？', '؟']);
+                if self.differs || self.unseen_acts.is_empty() {
+                    return self.run_line(cmd, frame, n, done_queued);
                 }
-                *n += 1;
-                self.turn_commands = *n;
-                if cmd.verb == "done" {
-                    *done_queued = true;
+                // The last `done` was not taken: were its action lines written again?
+                let same = self.held_back.iter().filter(|(c, _)| acts(c)).count();
+                if cmd.verb == "done" && same == self.unseen_acts.len() {
+                    // Exactly those, and `done`: a second click or a text typed twice is not wanted.
+                    let marks = self.line_marks;
+                    self.leave_out();
+                    for (held, clocks) in std::mem::take(&mut self.held_back) {
+                        if acts(&held) {
+                            let shown = self.shown(&held);
+                            self.confirmed.push(format!("{shown} (skipped: it already ran, and done was written with it again)"));
+                            self.not_run.push(shown);
+                        } else if held.verb != "wait" {
+                            self.line_marks = clocks;
+                            self.run_line(held, frame, n, done_queued)?;
+                        }
+                    }
+                    self.line_marks = marks;
+                    return self.run_line(cmd, frame, n, done_queued);
                 }
-                let plan = self.plan(&cmd);
-                self.dispatch(cmd, frame, plan)
+                let again = acts(&cmd) && self.unseen_acts.get(same).is_some_and(|l| *l == act_key(&cmd));
+                if again || (!acts(&cmd) && cmd.verb != "done" && !self.held_back.is_empty()) {
+                    self.held_back.push((cmd, self.line_marks));
+                    return Ok(());
+                }
+                if acts(&cmd) || cmd.verb == "done" {
+                    self.run_held(frame, n, done_queued)?;
+                }
+                self.run_line(cmd, frame, n, done_queued)
             }
         }
+    }
+
+    /// The action lines held back are not run.
+    fn leave_out(&mut self) {
+        let keys: Vec<String> = self.held_back.iter().filter(|(c, _)| acts(c)).map(|(c, _)| act_key(c)).collect();
+        self.left_out.retain(|k| !keys.contains(k));
+        self.left_out.extend(keys);
+    }
+
+    /// The lines held back run after all: the reply goes on differently.
+    fn run_held(&mut self, frame: &Frame, n: &mut u32, done_queued: &mut bool) -> Result<(), Cancelled> {
+        self.differs = true;
+        let marks = self.line_marks;
+        for (cmd, clocks) in std::mem::take(&mut self.held_back) {
+            self.line_marks = clocks;
+            self.run_line(cmd, frame, n, done_queued)?;
+        }
+        self.line_marks = marks;
+        Ok(())
+    }
+
+    fn run_line(&mut self, cmd: Command, frame: &Frame, n: &mut u32, done_queued: &mut bool) -> Result<(), Cancelled> {
+        if !matches!(cmd.verb.as_str(), "note" | "task") {
+            let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or_default();
+            self.turn_question = cmd.verb == "say" && text.trim_end().ends_with(['?', '？', '؟']);
+        }
+        *n += 1;
+        self.turn_commands = *n;
+        if cmd.verb == "done" {
+            *done_queued = true;
+        }
+        let act = acts(&cmd).then(|| act_key(&cmd));
+        if act.is_some() && self.turn_acts.is_empty() {
+            self.moving = self.s.lock().ring.moving(self.request_t, self.s.now());
+        }
+        let plan = self.plan(&cmd);
+        self.dispatch(cmd, frame, plan)?;
+        if let Some(line) = act {
+            let ran = self.outcomes.last().is_some_and(|o| {
+                matches!(o.verdict, Some(Action::Allow | Action::Confirm)) && o.error.is_none() && !o.skipped
+            });
+            if ran && let Some(i) = self.left_out.iter().position(|k| *k == line) {
+                self.left_out.remove(i);
+            }
+            self.turn_acts.push((line, ran));
+        }
+        Ok(())
     }
 
     /// A line that still runs after a rejected one (`_lets_go`): letting go of
@@ -2972,8 +3091,13 @@ impl Brain {
             let rests = if self.early.is_some() {
                 since.elapsed() >= QUIET
             } else {
-                let last = self.s.lock().ring.last_differing_t();
-                last.is_none_or(|t| self.s.now() - t >= QUIET_LEAST.as_secs_f64())
+                let now = self.s.now();
+                let st = self.s.lock();
+                let (acted, client_t) = (self.last_dispatch_t.unwrap_or(now), self.last_dispatch_client_t);
+                // Beside a spinner: what the action did elsewhere, and not sooner after it than on a still screen.
+                let beside = self.moving.as_ref().and_then(|m| st.ring.last_outside_t(m, acted, client_t));
+                let last = beside.map(|t| t.max(acted)).or_else(|| st.ring.last_differing_t());
+                last.is_none_or(|t| now - t >= QUIET_LEAST.as_secs_f64())
             };
             if rests {
                 break;
@@ -3085,6 +3209,8 @@ impl Brain {
         }
         let mut result = RunResult::new("max_turns");
         self.changes_checked = self.s.lock().ring.changes;
+        self.unseen_acts.clear();
+        self.left_out.clear();
         let mut turn = 0;
         // This turn was already planned again after an unreadable reply (#1060).
         let mut reread = false;
@@ -3123,6 +3249,10 @@ impl Brain {
                 }
             }
             (self.turn_mutated, self.turn_posted) = (false, false);
+            (self.moving, self.differs) = (None, false);
+            self.turn_acts.clear();
+            self.held_back.clear();
+            self.not_run.clear();
             self.inspected = false;
             self.showed = false;
             self.refused_turn = false;
@@ -3191,6 +3321,9 @@ impl Brain {
             reread = false;
             retries = 0;
             self.retry_over();
+            if !self.turn_acts.is_empty() {
+                self.unseen_acts.clear(); // something else was done since
+            }
             result.commands += n;
             if let Some(why) = &self.killswitch {
                 result.status = "stopped".into();
@@ -3245,13 +3378,19 @@ impl Brain {
                     break;
                 }
                 let judged = self.decider.judges_done();
-                if !self.dry_run && !judged && self.turn_posted && self.app_check().is_none() {
+                let unseen = self.turn_posted || !self.not_run.is_empty();
+                if !self.dry_run && !judged && unseen && self.app_check().is_none() {
                     // Nobody has looked at what the action did: the model does.
                     if self.goes_nowhere(&mut result)? {
                         break;
                     }
                     if !last_done {
-                        self.feedback.push(UNSEEN_DONE.into());
+                        if self.not_run.is_empty() {
+                            self.feedback.push(UNSEEN_DONE.into());
+                            self.unseen_acts = all_that_ran(&self.turn_acts);
+                        } else {
+                            self.feedback.push(not_run_again(&self.not_run));
+                        }
                         self.done_summary = None;
                         continue;
                     }
@@ -3299,6 +3438,17 @@ impl Brain {
             }
         }
         result.turns = turn;
+        if !self.left_out.is_empty() {
+            // The model may have wanted them: the user hears it.
+            match result.status.as_str() {
+                "done" => result.notice = NOT_RUN_TWICE,
+                "unverified" | "max_turns" => {
+                    let why = if result.error.is_empty() { "" } else { "; " };
+                    result.error += &format!("{why}{NOT_RUN_TWICE}");
+                }
+                _ => {}
+            }
+        }
         self.log_run_done(&result);
         Ok(result)
     }
@@ -3505,6 +3655,29 @@ pub fn same_app(opened: &str, front: &str) -> bool {
     };
     let (a, b) = (norm(opened), norm(front));
     !a.is_empty() && !b.is_empty() && (a.contains(&b) || b.contains(&a) || b == "finder")
+}
+
+/// When the model's line started and when it was whole.
+type LineMarks = (Option<f64>, Option<f64>);
+
+/// A line that acts on the app (`loop.acts`). `move` and `release` are part of
+/// a drag, and a `move` alone may open a menu.
+fn acts(cmd: &Command) -> bool {
+    is(&cmd.verb, MUTATING) || matches!(cmd.verb.as_str(), "move" | "release")
+}
+
+/// A turn's action lines, or none when one of them did not run: written again
+/// they are then no second time.
+fn all_that_ran(acts: &[(String, bool)]) -> Vec<String> {
+    if acts.iter().all(|(_, ran)| *ran) { acts.iter().map(|(line, _)| line.clone()).collect() } else { vec![] }
+}
+
+/// What tells an action line from another (`loop.act_key`): as written, and with
+/// `#N` which element that is, since each turn numbers them anew.
+fn act_key(cmd: &Command) -> String {
+    let Some(el) = command_element(cmd) else { return cmd.as_written().to_string() };
+    let part = |k: &str| el.get(k).and_then(Value::as_str).unwrap_or_default();
+    [cmd.as_written(), &element_describe(el), part("id"), part("dialog")].join("\n")
 }
 
 /// What the needs_replan watch and the planner share.
@@ -3855,7 +4028,7 @@ pub fn failure_message(r: &RunResult) -> String {
     let text = match r.status.as_str() {
         "error" if !r.failed_model.is_empty() => with(&format!("Model call failed ({})", r.failed_model)),
         "error" => with("Task failed"),
-        "max_turns" => format!("Stopped after {} {} without finishing", r.turns, if r.turns == 1 { "turn" } else { "turns" }),
+        "max_turns" => with(&format!("Stopped after {} {} without finishing", r.turns, if r.turns == 1 { "turn" } else { "turns" })),
         "timeout" => "Task exceeded its time limit".into(),
         "stuck" if !r.summary.is_empty() => format!("Stopped: {}", r.summary),
         "stuck" => "Stopped: the same actions kept repeating without progress".into(),
@@ -4014,7 +4187,14 @@ pub fn plan_task(
     let mut candidate = None;
     if result.status == "done" || result.status == "asked" {
         let note = if result.summary.is_empty() { result.status.clone() } else { result.summary.clone() };
-        s.lock().tasks.note(&note, Some(task_id));
+        {
+            let mut st = s.lock();
+            st.tasks.note(&note, Some(task_id));
+            if !result.notice.is_empty() {
+                // The clients show a task's notes one behind the other.
+                st.tasks.note(&format!("({})", result.notice), Some(task_id));
+            }
+        }
         candidate = b.recording.as_ref().and_then(|r| r.candidate(&result.status)).map(|r| r.payload());
     } else {
         let message = failure_message(&result);
@@ -4238,6 +4418,8 @@ mod tests {
         let mut r = RunResult::new("max_turns");
         r.turns = 1;
         assert_eq!(failure_message(&r), "Stopped after 1 turn without finishing");
+        r.error = NOT_RUN_TWICE.into();
+        assert_eq!(failure_message(&r), format!("Stopped after 1 turn without finishing: {NOT_RUN_TWICE}"));
         r.status = "error".into();
         r.error = "boom\n  bang".into();
         assert_eq!(failure_message(&r), "Task failed: boom bang");
@@ -4869,6 +5051,152 @@ mod tests {
         let start = Instant::now();
         b.quiet().unwrap();
         assert!(start.elapsed() < Duration::from_millis(100), "at rest already: {:?}", start.elapsed());
+    }
+
+    /// A frame as a client sends it: the pixels, then what changed ([]: nothing).
+    fn shows(s: &Arc<Session>, seq: u64, jpeg: &str, rect: &[i64]) {
+        let mut st = s.lock();
+        let differs = st.ring.newest().unwrap().jpeg.as_slice() != jpeg.as_bytes();
+        st.ring.push(crate::frames::tests::frame(seq, s.now(), jpeg.as_bytes(), differs));
+        st.ring.get_mut(seq).unwrap().changed_rect = Some(rect.to_vec());
+        st.ring.told(seq, Some(rect));
+    }
+
+    /// How long `quiet` waits (ms) after a line, while the client sends these
+    /// frames: when (ms after the line), the bytes, and what changed.
+    fn quiet_for(before: &'static [(u64, &str, &[i64])], after: &'static [(u64, &str, &[i64])]) -> u128 {
+        let (s, _rx) = client_in("background");
+        let decider = crate::decider::get_decider("local", &s.cfg).unwrap();
+        let mut b = Brain::new(s.clone(), None, decider, Arc::default());
+        s.lock().ring.told(1, None);
+        b.request_t = s.now();
+        let send = |s: &Arc<Session>, first: u64, frames: &[(u64, &str, &[i64])]| {
+            let start = Instant::now();
+            for (i, (at, jpeg, rect)) in frames.iter().enumerate() {
+                std::thread::sleep(Duration::from_millis(*at).saturating_sub(start.elapsed()));
+                shows(s, first + i as u64, jpeg, rect);
+            }
+        };
+        send(&s, 2, before);
+        b.moving = s.lock().ring.moving(b.request_t, s.now());
+        std::thread::sleep(Duration::from_millis(20));
+        b.last_dispatch_t = Some(s.now());
+        let (client, start) = (s.clone(), Instant::now());
+        let app = std::thread::spawn(move || send(&client, 2 + before.len() as u64, after));
+        std::thread::sleep(Duration::from_millis(70)); // `settle` returned at the first change
+        b.quiet().unwrap();
+        let took = start.elapsed().as_millis();
+        app.join().unwrap();
+        took
+    }
+
+    /// The lines that are not to run again belong to one task, and all of them ran.
+    #[test]
+    fn lines_are_remembered_for_one_task_and_only_when_all_ran() {
+        let line = |s: &str, ran| (s.to_string(), ran);
+        assert_eq!(all_that_ran(&[line("a", true), line("b", true)]), ["a", "b"]);
+        assert!(all_that_ran(&[line("a", true), line("b", false)]).is_empty());
+        let (mut b, _rx, _) = shaky(vec![]); // it answers without a command
+        (b.unseen_acts, b.left_out) = (vec!["click 10 10".into()], vec!["click 10 10".into()]);
+        let r = b.run("another task").unwrap();
+        assert!(b.unseen_acts.is_empty());
+        assert!(r.error.is_empty() && r.notice.is_empty(), "{r:?}");
+    }
+
+    /// `#3` of another table may be another element.
+    #[test]
+    fn a_number_names_another_element_in_another_table() {
+        let press = |name: &str, x: i64| {
+            let el = json!({"role": "button", "title": name, "frame": [x, 10, 80, 20]});
+            let elements = Elements { table: json!("t"), items: [(3, el)].into_iter().collect() };
+            match skynet_lines::parse_line("press #3", Some(1280), Some(800), 0, Some(&elements), true) {
+                Some(Parsed::Command(c)) => act_key(&c),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(press("Open", 10), press("Open", 90));
+        assert_ne!(press("Open", 10), press("Save", 10));
+    }
+
+    const SPIN: &[i64] = &[1100, 20, 48, 48];
+    const TEXT: &[i64] = &[200, 200, 300, 20];
+
+    /// A mark that moves about in 200 x 200, and a dialog drawn over it later.
+    #[test]
+    fn a_dialog_inside_a_moving_area_is_waited_for() {
+        const DIALOG: &[(u64, &str, &[i64])] =
+            &[(50, "typed", TEXT), (200, "d", &[560, 460, 40, 40]), (330, "dialog", &[410, 320, 180, 150])];
+        const MARK: &[(u64, &str, &[i64])] =
+            &[(20, "a", &[400, 300, 40, 40]), (60, "b", &[560, 460, 40, 40]), (100, "c", &[400, 300, 40, 40])];
+        // A panel of 27 % is no spinner, whatever moved in it.
+        const PANEL: &[(u64, &str, &[i64])] =
+            &[(20, "a", &[300, 200, 500, 500]), (60, "b", &[400, 300, 40, 40]), (100, "c", &[400, 300, 40, 40])];
+        for before in [MARK, PANEL] {
+            let t = quiet_for(before, DIALOG);
+            assert!(t > 610, "{t}");
+        }
+    }
+
+    /// The frame that shows it can come before the acknowledgement.
+    #[test]
+    fn beside_a_spinner_the_wait_counts_from_the_action() {
+        let (s, _rx) = client_in("background");
+        let decider = crate::decider::get_decider("local", &s.cfg).unwrap();
+        let mut b = Brain::new(s.clone(), None, decider, Arc::default());
+        s.lock().ring.told(1, None);
+        let asked = s.now();
+        let show = |s: &Arc<Session>, seq: u64, jpeg: &str, rect: &[i64], captured: f64| {
+            shows(s, seq, jpeg, rect);
+            s.lock().ring.get_mut(seq).unwrap().captured = Some(captured);
+        };
+        for (i, jpeg) in ["a", "b", "c"].into_iter().enumerate() {
+            std::thread::sleep(Duration::from_millis(20));
+            show(&s, 2 + i as u64, jpeg, SPIN, 0.5);
+        }
+        b.moving = s.lock().ring.moving(asked, s.now());
+        assert!(b.moving.is_some());
+        show(&s, 5, "typed", TEXT, 2.0);
+        std::thread::sleep(Duration::from_millis(200));
+        (b.last_dispatch_t, b.last_dispatch_client_t) = (Some(s.now()), Some(1.0));
+        let (client, start) = (s.clone(), Instant::now());
+        let app = std::thread::spawn(move || {
+            for i in 0..12 {
+                std::thread::sleep(Duration::from_millis(90));
+                shows(&client, 6 + i, &format!("spin {i}"), SPIN);
+            }
+        });
+        b.quiet().unwrap();
+        let t = start.elapsed().as_millis();
+        app.join().unwrap();
+        assert!((300..700).contains(&t), "{t}");
+    }
+
+    const SPUN: &[(u64, &str, &[i64])] = &[(20, "a", SPIN), (60, "b", SPIN), (100, "c", SPIN)];
+
+    /// A spinner somewhere else does not hold the next turn up once what the
+    /// line did was seen; until then, and when nobody knows that it is one, it does.
+    #[test]
+    fn what_moves_by_itself_does_not_hold_the_next_turn_up() {
+        const BESIDE: &[(u64, &str, &[i64])] = &[
+            (50, "d", TEXT), (150, "e", SPIN), (250, "f", SPIN), (350, "g", SPIN), (450, "h", SPIN), (550, "i", SPIN),
+            (650, "j", SPIN), (750, "k", SPIN), (850, "l", SPIN), (950, "m", SPIN), (1050, "n", SPIN),
+        ];
+        let t = quiet_for(SPUN, BESIDE);
+        assert!((350..700).contains(&t), "{t}");
+        let t = quiet_for(&[], BESIDE);
+        assert!(t >= 1050, "it only began with the line: {t}");
+        // Only the spinner moves: what the line did may lie in it, or still come.
+        const ONLY: &[(u64, &str, &[i64])] = &[
+            (50, "d", SPIN), (250, "f", SPIN), (450, "h", SPIN), (650, "j", SPIN), (850, "l", SPIN), (1050, "n", SPIN),
+        ];
+        let t = quiet_for(SPUN, ONLY);
+        assert!(t >= 1050, "{t}");
+        // Something else goes on: that is waited for.
+        const MORE: &[(u64, &str, &[i64])] = &[
+            (50, "d", TEXT), (200, "e", SPIN), (300, "f", TEXT), (400, "g", SPIN), (500, "h", SPIN), (600, "i", SPIN),
+        ];
+        let t = quiet_for(SPUN, MORE);
+        assert!((600..950).contains(&t), "{t}");
     }
 
     struct SlowPlanner(&'static str);

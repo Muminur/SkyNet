@@ -58,7 +58,7 @@ skynet-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--pr
 | Full screen (default) | root window, RandR monitors | ScreenCast portal, monitor source, PipeWire (`pipewire` feature) |
 | Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows whose `_NET_WM_PID` the X server confirms (XRes 1.2; without it the window's own word is taken, and a note says so) plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | ScreenCast portal, window source (the compositor streams that one window) |
 | Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read; one read takes about 2 s at most (an app that hangs costs one more call timeout, 1.5 s), and what was not read by then is marked `truncated`; full-screen runs never touch AT-SPI | same |
-| Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText (the text is read back, and an error says when the field did not take all of it), Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
+| Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText (the text is read back, and an error says when the field did not take all of it; Chromium and Electron apps have no EditableText, so nothing can be typed into them this way), Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
 | Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound; the portal closing its session or restarting is a stop too |
 
@@ -119,8 +119,8 @@ On Linux Ctrl+C ends the program by its signal, which a shell reports as 130.
 Tasks that the model adds for itself do not end the run, only the one you asked for.
 
 While a task runs the client looks at the screen every 250 ms and right after
-each command: 50 ms after it, then every 80 ms until two looks are the same, for
-0.6 s at most (`core/src/looks.rs`). An unchanged picture is sent again only
+each command: 50 ms after it, then every 80 ms until 290 ms after the last change,
+for about 0.6 s at most (`core/src/looks.rs`). An unchanged picture is sent again only
 once a second, and frames are at most 1920 pixels wide. A capture that fails is skipped and tried
 again; the run ends when at least 5 in a row failed over at least 5 s, or at
 once when the screen is no longer shared (Wayland). When the app of `--private`

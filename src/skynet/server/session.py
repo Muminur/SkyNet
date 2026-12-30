@@ -189,7 +189,7 @@ def failure_message(result) -> str:
             text = "Task failed" + (f": {reason}" if reason else "")
     elif result.status == "max_turns":
         unit = "turn" if result.turns == 1 else "turns"
-        text = f"Stopped after {result.turns} {unit} without finishing"
+        text = f"Stopped after {result.turns} {unit} without finishing" + (f": {reason}" if reason else "")
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
     elif result.status == "stuck":
@@ -1225,6 +1225,8 @@ class Session:
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
                 self.tasks.note(result.summary or result.status, t.id)
+                if result.notice:  # the clients show a task's notes one behind the other
+                    self.tasks.note(f"({result.notice})", t.id)
                 if getattr(b, "recording", None) is not None:
                     candidate = b.recording.candidate(result.status)
             else:
