@@ -158,7 +158,7 @@ SECTIONS = (
 
 # The cases of benchmarks/windows/local-overhead.json, in words.
 WINDOWS_CASES = {
-    "background-type-1turn": "Background, typing, one model call",
+    "background-type-1turn": "Background, typing, the action and `done` in one reply (one model call; two since 0.4.0)",
     "background-type-3turns": "Background, typing, three model calls",
     "background-type-3turns-slowtree": "the same in an app whose elements are slow to read",
     "drive-notepad-3turns": "Drive, Notepad, three model calls",
@@ -282,6 +282,47 @@ def windows_section(runs_dir: Path) -> list[str]:
         f"The model still takes most of the time. A real call took about {call['ms'] / 1000:.1f} s the same day "
         f"({call['model']}), roughly {call['share']} of a step. With three such calls, `{three}` goes from about "
         f"{old / 1000:.1f} s to {new / 1000:.1f} s, {(old - new) / old * 100:.0f}% less.",
+        *step_wait(runs_dir),
+    ]
+
+
+def step_wait(runs_dir: Path) -> list[str]:
+    """The wait between two steps, before and after the client looked closely all that time."""
+    name = "windows/step-wait"
+    data = load(name, runs_dir)
+    before, after = data["before"], data["after"]
+    rows = [(f"`{c}`", before["cases"][c], after["cases"][c]) for c in WINDOWS_CASES]
+    rows.append(("**mean of the cases**", before["mean"], after["mean"]))
+    early = before["too_early"].keys()
+    return [
+        "",
+        "### The wait between two steps",
+        "",
+        "SkyNet asks the model for the next step only once the picture has not changed for a while. Since 0.4.0 the "
+        "client looks closely all that time, so that it sees what comes in it, and what moves by itself beside the "
+        "effect (a spinner) no longer holds the next step up. The same recorded tasks, none with a spinner, but "
+        "`background-type-1turn` takes two model calls: its reply holds an action and `done`, and the model looks "
+        "at the result once more.",
+        "",
+        f"{len(before['mean'])} runs each, in turn, each case replayed {data['rounds']} times per run. "
+        f"{data['machine']}, {data['date']}. Commits {before['commit']} and {after['commit']}. "
+        f"Raw: [`{name}.json`](benchmarks/{name}.json).",
+        "",
+        "| case | before (ms) | after (ms) | change (ms) |",
+        "|---|---:|---:|---:|",
+        *(f"| {label} | {_mean(b):.0f} | {_mean(a):.0f} | {_mean(a) - _mean(b):+.0f} |" for label, b, a in rows),
+        "",
+        "Beside a spinner, the wait after an action on simulated screens:",
+        "",
+        "| action | before (ms) | after (ms) |",
+        "|---|---:|---:|",
+        *(f"| {k} | {_mean(b):.0f} | {_mean(after['spinner'][k]):.0f} |" for k, b in before["spinner"].items()),
+        "",
+        "Model requests sent too early, on a picture that was not finished yet, on simulated screens:",
+        "",
+        "| screen | before | after |",
+        "|---|---:|---:|",
+        *("| {} | {} of {} | {} of {} |".format(s, *before["too_early"][s], *after["too_early"][s]) for s in early),
     ]
 
 

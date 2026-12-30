@@ -997,10 +997,28 @@ All offline; every URL is http://127.0.0.1.
   (`release`) is waited for like an action. Then the picture has to rest for
   300 ms (longer than the 250 ms between two pictures of the macOS client), or
   for 400 ms while the early step_done question is out, 1 s at most.
+- What moves by itself (a spinner, a ticker) does not hold the next turn up:
+  the area in which every change since the model was asked lies, three or more
+  before the first action, the last within a second, at most a twenty-fifth of
+  the picture. A change in it that is larger than those seen before is one of
+  its own (a dialog). That counts only once something changed outside that area
+  after the action; the picture outside then rests for 300 ms, counted from the
+  action at the earliest. Until then, what the action did may lie in that area,
+  and the wait is as long as ever. A real change in the same place that is no
+  larger is taken for the movement: the next turn may then be planned before it
+  is seen.
 - `done`: the decider judges it (`step_done`); Nemotron, which gets no
   picture, does so from the text alone. `local` cannot, and gives no
   verdict. A `done` alone, on a picture taken after the last action, is then accepted; one written in the same reply as an action
-  gets one more turn to look at the result. A `done` that is not accepted
+  gets one more turn to look at the result. If that turn's reply has exactly
+  the same action lines and `done` again, they are not run a second time, and
+  the model is told so; without `done` they run (one more Tab on purpose), as
+  do lines that differ, or whose `#N` is another element now. For that the
+  lines wait until the reply differs or ends; in one that is cut off they do
+  not run. When the
+  task ends and they have not run since, the user hears that they were not run:
+  in the message of a task that did not finish, and in the notes of one that is
+  done, behind its summary. A `done` that is not accepted
   four times in a row ends the task as unverified, three replies in a row
   without a command end it as stuck (there Python's message does not quote
   the model), and Python does not count turns that change nothing on screen: its
