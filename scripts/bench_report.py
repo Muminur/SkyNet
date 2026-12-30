@@ -327,6 +327,13 @@ def step_wait(runs_dir: Path) -> list[str]:
     ]
 
 
+def _row(label: str, before: float, after: float) -> str:
+    """One row whose change is that of the two times it shows: whole ms, tenths when both are under 100 ms."""
+    digits = 1 if max(before, after) < 100 else 0
+    b, a = round(before, digits), round(after, digits)
+    return f"| {label} | {b:.{digits}f} | {a:.{digits}f} | {a - b:+.{digits}f} |"
+
+
 def since_release(runs_dir: Path) -> list[str]:
     """The same tasks through the code of two releases: what a step that acts costs since."""
     name = "windows/since-0.3.1"
@@ -352,7 +359,7 @@ def since_release(runs_dir: Path) -> list[str]:
         "",
         f"| case | {old} (ms) | {new} (ms) | change (ms) |",
         "|---|---:|---:|---:|",
-        *(f"| {label} | {b:.0f} | {a:.0f} | {round(a - b):+d} |" for label, b, a in rows),
+        *(_row(label, b, a) for label, b, a in rows),
         "",
         f"`{twice[0]}` and `{twice[1]}` act twice each, so a step that acts costs about {background:.0f} ms more in "
         f"Background and about {drive:.0f} ms more in Drive: after such a step SkyNet now waits until the picture "

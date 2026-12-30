@@ -86,6 +86,22 @@ def test_what_a_step_costs_since_a_release_comes_from_its_run_file(report, tmp_p
     assert "about 300 ms more in Drive" in page  # the task acts twice
 
 
+def test_a_row_since_a_release_never_contradicts_itself(report):
+    """Rounded to whole ms, 19.56 and 19.46 read "20 | 19 | +0": the change is that of the times shown."""
+    assert report._row("`a`", 19.56, 19.46) == "| `a` | 19.6 | 19.5 | -0.1 |"
+    assert report._row("`a`", 19.56, 19.54) == "| `a` | 19.6 | 19.5 | -0.1 |"
+    assert report._row("`a`", 26.0, 26.04) == "| `a` | 26.0 | 26.0 | +0.0 |"
+    assert report._row("`a`", 99.4, 100.4) == "| `a` | 99 | 100 | +1 |"
+    assert report._row("`a`", 293.4, 540.6) == "| `a` | 293 | 541 | +248 |"
+    section = report.render().split("### From ")[1].split("\n\n")[3]
+    rows = [[cell.strip() for cell in line.split("|")[2:5]] for line in section.splitlines()[2:]]
+    assert len(rows) == len(report.WINDOWS_CASES) + 1
+    for before, after, change in rows:
+        digits = len(before.partition(".")[2])
+        assert len(after.partition(".")[2]) == len(change.partition(".")[2]) == digits, (before, after, change)
+        assert round(float(after) - float(before), digits) == float(change), (before, after, change)
+
+
 def test_a_run_file_change_shows_on_the_page(report, tmp_path):
     shutil.copytree(report.RUNS, tmp_path, dirs_exist_ok=True)
     data = json.loads((tmp_path / "speed-baseline.json").read_text(encoding="utf-8"))

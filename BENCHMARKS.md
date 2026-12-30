@@ -300,12 +300,12 @@ The same recorded tasks through the code of two releases: the tag of 0.3.1, and 
 
 | case | 0.3.1 (ms) | 0.4.0 (ms) | change (ms) |
 |---|---:|---:|---:|
-| `background-type-1turn` | 293 | 541 | +247 |
+| `background-type-1turn` | 293 | 541 | +248 |
 | `background-type-3turns` | 558 | 969 | +411 |
 | `background-type-3turns-slowtree` | 1194 | 1150 | -44 |
-| `drive-notepad-3turns` | 375 | 885 | +509 |
-| `dryrun-notepad` | 27 | 26 | -1 |
-| `guide-format-menu` | 20 | 19 | +0 |
+| `drive-notepad-3turns` | 375 | 885 | +510 |
+| `dryrun-notepad` | 26.5 | 25.8 | -0.7 |
+| `guide-format-menu` | 19.6 | 19.5 | -0.1 |
 | **mean of the cases** | 411 | 598 | +187 |
 
 `background-type-3turns` and `drive-notepad-3turns` act twice each, so a step that acts costs about 205 ms more in Background and about 255 ms more in Drive: after such a step SkyNet now waits until the picture has rested before it asks the model again. Dry-run and Guide, which do not act, are unchanged, and the app whose elements are slow to read is no slower. With a model as the safety check, 0.3.1 already waited for the picture while that model answered; that was not measured.
