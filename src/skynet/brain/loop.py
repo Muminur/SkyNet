@@ -143,9 +143,9 @@ def acts(cmd: Command) -> bool:
 
 
 def may_open(cmd: Command) -> bool:
-    """A line that may open something, so that a small change right after it is
-    no effect yet (CONTROL_SHARE): any but typing that stays in its field,
-    focusing one, and scrolling."""
+    """A line that may open something, so that the first change after it may not
+    be all that it does: any but typing that stays in its field, focusing one,
+    and scrolling."""
     if cmd.verb in ("type", "el_type"):
         text = cmd.args["text"]
         return leaves_field_at(text) >= 0 or bool(LINE_BREAKS & set(text))
@@ -166,15 +166,12 @@ def act_key(cmd: Command) -> str:
 # early step_done question is out, no change for QUIET_S; QUIET_MOST_S at most.
 # Longer than the 250 ms between two pictures of a client that sends four a second.
 # A client that looks more often says itself when the screen is at rest
-# (FrameRing.rest_after), and what keeps moving by itself is not waited for
+# (FrameRing.rest_after), which ends the wait except after a line that may open
+# something (may_open), and what keeps moving by itself is not waited for
 # (FrameRing.moving).
 QUIET_LEAST_S = 0.3
 QUIET_S = 0.4
 QUIET_MOST_S = 1.0
-# After a line that may open something (may_open), a smaller change than this
-# share of the picture is no rest: a button lights up at once, the page it opens
-# comes later (planner.rs CONTROL_SHARE has the sizes).
-CONTROL_SHARE = 0.1
 # What the model is told about a reply that ended too early (StreamTiming.cut).
 CUT_NOTES = {
     "length": "Your last reply was cut off at its length limit. The line it broke off in did not run. Look at the new "
@@ -2323,21 +2320,21 @@ class Brain:
         """The model plans from the newest picture: let the app finish drawing
         first (QUIET_LEAST_S and the lines below it). `early`: the step_done
         question on its way, if one is. Without it, it ends at once when the
-        client says that the screen is at rest (after a line that may open
-        something, only once more than a control changed)."""
+        client says that the screen is at rest (never after a line that may
+        open something)."""
         start = since = time.monotonic()
         changes = getattr(self.ring, "changes", None)
         last_t = getattr(self.ring, "last_differing_t", lambda: None)
         acted = self.clock.now() if self._last_dispatch_t is None else self._last_dispatch_t
         client_t = self._last_dispatch_client_t
         rest_after = getattr(self.ring, "rest_after", lambda *_: False)
-        least = CONTROL_SHARE if self._turn_opens else 0.0
         while not self._says_done(early) and not self._stopping():
             now, last = time.monotonic(), last_t()
             if early is not None and not early.done():
                 rests = now - since >= QUIET_S
             else:
-                at_rest = rest_after(acted, client_t, least)
+                # (A button lights up at once, and what it opens comes later.)
+                at_rest = not self._turn_opens and rest_after(acted, client_t)
                 # Beside a spinner: what the action did elsewhere, and not
                 # sooner after it than on a still screen.
                 beside = self.ring.last_outside_t(self._moving, acted, client_t) if self._moving else None

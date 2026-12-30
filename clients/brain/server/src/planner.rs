@@ -112,17 +112,12 @@ fn not_run_again(lines: &[String]) -> String {
 /// `QUIET`. `QUIET_MOST` at most (a page that never rests). `QUIET_LEAST` is
 /// longer than the 250 ms between two pictures of a client that sends four a second.
 /// A client that looks more often says itself when the screen is at rest
-/// (`FrameRing::rest_after`), and what keeps moving by itself is not waited for
+/// (`FrameRing::rest_after`), which ends the wait except after a line that may open
+/// something (`may_open`), and what keeps moving by itself is not waited for
 /// (`FrameRing::moving`).
 const QUIET_LEAST: Duration = Duration::from_millis(300);
 const QUIET: Duration = Duration::from_millis(400);
 const QUIET_MOST: Duration = Duration::from_millis(1000);
-/// After a line that may open something (`may_open`), a smaller change than
-/// this share of the picture is no rest: a button lights up at once, the page
-/// it opens comes later. A bar of controls across the whole window, 60 pixels
-/// high, has 7.5 % of 1280 x 800, and so has a button together with the field
-/// that lost the focus to it in the same form; a dialog of 480 x 220 has 10 %.
-const CONTROL_SHARE: f64 = 0.1;
 
 const RECOVERY_HINTS: &[(&str, &str)] = &[
     (
@@ -3078,8 +3073,7 @@ impl Brain {
     /// The model plans from the newest picture: let the app finish drawing
     /// first (`QUIET_LEAST`, `QUIET`). Ends at once when the early step_done
     /// answer ends the task, and, without that question, when the client says
-    /// that the screen is at rest (after a line that may open something, only
-    /// once more than a control changed).
+    /// that the screen is at rest (never after a line that may open something).
     fn quiet(&mut self) -> Result<(), Cancelled> {
         let step = Duration::from_millis(20);
         let start = Instant::now();
@@ -3091,11 +3085,11 @@ impl Brain {
                 let now = self.s.now();
                 let st = self.s.lock();
                 let (acted, client_t) = (self.last_dispatch_t.unwrap_or(now), self.last_dispatch_client_t);
-                let least = if self.turn_opens { CONTROL_SHARE } else { 0.0 };
                 // Beside a spinner: what the action did elsewhere, and not sooner after it than on a still screen.
                 let beside = self.moving.as_ref().and_then(|m| st.ring.last_outside_t(m, acted, client_t));
                 let last = beside.map(|t| t.max(acted)).or_else(|| st.ring.last_differing_t());
-                st.ring.rest_after(acted, client_t, least) || last.is_none_or(|t| now - t >= QUIET_LEAST.as_secs_f64())
+                // (A button lights up at once, and what it opens comes later.)
+                (!self.turn_opens && st.ring.rest_after(acted, client_t)) || last.is_none_or(|t| now - t >= QUIET_LEAST.as_secs_f64())
             };
             if rests {
                 break;
@@ -3663,9 +3657,9 @@ fn all_that_ran(acts: &[(String, bool)]) -> Vec<String> {
     if acts.iter().all(|(_, ran)| *ran) { acts.iter().map(|(line, _)| line.clone()).collect() } else { vec![] }
 }
 
-/// A line that may open something, so that a small change right after it is no
-/// effect yet (`CONTROL_SHARE`, `loop.may_open`): any but typing that stays in
-/// its field, focusing one, and scrolling.
+/// A line that may open something, so that the first change after it may not be
+/// all that it does (`loop.may_open`): any but typing that stays in its field,
+/// focusing one, and scrolling.
 fn may_open(cmd: &Command) -> bool {
     let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or_default();
     match cmd.verb.as_str() {
@@ -5140,23 +5134,21 @@ mod tests {
 
     /// The button lights up at once, and the page it opens comes 250 ms later.
     #[test]
-    fn a_small_change_is_no_rest_after_a_line_that_may_open_something() {
+    fn no_rest_ends_the_wait_after_a_line_that_may_open_something() {
         const LATE: &[(u64, &str, &[i64])] = &[(50, "lit", BUTTON), (210, "lit", &[]), (300, "page", PAGE)];
+        const HALF: &[(u64, &str, &[i64])] = &[(50, "half", PAGE), (210, "half", &[]), (300, "page", PAGE)];
         const LIT: &[(u64, &str, &[i64])] = &[(50, "lit", BUTTON), (210, "lit", &[])];
         for line in ["click 640 310", "press return", "press ctrl+o", "type \"hello\\n\"", "open \"Notepad\""] {
-            let t = quiet_after(line, &[], LATE);
-            assert!(t > 580, "{line}: {t}");
+            for page in [LATE, HALF] {
+                let t = quiet_after(line, &[], page);
+                assert!(t > 580, "{line}: {t}");
+            }
         }
-        // What was typed is the effect, and so is a page that came at once.
+        // What was typed is the effect.
         for line in ["type \"hello\"", "scroll 10 10 0 300"] {
             let t = quiet_after(line, &[], LIT);
             assert!((210..340).contains(&t), "{line}: {t}");
         }
-        let t = quiet_after("click 640 310", &[], &[(50, "page", PAGE), (210, "page", &[])]);
-        assert!((210..340).contains(&t), "{t}");
-        // First the button, then the page: at rest after the page.
-        let t = quiet_after("click 640 310", &[], &[(50, "lit", BUTTON), (130, "page", PAGE), (290, "page", &[])]);
-        assert!((290..420).contains(&t), "{t}");
     }
 
     /// A mark that moves about in 200 x 200, and a dialog drawn over it later.

@@ -32,9 +32,9 @@ const AT_REST: Duration = Duration::from_millis(160);
 /// soon after the last change: by then it goes on without being told.
 const WORTH_TELLING: Duration = Duration::from_millis(300);
 /// The looks follow closely up to this long after the last change, also when
-/// the screen was at rest before: the brain waits 300 ms where the change was
-/// too small to be what the command did (a button that lights up), and the page
-/// that comes in that time is to be seen before the brain goes on.
+/// the screen was at rest before: after a command that may open something the
+/// brain waits 300 ms all the same (a button lights up first), and the page that
+/// comes in that time is to be seen before the brain goes on.
 const LAST_CLOSE: Duration = Duration::from_millis(290);
 
 /// What one look at the screen found (`Client::last_look`).

@@ -186,8 +186,8 @@ times a second; a frame is sent only when something changed (a 256 x 160
 luma grid, as on the Mac, `core/src/frame_gate.rs`) or once a second as a
 heartbeat, and its `changed_rect` says where. When a command changed the
 screen and two looks after it, the second at least 160 ms later, find the same
-picture, that heartbeat goes out at once: the brain waits for it (it decides
-whether the change was large enough to be what the command did). Not while Live
+picture, that heartbeat goes out at once: the brain waits for it (but not
+after a command that may open something: what comes next may take a moment). Not while Live
 is on.
 
 **Password fields.** Before a line types or presses a key in Background or

@@ -174,20 +174,14 @@ class FrameRing:
         with self._lock:
             return next((f.t for f in reversed(self._frames) if f.changed or f.seq in self._differ), None)
 
-    def rest_after(self, t: float, client_t: float | None = None, least: float = 0.0) -> bool:
+    def rest_after(self, t: float, client_t: float | None = None) -> bool:
         """The screen changed after a line and has come to rest: the newest
         frame is one of which the client says that it shows the same picture (a
-        heartbeat, `changed_rect: []`). `least`: only after a change of at least
-        this share of the picture."""
-
-        def large(f: Frame) -> bool:
-            left, top, right, bottom = _rect_of(f) or (0, 0, 0, 0)
-            return least <= 0 or (right - left) * (bottom - top) >= least * f.width * f.height
-
+        heartbeat, `changed_rect: []`)."""
         with self._lock:
             if not self._frames or self._frames[-1].meta.get("changed_rect") != []:
                 return False
-            return any(f.changed and shows_after(f, t, client_t) and large(f) for f in self._frames)
+            return any(f.changed and shows_after(f, t, client_t) for f in self._frames)
 
     def elements_seq(self, seq: int) -> int:
         """The seq of the frame whose elements are those of the picture in frame

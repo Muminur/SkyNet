@@ -204,15 +204,10 @@ impl FrameRing {
 
     /// The screen changed after a line (`changed_after`) and has come to rest:
     /// the newest frame is one of which the client says that it shows the same
-    /// picture (a heartbeat; `Looks::tells_rest`). `least`: only after a change
-    /// of at least this share of the picture; 0: any.
-    pub fn rest_after(&self, t: f64, client_t: Option<f64>, least: f64) -> bool {
-        let share = |f: &Frame| {
-            let [l, t, r, b] = rect_of(f).unwrap_or_default();
-            (r - l) as f64 * (b - t) as f64 / (f.width as f64 * f.height as f64).max(1.0)
-        };
+    /// picture (a heartbeat; `Looks::tells_rest`).
+    pub fn rest_after(&self, t: f64, client_t: Option<f64>) -> bool {
         self.newest().is_some_and(|f| f.changed_rect.as_ref().is_some_and(Vec::is_empty))
-            && self.frames.iter().any(|f| f.changed && shows_after(f, t, client_t) && (least <= 0.0 || share(f) >= least))
+            && self.changed_after(t, client_t).is_some()
     }
 
     /// The seq of the frame whose elements are those of the picture in frame
@@ -364,34 +359,18 @@ pub(crate) mod tests {
     fn the_client_says_that_the_screen_is_at_rest_after_a_line() {
         let page: &[i64] = &[0, 0, 900, 600];
         let r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
-        assert!(r.rest_after(0.5, None, 0.0));
-        assert!(!r.rest_after(1.1, None, 0.0), "the change was there before the line");
+        assert!(r.rest_after(0.5, None));
+        assert!(!r.rest_after(1.1, None), "the change was there before the line");
         // A caret in it is no change.
-        assert!(told(&[(1.0, "a", page), (1.2, "caret", &[])]).rest_after(0.5, None, 0.0));
+        assert!(told(&[(1.0, "a", page), (1.2, "caret", &[])]).rest_after(0.5, None));
         // Nothing changed yet, or it changed again since.
-        assert!(!told(&[(1.0, "caret", &[]), (1.2, "caret", &[])]).rest_after(0.5, None, 0.0));
-        assert!(!told(&[(1.0, "a", page), (1.2, "a", &[]), (1.3, "b", page)]).rest_after(0.5, None, 0.0));
+        assert!(!told(&[(1.0, "caret", &[]), (1.2, "caret", &[])]).rest_after(0.5, None));
+        assert!(!told(&[(1.0, "a", page), (1.2, "a", &[]), (1.3, "b", page)]).rest_after(0.5, None));
         let mut r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
         r.push(frame(9, 1.3, b"b", true));
-        assert!(!r.rest_after(0.5, None, 0.0), "nobody has said yet what the newest one shows");
+        assert!(!r.rest_after(0.5, None), "nobody has said yet what the newest one shows");
         r.push(frame(10, 1.4, b"b", false));
-        assert!(!r.rest_after(0.5, None, 0.0), "nor of this one");
-    }
-
-    /// After a line that may open something the highlight of its button is no
-    /// effect yet; a page after it is.
-    #[test]
-    fn a_small_change_is_no_rest_when_a_large_one_may_follow() {
-        let (button, page): (&[i64], &[i64]) = (&[600, 300, 80, 24], &[0, 0, 900, 600]);
-        let small = [(1.0, "lit", button), (1.2, "lit", &[] as &[i64])];
-        assert!(told(&small).rest_after(0.5, None, 0.0) && !told(&small).rest_after(0.5, None, 0.1));
-        let r = told(&[small[0], small[1], (1.3, "page", page), (1.4, "tick", button), (1.6, "tick", &[])]);
-        assert!(r.rest_after(0.5, None, 0.1));
-        assert!(!r.rest_after(1.35, None, 0.1), "the page was there before the line");
-        // It does not say how much changed.
-        let mut r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
-        r.get_mut(2).unwrap().changed_rect = None;
-        assert!(r.rest_after(0.5, None, 0.0) && !r.rest_after(0.5, None, 0.1));
+        assert!(!r.rest_after(0.5, None), "nor of this one");
     }
 
     #[test]

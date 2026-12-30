@@ -1003,11 +1003,8 @@ All offline; every URL is http://127.0.0.1.
   (`looks.rs` of the client core); the elements read for that change are used,
   not waited for again. After a line that may open something (anything but
   typing that stays in its field, focusing one, and scrolling; one such line in
-  the turn is enough) that ends the wait only once a tenth of the picture or
-  more changed: a button lights up at once, and the page it opens comes later.
-  A tenth is more than a bar of controls across the window, or a button and the
-  field that lost the focus to it in one form. Without such a change the 300 ms
-  hold. An older client and the macOS one do not send it so
+  the turn is enough) it does not end the wait, and the 300 ms hold: a button
+  lights up at once, and the page it opens comes later. An older client and the macOS one do not send it so
   soon: 300 ms.
 - What moves by itself (a spinner, a ticker) does not hold the next turn up:
   the area in which every change since the model was asked lies, three or more

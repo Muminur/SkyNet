@@ -1176,18 +1176,16 @@ def test_what_moves_by_itself_does_not_hold_the_next_turn_up():
 BUTTON = [600, 300, 80, 24]
 
 
-def test_a_small_change_is_no_rest_after_a_line_that_may_open_something():
-    """The button lights up at once, and the page it opens comes 250 ms later."""
+def test_no_rest_ends_the_wait_after_a_line_that_may_open_something():
+    """The button lights up at once, or half the page is there, and the rest comes 250 ms later."""
     late = [(50, "lit", BUTTON), (210, "lit", []), (300, "page", PAGE)]
+    half = [(50, "half", PAGE), (210, "half", []), (300, "page", PAGE)]
     for line in ("click 640 310", "press return", "press ctrl+o", 'type "hello\\n"', 'open "Notepad"'):
-        assert _quiet_for([], late, line) > 580, line
-    # What was typed is the effect, and so is a page that came at once.
+        for page in (late, half):
+            assert _quiet_for([], page, line) > 580, line
+    # What was typed is the effect.
     for line in ('type "hello"', "scroll 10 10 0 300"):
         assert 180 < _quiet_for([], late[:2], line) < 340, line
-    assert 180 < _quiet_for([], [(50, "page", PAGE), (210, "page", [])], "click 640 310") < 340
-    # First the button, then the page: at rest after the page.
-    shown = [(50, "lit", BUTTON), (130, "page", PAGE), (290, "page", [])]
-    assert 260 < _quiet_for([], shown, "click 640 310") < 420
 
 
 def test_one_line_that_may_open_something_is_enough_for_the_careful_wait():
