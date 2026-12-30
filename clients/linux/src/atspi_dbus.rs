@@ -13,7 +13,7 @@ use skynet_client_core::safety::StopFlag;
 use zbus::{Connection, DynamicType, OwnedObjectPath, OwnedVariant, Type, Variant, block_on};
 
 use crate::atspi::{
-    NO_ANSWER, NodeInfo, ObjRef, Source, act_error, has_state, optional, state,
+    NO_ANSWER, NodeInfo, ObjRef, Source, UNREADABLE, act_error, has_state, optional, state,
 };
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
@@ -118,7 +118,11 @@ impl DbusSource {
             return Err(NO_ANSWER.into());
         }
         block_on(self.conn.call_method(Some(dest), path, Some(iface), method, body))
-            .map_err(failed)?
+            .map_err(|err| match err {
+                // The app's own "no", or none in time. Else zbus dropped its reply.
+                zbus::Error::MethodError(..) | zbus::Error::InputOutput(_) => failed(err),
+                _ => UNREADABLE.into(),
+            })?
             .body()
             .deserialize::<R>()
             .map_err(e)
