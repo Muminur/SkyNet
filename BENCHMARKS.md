@@ -255,3 +255,29 @@ The time a task spends in the Windows app and the brain, from the request to the
 What changed: the app and the brain now go on when something happens (a request, a message, the next frame being due, the end of a turn) instead of at their next look, and Dry-run no longer sits out a wait it only plans. That wait is most of the gain of `dryrun-notepad`, and a good part of the gain of the mean.
 
 The model still takes most of the time. A real call took about 1.8 s the same day (Gemini 3.1 Flash Lite through OpenRouter), roughly 80 to 90% of a step. With three such calls, `background-type-3turns` goes from about 6.2 s to 5.9 s, 4% less.
+
+### The wait between two steps
+
+SkyNet asks the model for the next step only once the app has finished drawing. Since 0.4.0 the client says when the screen is at rest, instead of a fixed wait of 300 ms. The same recorded tasks, but `background-type-1turn` takes two model calls: its reply holds an action and `done`, and the model looks at the result once more.
+
+2 runs each, in turn, each case replayed 5 times per run. Intel Core i5-10500, Windows 11, 1920x1080, 2026-12-30. Commits 0ef7a9c and 80d0442. Raw: [`windows/step-wait.json`](benchmarks/windows/step-wait.json).
+
+| case | before (ms) | after (ms) | change (ms) |
+|---|---:|---:|---:|
+| `background-type-1turn` | 536 | 390 | -145 |
+| `background-type-3turns` | 1078 | 726 | -353 |
+| `background-type-3turns-slowtree` | 1185 | 1134 | -51 |
+| `drive-notepad-3turns` | 900 | 634 | -266 |
+| `dryrun-notepad` | 32 | 32 | +0 |
+| `guide-format-menu` | 24 | 23 | -1 |
+| **mean of the cases** | 626 | 490 | -136 |
+
+Model requests sent too early, on a picture that was not finished yet, on simulated screens:
+
+| screen | before | after |
+|---|---:|---:|
+| a button lights up, its page comes 250 ms later | 33 of 60 | 0 of 60 |
+| two halves, 150 ms apart | 5 of 100 | 0 of 100 |
+| two halves, 250 ms apart | 32 of 100 | 58 of 100 |
+
+The last row got worse: an app that draws a large part, pauses for longer than about 160 ms and then draws the rest is now taken to be done sooner.

@@ -56,9 +56,9 @@ def test_the_prose_carries_no_number_of_its_own(report):
 
 
 def test_the_windows_runs_are_complete_and_shown(report):
-    assert [p.name for p in (report.RUNS / "windows").iterdir()] == ["local-overhead.json"]
-    data = report.load("windows/local-overhead", report.RUNS)
-    for side in (data["before"], data["after"]):
+    assert sorted(p.name for p in (report.RUNS / "windows").iterdir()) == ["local-overhead.json", "step-wait.json"]
+    both = [report.load(f"windows/{name}", report.RUNS) for name in ("local-overhead", "step-wait")]
+    for side in (data[k] for data in both for k in ("before", "after")):
         assert side["cases"].keys() == report.WINDOWS_CASES.keys()
         for i, mean in enumerate(side["mean"]):  # each run's number is the mean of its cases
             assert mean == pytest.approx(sum(c[i] for c in side["cases"].values()) / len(side["cases"]), abs=0.1)

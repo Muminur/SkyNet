@@ -1,0 +1,100 @@
+{
+ "what": "local time per task in ms (model time left out), one value per run; too_early: model requests planned on a picture that was not finished, of so many, on simulated screens",
+ "date": "2026-12-30",
+ "machine": "Intel Core i5-10500, Windows 11, 1920x1080",
+ "rounds": 5,
+ "before": {
+  "commit": "0ef7a9c",
+  "mean": [
+   634.8,
+   617.1
+  ],
+  "cases": {
+   "background-type-1turn": [
+    570.8,
+    500.7
+   ],
+   "background-type-3turns": [
+    1106.5,
+    1049.9
+   ],
+   "background-type-3turns-slowtree": [
+    1175.8,
+    1194.6
+   ],
+   "drive-notepad-3turns": [
+    896.5,
+    903.6
+   ],
+   "dryrun-notepad": [
+    35.1,
+    29.6
+   ],
+   "guide-format-menu": [
+    24.0,
+    24.3
+   ]
+  },
+  "too_early": {
+   "a button lights up, its page comes 250 ms later": [
+    33,
+    60
+   ],
+   "two halves, 150 ms apart": [
+    5,
+    100
+   ],
+   "two halves, 250 ms apart": [
+    32,
+    100
+   ]
+  }
+ },
+ "after": {
+  "commit": "80d0442",
+  "mean": [
+   489.33,
+   490.62
+  ],
+  "cases": {
+   "background-type-1turn": [
+    410.2,
+    370.6
+   ],
+   "background-type-3turns": [
+    710.7,
+    740.5
+   ],
+   "background-type-3turns-slowtree": [
+    1125.0,
+    1142.7
+   ],
+   "drive-notepad-3turns": [
+    634.9,
+    633.2
+   ],
+   "dryrun-notepad": [
+    31.8,
+    33.1
+   ],
+   "guide-format-menu": [
+    23.4,
+    23.4
+   ]
+  },
+  "too_early": {
+   "a button lights up, its page comes 250 ms later": [
+    0,
+    60
+   ],
+   "two halves, 150 ms apart": [
+    0,
+    100
+   ],
+   "two halves, 250 ms apart": [
+    58,
+    100
+   ]
+  }
+ }
+}

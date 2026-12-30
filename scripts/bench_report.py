@@ -282,6 +282,43 @@ def windows_section(runs_dir: Path) -> list[str]:
         f"The model still takes most of the time. A real call took about {call['ms'] / 1000:.1f} s the same day "
         f"({call['model']}), roughly {call['share']} of a step. With three such calls, `{three}` goes from about "
         f"{old / 1000:.1f} s to {new / 1000:.1f} s, {(old - new) / old * 100:.0f}% less.",
+        *step_wait(runs_dir),
+    ]
+
+
+def step_wait(runs_dir: Path) -> list[str]:
+    """The wait between two steps, before and after the client said when the screen is at rest."""
+    name = "windows/step-wait"
+    data = load(name, runs_dir)
+    before, after = data["before"], data["after"]
+    rows = [(f"`{c}`", before["cases"][c], after["cases"][c]) for c in WINDOWS_CASES]
+    rows.append(("**mean of the cases**", before["mean"], after["mean"]))
+    early = before["too_early"].keys()
+    return [
+        "",
+        "### The wait between two steps",
+        "",
+        "SkyNet asks the model for the next step only once the app has finished drawing. Since 0.4.0 the client says "
+        "when the screen is at rest, instead of a fixed wait of 300 ms. The same recorded tasks, but "
+        "`background-type-1turn` takes two model calls: its reply holds an action and `done`, and the model looks "
+        "at the result once more.",
+        "",
+        f"{len(before['mean'])} runs each, in turn, each case replayed {data['rounds']} times per run. "
+        f"{data['machine']}, {data['date']}. Commits {before['commit']} and {after['commit']}. "
+        f"Raw: [`{name}.json`](benchmarks/{name}.json).",
+        "",
+        "| case | before (ms) | after (ms) | change (ms) |",
+        "|---|---:|---:|---:|",
+        *(f"| {label} | {_mean(b):.0f} | {_mean(a):.0f} | {_mean(a) - _mean(b):+.0f} |" for label, b, a in rows),
+        "",
+        "Model requests sent too early, on a picture that was not finished yet, on simulated screens:",
+        "",
+        "| screen | before | after |",
+        "|---|---:|---:|",
+        *("| {} | {} of {} | {} of {} |".format(s, *before["too_early"][s], *after["too_early"][s]) for s in early),
+        "",
+        "The last row got worse: an app that draws a large part, pauses for longer than about 160 ms and then draws "
+        "the rest is now taken to be done sooner.",
     ]
 
 
