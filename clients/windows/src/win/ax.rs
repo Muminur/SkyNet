@@ -842,9 +842,7 @@ impl Reader {
             };
             self.hidden = false;
             let mut e = self.read(&root, false, Above::NoField, 0)?;
-            if e.window == 0 {
-                e.window = hwnd; // a Store app is read from a window inside the listed one
-            }
+            e.window = uia::read_from(e.window, hwnd);
             map_rects(&mut e, region, frame);
             self.last.push(e);
             self.windows.push(hwnd);
@@ -1002,7 +1000,7 @@ impl Reader {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use skynet_client_core::privacy::element_table;
+    use skynet_client_core::privacy::{self, element_table};
     use skynet_client_core::protocol::SECURE_FIELD_ELEMENT;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Child, ChildStdout, Command, Stdio};
@@ -1682,6 +1680,28 @@ pub(super) mod tests {
         }
         let both = open(&mut reader);
         assert!(both.len() == 2 && both.iter().all(Option::is_some), "{both:?}");
+    }
+
+    #[test]
+    fn a_dialog_that_is_listed_twice_is_the_same_place_both_times() {
+        let window = TestWindow::open();
+        // SAFETY: a posted message without pointers to the test's own window.
+        unsafe { PostMessageW(Some(probe::hwnd(window.top)), DIALOG, WPARAM(0), LPARAM(0)) }.unwrap();
+        let mut reader = Reader::new(true).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let places = loop {
+            // (Wider than the window: the dialog is beside it.)
+            let nodes = reader.tree(window.target, [-30000.0, -30000.0, 800.0, 300.0], [800, 300]).unwrap();
+            let (table, places, _) = privacy::placed_table(&nodes, window.target, [800, 300]);
+            let id = Some(DIALOG_TEXT_ID.to_string());
+            let found: Vec<_> = table.iter().zip(places).filter(|(e, _)| e.id == id).map(|(_, p)| p).collect();
+            if found.len() == 2 {
+                break found;
+            }
+            assert!(Instant::now() < end, "the dialog is not listed twice");
+        };
+        assert_eq!(places[0], places[1]);
+        assert_ne!(places[0], privacy::Place::default(), "it is a place at all");
     }
 
     /// UI Automation lists a dialog by itself and once more inside the window
