@@ -64,13 +64,18 @@ fn brain_that(m: &Mock, answers: &str) -> Brain {
 /// `brain_that` with this decider, and this long (seconds) for the screen to
 /// react to a line.
 fn brain_with(m: &Mock, answers: &str, decider: &str, response_s: &str) -> Brain {
+    brain_of(m, answers, decider, response_s, 0)
+}
+
+/// `turns`: the turn limit (0: the usual one).
+fn brain_of(m: &Mock, answers: &str, decider: &str, response_s: &str, turns: u32) -> Brain {
     let home = home();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_skynet-brain"));
     cmd.args(["--port", "0", "--print-port", "--provider", "ollama:test", "--decider", decider]);
     cmd.env("USERPROFILE", &home).env("HOME", &home).env_remove("SKYNET_DATA_DIR");
     cmd.env("SKYNET_OLLAMA_BASE_URL", format!("{}/v1", m.base));
     cmd.env("SKYNET_FAKE_ANSWERS", answers).env("SKYNET_DRIVE_ALLOWED", "1");
-    cmd.env("SKYNET_APP_RESPONSE_TIMEOUT_S", response_s);
+    cmd.env("SKYNET_APP_RESPONSE_TIMEOUT_S", response_s).env("SKYNET_MAX_TURNS", turns.to_string());
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
@@ -1012,8 +1017,7 @@ fn the_same_lines_written_with_done_again_run_once() {
     assert_eq!((state.as_str(), raw.acted().len()), ("done", 3), "{:?}", raw.acted());
 }
 
-/// The lines are remembered only while nothing else is done, and only when all of them ran;
-/// what does not act on the app is said again, and a wait is not waited for again.
+/// The lines are remembered only while nothing else is done; what does not act on the app is said again, and a wait is not waited for again.
 #[test]
 fn which_lines_written_again_with_done_run() {
     let start = |replies: &[&str]| {
@@ -1035,7 +1039,7 @@ fn which_lines_written_again_with_done_run() {
     let (_m, _b, mut raw) = start(&[both, both, done]);
     raw.refuse = vec![("click 500", "uia: act: The element is not available.")];
     ask(&mut raw, "save it");
-    assert_eq!(raw.acted().len(), 4, "one of them did not run: {:?}", raw.acted());
+    assert_eq!(raw.acted().len(), 4, "one of them failed: {:?}", raw.acted());
 
     let waits = "click 200 300\nwait 20\nsay \"Saved.\"\ndone \"saved\"\n";
     let (_m, _b, mut raw) = start(&[waits, waits, done]);
@@ -1081,7 +1085,18 @@ fn the_user_hears_of_lines_that_were_not_run() {
     ask(&mut raw, "save it");
     assert_eq!(raw.acted().len(), 1);
     let (_, said) = stop_message(&raw);
-    assert!(said.contains("the actions it wrote a second time were not run again"), "{said}");
+    let not_run = "the actions it wrote a second time were not run again";
+    assert!(said.contains(not_run), "{said}");
+    // A reply that is cut off on the last turn.
+    let cut = json!({"choices": [{"delta": {"content": "click 200 300\ndone \"sa"}, "finish_reason": "length"}]});
+    let (_m, _b, mut raw) = start_on(vec![chat(again), sse(&[cut], true)], session_data("background", "windows"), |m| {
+        brain_of(m, "{}", "local", "0.5", 2)
+    });
+    raw.clicks_show = true;
+    ask(&mut raw, "save it");
+    assert_eq!(raw.acted().len(), 1);
+    let (_, said) = stop_message(&raw);
+    assert_eq!(said, format!("Stopped after 2 turns without finishing: {not_run}"));
 }
 
 /// Nothing was posted for a refused line, so nothing on screen can answer it:

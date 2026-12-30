@@ -424,6 +424,9 @@ pub(crate) mod tests {
         let ticker = told(&[(1.0, "a", tick), (1.25, "b", &[280, 100, 20, 20]), (1.5, "c", tick)]).moving(0.5, 1.6).unwrap();
         dialog.get_mut(6).unwrap().changed_rect = Some(vec![100, 100, 200, 20]);
         assert_eq!(dialog.last_outside_t(&ticker, 1.6, None), Some(1.9));
+        let falls = told(&[(1.0, "a", tick), (1.25, "b", &[100, 280, 20, 20]), (1.5, "c", tick)]).moving(0.5, 1.6).unwrap();
+        dialog.get_mut(6).unwrap().changed_rect = Some(vec![100, 100, 20, 200]);
+        assert_eq!(dialog.last_outside_t(&falls, 1.6, None), Some(1.9));
         // A panel of 400 x 300 is no spinner.
         let panel: &[i64] = &[300, 200, 400, 300];
         assert_eq!(told(&[(1.0, "a", panel), (1.25, "b", panel), (1.5, "c", panel)]).moving(0.5, 1.6), None);

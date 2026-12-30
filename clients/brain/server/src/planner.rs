@@ -3384,9 +3384,7 @@ impl Brain {
                     if !last_done {
                         if self.not_run.is_empty() {
                             self.feedback.push(UNSEEN_DONE.into());
-                            if self.turn_acts.iter().all(|(_, ran)| *ran) {
-                                self.unseen_acts = self.turn_acts.iter().map(|(line, _)| line.clone()).collect();
-                            }
+                            self.unseen_acts = all_that_ran(&self.turn_acts);
                         } else {
                             self.feedback.push(not_run_again(&self.not_run));
                         }
@@ -3657,6 +3655,12 @@ type LineMarks = (Option<f64>, Option<f64>);
 /// a drag, and a `move` alone may open a menu.
 fn acts(cmd: &Command) -> bool {
     is(&cmd.verb, MUTATING) || matches!(cmd.verb.as_str(), "move" | "release")
+}
+
+/// A turn's action lines, or none when one of them did not run: written again
+/// they are then no second time.
+fn all_that_ran(acts: &[(String, bool)]) -> Vec<String> {
+    if acts.iter().all(|(_, ran)| *ran) { acts.iter().map(|(line, _)| line.clone()).collect() } else { vec![] }
 }
 
 /// A line that may open something, so that a small change right after it is no
@@ -5083,6 +5087,18 @@ mod tests {
         let took = start.elapsed().as_millis();
         app.join().unwrap();
         took
+    }
+
+    /// The lines that are not to run again belong to one task, and all of them ran.
+    #[test]
+    fn lines_are_remembered_for_one_task_and_only_when_all_ran() {
+        let line = |s: &str, ran| (s.to_string(), ran);
+        assert_eq!(all_that_ran(&[line("a", true), line("b", true)]), ["a", "b"]);
+        assert!(all_that_ran(&[line("a", true), line("b", false)]).is_empty());
+        let (mut b, _rx, _) = shaky(vec![]); // it answers without a command
+        b.unseen_acts = vec!["click 10 10".into()];
+        b.run("another task").unwrap();
+        assert!(b.unseen_acts.is_empty());
     }
 
     /// `#3` of another table may be another element.

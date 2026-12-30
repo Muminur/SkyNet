@@ -255,8 +255,7 @@ mod tests {
     fn what_follows_a_small_change_is_seen_in_time() {
         for since_look in (0..250).step_by(5) {
             for page in (60..330).step_by(10) {
-                let mut looks = Looks::default();
-                looks.due = ms(1000 - since_look + 250);
+                let mut looks = Looks { due: ms(1000 - since_look + 250), ..Looks::default() };
                 looks.command_ran(ms(1000));
                 let mut seen: Vec<Duration> = vec![]; // the button, then the page
                 while seen.len() < 2 {
@@ -287,6 +286,7 @@ mod tests {
         looks.looked(ms(50), ms(50), Look::Changed);
         looks.looked(ms(130), ms(130), Look::Same);
         assert!(looks.tells_rest(ms(210)));
+        assert!(!looks.tells_rest(ms(350)), "a look that was held up: the brain has gone on");
         looks.start(ms(140));
         assert!(!looks.tells_rest(ms(210)));
         // A screen that never rests is never told to.
