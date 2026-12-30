@@ -164,6 +164,9 @@ impl NodeInfo {
 /// because the time of the walk was over. Any other error is the object's own
 /// (it is gone, say), and the walk goes on.
 pub const NO_ANSWER: &str = "at-spi: the app did not answer in time";
+/// The error of a call whose answer the bus passed on and zbus finds invalid.
+/// The object may well have what was asked for.
+pub const UNREADABLE: &str = "at-spi: the app's answer could not be read";
 /// The error of a read that got nothing out of the app.
 pub const NO_TREE: &str = "at-spi: the app did not answer in time, so its elements could not be read";
 /// "uia: act:" is what the brain knows as an action that may have happened,
@@ -173,7 +176,7 @@ pub const TEXT_CUT: &str = "uia: act: the field did not take all of the text";
 
 /// The error of an action whose call failed with `why`.
 pub fn act_error(why: String) -> String {
-    if why == NO_ANSWER { MAYBE_ACTED.into() } else { why }
+    if why == NO_ANSWER || why == UNREADABLE { MAYBE_ACTED.into() } else { why }
 }
 
 /// How a toolkit counts the length of the text in EditableText.InsertText.
@@ -247,6 +250,15 @@ pub fn optional<T: Default>(r: Result<T, String>) -> Result<T, String> {
     }
 }
 
+/// [`optional`] for what decides where a text goes and how long it is: an
+/// answer that cannot be read is no sign that the object lacks it.
+fn known<T: Default>(r: Result<T, String>) -> Result<T, String> {
+    match r {
+        Err(why) if why == UNREADABLE => Err(why),
+        r => optional(r),
+    }
+}
+
 /// Inserted text is read back this often, this long apart: an app may take a
 /// moment to show it.
 const READ_BACK: (u32, Duration) = (5, Duration::from_millis(50));
@@ -281,10 +293,10 @@ pub fn press(src: &mut dyn Source, o: &ObjRef, preferred: &[&str], stop: &StopFl
 pub fn insert(src: &mut dyn Source, o: &ObjRef, text: &str, stop: &StopFlag) -> Result<(), String> {
     // An app that does not answer now gets nothing: a default in place of its
     // answer could put the text in the wrong place, or garbage after it.
-    let caret = unless_stopped(stop, optional(src.caret(o).map(Some)))?;
-    let before = unless_stopped(stop, optional(src.text_length(o).map(Some)))?;
+    let caret = unless_stopped(stop, known(src.caret(o).map(Some)))?;
+    let before = unless_stopped(stop, known(src.text_length(o).map(Some)))?;
     let position = caret.filter(|c| *c >= 0).or(before).unwrap_or(0);
-    let units = TextUnits::of(&unless_stopped(stop, optional(src.toolkit(o)))?);
+    let units = TextUnits::of(&unless_stopped(stop, known(src.toolkit(o)))?);
     // The field may have become a password field since the tree was read:
     // nothing goes into one, and its text is never read back.
     let now = NodeInfo {
@@ -689,6 +701,8 @@ pub mod tests {
         pub calls: usize,
         /// Raised at that call, as a person who presses Esc twice meanwhile.
         pub stop_at: Option<(usize, StopFlag)>,
+        /// The answer to that call cannot be read.
+        pub garbled_at: Option<usize>,
     }
 
     pub fn obj(bus: &str, path: &str) -> ObjRef {
@@ -717,6 +731,9 @@ pub mod tests {
             let hung = self.hung.contains(o);
             let took = if hung { Duration::from_secs(1) } else { self.slow };
             self.clock.set(self.clock.get() + took);
+            if self.garbled_at == Some(self.calls) {
+                return Err(UNREADABLE.into());
+            }
             if hung { Err(NO_ANSWER.into()) } else { Ok(()) }
         }
 
@@ -1177,6 +1194,21 @@ pub mod tests {
                 assert_eq!(inserted, Ok(()), "the text was on its way already");
             }
         }
+    }
+
+    /// The caret, the length, the toolkit and the two roles: a default in
+    /// place of one would put the text elsewhere, or garbage after it, or
+    /// miss a password field.
+    #[test]
+    fn nothing_is_typed_after_an_answer_that_cannot_be_read() {
+        for at in 1..=5 {
+            let mut bus = FakeBus::fixture();
+            bus.garbled_at = Some(at);
+            let inserted = insert(&mut bus, &obj(":1.5", "/name"), "x", &StopFlag::default());
+            assert_eq!(inserted, Err(UNREADABLE.into()), "call {at}");
+            assert!(bus.acted.is_empty(), "call {at}");
+        }
+        assert_eq!(act_error(UNREADABLE.into()), MAYBE_ACTED, "the action itself may have happened");
     }
 
     #[test]

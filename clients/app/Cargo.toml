@@ -26,8 +26,8 @@ ed25519-dalek = { version = "=2.2.0", default-features = false }
 # The popover, disclosure, settings and confirm pill: declarative native UI,
 # used under its royalty-free desktop license (attribution in About). The
 # software renderer and the winit backend only: no GPU stack, builds with
-# the GNU toolchain. Windows only, as the app is: on Linux it would bring a
-# zbus with a known flaw (clients/deny.toml).
+# the GNU toolchain. Windows only, as the app is: on Linux it would bring
+# a zbus of its own (clients/deny.toml).
 slint = { version = "=1.15.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
 # The real capture, accessibility, input and Esc-twice hooks.
 skynet-windows.workspace = true

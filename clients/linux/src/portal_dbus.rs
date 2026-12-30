@@ -236,12 +236,13 @@ fn read_event<T>(msg: &zbus::Message, with: impl FnOnce(SessionEvent) -> T) -> O
             Some(with(SessionEvent::OwnerChanged { name: &name }))
         }
         ("org.freedesktop.portal.GlobalShortcuts", "Activated") => {
-            let (session, id, _ts, _o) = body
-                .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedVariant>)>()
-                .ok()?;
-            Some(with(SessionEvent::Activated {
-                session: session.as_str(),
-                id: &id,
+            let read = body.deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedVariant>)>();
+            Some(with(match &read {
+                Ok((session, id, _ts, _o)) => SessionEvent::Activated {
+                    session: session.as_str(),
+                    id,
+                },
+                Err(_) => SessionEvent::UnreadKeys,
             }))
         }
         _ => None,

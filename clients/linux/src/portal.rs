@@ -102,6 +102,8 @@ pub enum SessionEvent<'a> {
     OwnerChanged { name: &'a str },
     /// GlobalShortcuts.Activated.
     Activated { session: &'a str, id: &'a str },
+    /// An Activated that cannot be read: keys were pressed, not known which.
+    UnreadKeys,
 }
 
 /// Why the session `ours` is over, when `event` means that it is.
@@ -111,7 +113,7 @@ pub fn session_over(event: SessionEvent, ours: &str) -> Option<&'static str> {
         SessionEvent::OwnerChanged { name } => {
             (name == DESTINATION).then_some("the desktop's portal service quit or restarted")
         }
-        SessionEvent::Activated { .. } => None,
+        SessionEvent::Activated { .. } | SessionEvent::UnreadKeys => None,
     }
 }
 
@@ -121,6 +123,7 @@ pub fn session_over(event: SessionEvent, ours: &str) -> Option<&'static str> {
 pub fn shortcut_signal(event: SessionEvent, ours: &str) -> Option<Signal> {
     match event {
         SessionEvent::Activated { session, id } if session == ours => monitor::shortcut_activated(id),
+        SessionEvent::UnreadKeys => Some(Signal::Stop), // rather once too often
         other => session_over(other, ours).map(|_| Signal::Stop),
     }
 }
@@ -272,6 +275,8 @@ mod tests {
         assert_eq!(signal(SessionEvent::Activated { session: ours, id }), Some(Signal::Stop));
         assert_eq!(signal(SessionEvent::Activated { session: other, id }), None);
         assert_eq!(signal(SessionEvent::Activated { session: ours, id: "x" }), None);
+        assert_eq!(signal(SessionEvent::UnreadKeys), Some(Signal::Stop));
+        assert_eq!(session_over(SessionEvent::UnreadKeys, ours), None);
         // The session closed, or the portal's service restarted.
         assert_eq!(signal(SessionEvent::Closed { session: ours }), Some(Signal::Stop));
         assert_eq!(signal(SessionEvent::Closed { session: other }), None);
