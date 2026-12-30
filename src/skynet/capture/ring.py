@@ -15,12 +15,16 @@ from ..types import Frame
 # A part of the picture that moves by itself (a spinner, a ticker, a small
 # video), as in the Rust brain (frames.rs `Moving`): so many changes since the
 # model was asked, the last at most a second ago, all within one area no bigger
-# than this share of the picture. Fewer may be an app that still draws, and a
-# video that fills the window says nothing about the rest.
+# than this share of the picture (a ticker as wide as the window and one line
+# high has it, or an animation of 200 x 200). Fewer may be an app that still
+# draws, and a video that fills the window says nothing about the rest.
 MOVING_CHANGES = 3
 MOVING_LATELY_S = 1.0
-MOVING_SHARE = 0.25
+MOVING_SHARE = 0.04
 MOVING_MARGIN = 8  # pixels a change may reach past the area
+# The heartbeat that says that the screen is at rest comes this soon after the
+# frame with the change; a usual one a second after it.
+REST_WITHIN_S = 0.5
 
 
 @dataclass(frozen=True)
@@ -29,15 +33,20 @@ class Moving:
     the view it was seen in."""
 
     area: tuple[float, float, float, float]  # left, top, right, bottom
+    # Width and height of its largest single change: a panel that opens in the
+    # area is no change of its own.
+    most: tuple[float, float]
     view: tuple[Any, ...]
 
     def holds(self, f: Frame) -> bool:
-        """Everything that changed in `f` lies in the area."""
+        """Everything that changed in `f` lies in the area, and is about as
+        large as what changes there."""
         rect, m = _rect_of(f), MOVING_MARGIN
         if not f.changed or rect is None or _view(f) != self.view:
             return False
         (left, top, right, bottom), a = rect, self.area
-        return left >= a[0] - m and top >= a[1] - m and right <= a[2] + m and bottom <= a[3] + m
+        within = left >= a[0] - m and top >= a[1] - m and right <= a[2] + m and bottom <= a[3] + m
+        return within and right - left <= self.most[0] + 2 * m and bottom - top <= self.most[1] + 2 * m
 
 
 def _view(f: Frame) -> tuple[Any, ...]:
@@ -165,25 +174,36 @@ class FrameRing:
         with self._lock:
             return next((f.t for f in reversed(self._frames) if f.changed or f.seq in self._differ), None)
 
-    def rest_after(self, t: float, client_t: float | None = None) -> tuple[int, int] | None:
+    def rest_after(self, t: float, client_t: float | None = None, least: float = 0.0) -> bool:
         """The screen changed after a line and has come to rest: the newest
         frame is one of which the client says that it shows the same picture (a
-        heartbeat, `changed_rect: []`). Its seq, and the seq of the frame with
-        the change."""
-        with self._lock:
-            change = next((f for f in reversed(self._frames) if f.changed), None)
-            if change is None or self._pending is not None or self._frames[-1].meta.get("changed_rect") != []:
-                return None
-            rest = self._frames[-1]
-            return (rest.seq, change.seq) if rest.seq > change.seq and shows_after(change, t, client_t) else None
+        heartbeat, `changed_rect: []`). `least`: only after a change of at least
+        this share of the picture."""
 
-    def picture_seq(self, seq: int) -> int:
-        """The seq of the frame that brought the picture of frame `seq`: an
-        earlier one when the client said that this one shows the same (a
-        heartbeat)."""
+        def large(f: Frame) -> bool:
+            left, top, right, bottom = _rect_of(f) or (0, 0, 0, 0)
+            return least <= 0 or (right - left) * (bottom - top) >= least * f.width * f.height
+
         with self._lock:
-            frames = [f for f in self._frames if f.seq <= seq and f.meta.get("changed_rect") != []]
-        return frames[-1].seq if frames else seq
+            if not self._frames or self._frames[-1].meta.get("changed_rect") != []:
+                return False
+            return any(f.changed and shows_after(f, t, client_t) and large(f) for f in self._frames)
+
+    def elements_seq(self, seq: int) -> int:
+        """The seq of the frame whose elements are those of the picture in frame
+        `seq`: the one before it when `seq` only says, with the same bytes, that
+        the screen is at rest since. Any other frame, a usual heartbeat too,
+        needs elements of its own: they may have changed since."""
+        with self._lock:
+            frames = list(self._frames)
+            differ = set(self._differ)
+        for change, rest in zip(frames, frames[1:]):
+            if rest.seq == seq:
+                a, b = change.meta.get("captured"), rest.meta.get("captured")
+                after = rest.t - change.t if a is None or b is None else b - a
+                same = rest.meta.get("changed_rect") == [] and seq not in differ
+                return change.seq if same and change.changed and after < REST_WITHIN_S else seq
+        return seq
 
     def moving(self, since: float, now: float) -> Moving | None:
         """The part of the picture that has been moving by itself since
@@ -200,7 +220,8 @@ class FrameRing:
         share = (area[2] - area[0]) * (area[3] - area[1])
         if share > MOVING_SHARE * frames[-1].width * frames[-1].height:
             return None
-        return Moving(area, _view(frames[-1]))
+        most = max(r[2] - r[0] for r in rects), max(r[3] - r[1] for r in rects)
+        return Moving(area, most, _view(frames[-1]))
 
     def last_outside_t(self, moving: Moving, t: float, client_t: float | None = None) -> float | None:
         """`last_differing_t` for what changed outside `moving`, once a line had

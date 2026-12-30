@@ -96,6 +96,8 @@ struct Raw {
     /// After every click a caret at once, and the new picture only a moment
     /// later: after the wait for the screen, in the pause before the next turn.
     clicks_late: bool,
+    /// Every click and text changes a spot as large as a button, and then the client says that the screen is at rest.
+    lights_up: bool,
     /// The same for every `press`: a new picture each time, for a press that is refused.
     presses_blink: bool,
 }
@@ -118,7 +120,7 @@ impl Raw {
         let url = format!("ws://127.0.0.1:{}/v1/session", b.port);
         let ws = tungstenite::client::client(url, stream).unwrap().0;
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None, clicks_show: false, clicks_blink: false, clicks_late: false, presses_blink: false }
+        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None, clicks_show: false, clicks_blink: false, clicks_late: false, lights_up: false, presses_blink: false }
     }
 
     fn send(&mut self, kind: &str, data: Value) {
@@ -202,6 +204,11 @@ impl Raw {
                         std::thread::sleep(Duration::from_millis(150));
                         let meta = json!({"captured": at + 0.5, "changed_rect": [100, 100, 800, 500]});
                         self.send_frame(at + 0.5, format!("picture {}", self.seq).as_bytes(), meta);
+                    }
+                    if self.lights_up && cmds.iter().any(|c| c["line"].as_str().is_some_and(|l| l.starts_with("click") || l.starts_with("type"))) {
+                        let (at, lit) = (5.0 + self.seq as f64, format!("lit {}", self.seq));
+                        self.send_frame(at, lit.as_bytes(), json!({"captured": at, "changed_rect": [600, 300, 80, 24]}));
+                        self.send_frame(at + 0.2, lit.as_bytes(), json!({"captured": at + 0.2, "changed_rect": []}));
                     }
                     if self.presses_blink && cmds.iter().any(|c| c["line"].as_str().is_some_and(|l| l.starts_with("press"))) {
                         let at = 5.0 + self.seq as f64;
@@ -1003,6 +1010,78 @@ fn the_same_lines_written_with_done_again_run_once() {
     assert_eq!((state.as_str(), raw.acted().len()), ("done", 5), "{:?}", raw.acted());
     let (_m, _b, raw, state) = task(&[all, "click 200 300\ndone \"typed\"\n", "done \"typed\"\n"]);
     assert_eq!((state.as_str(), raw.acted().len()), ("done", 3), "{:?}", raw.acted());
+}
+
+/// The lines are remembered only while nothing else is done, and only when all of them ran;
+/// what does not act on the app is said again, and a wait is not waited for again.
+#[test]
+fn which_lines_written_again_with_done_run() {
+    let start = |replies: &[&str]| {
+        let replies = replies.iter().map(|r| chat(r)).collect();
+        let (m, b, mut raw) = start_on(replies, session_data("background", "windows"), |m| brain_with(m, "{}", "local", "0.5"));
+        raw.clicks_show = true;
+        (m, b, raw)
+    };
+    let done = "done \"saved\"\n";
+    let again = "click 200 300\ndone \"saved\"\n";
+    let (_m, _b, mut raw) = start(&[again, "click 500 300\n", again, done, again, done]);
+    assert_eq!(ask(&mut raw, "save it")["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(raw.acted().len(), 3, "another action came between");
+    raw.seen.clear();
+    assert_eq!(ask(&mut raw, "save it again")["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(raw.acted().len(), 1, "another task");
+
+    let both = "click 200 300\nclick 500 300\ndone \"saved\"\n";
+    let (_m, _b, mut raw) = start(&[both, both, done]);
+    raw.refuse = vec![("click 500", "uia: act: The element is not available.")];
+    ask(&mut raw, "save it");
+    assert_eq!(raw.acted().len(), 4, "one of them did not run: {:?}", raw.acted());
+
+    let waits = "click 200 300\nwait 20\nsay \"Saved.\"\ndone \"saved\"\n";
+    let (_m, _b, mut raw) = start(&[waits, waits, done]);
+    assert_eq!(ask(&mut raw, "save it")["data"]["state"], "done", "{:?}", raw.seen);
+    let sent = |verb: &str| {
+        let lines = raw.seen.iter().filter(|m| m["type"] == "computer.commands").flat_map(|m| m["data"]["cmds"].as_array().unwrap());
+        lines.filter(|c| c["line"].as_str().is_some_and(|l| l.starts_with(verb))).count()
+    };
+    assert_eq!((sent("click"), sent("wait"), sent("say")), (1, 1, 2));
+}
+
+/// The button lights up at once and the client says that the screen is at rest: a click, also one with
+/// text after it, is given its 300 ms, and typed text is not.
+#[test]
+fn a_click_whose_button_lights_up_is_given_its_time() {
+    let took = |lines: &str| {
+        let replies = vec![chat(lines), chat("done \"ok\"\n")];
+        let (_m, _b, mut raw) =
+            start_on(replies, session_data("background", "windows"), |m| brain_with(m, "{}", "local", "0.5"));
+        raw.lights_up = true;
+        let start = Instant::now();
+        assert_eq!(ask(&mut raw, "fill it in")["data"]["state"], "done", "{:?}", raw.seen);
+        start.elapsed()
+    };
+    // The soonest of three: a busy PC can hold up any one of them.
+    let least = |lines: &str| (0..3).map(|_| took(lines)).min().unwrap();
+    let typed = least("type \"hello\"\n");
+    for lines in ["click 200 300\n", "click 200 300\ntype \"hello\"\n", "type \"hello\\n\"\n"] {
+        let t = least(lines);
+        println!("{lines:?}: {t:?}, typed text: {typed:?}");
+        assert!(t > typed + Duration::from_millis(150), "{lines}: {t:?} {typed:?}");
+    }
+}
+
+/// No turn follows in which the model could look: the user hears that the lines did not run.
+#[test]
+fn the_user_hears_of_lines_that_were_not_run() {
+    let again = "click 200 300\ndone \"saved\"\n";
+    let (_m, _b, mut raw) = start_on(vec![chat(again); 4], session_data("background", "windows"), |m| {
+        brain_with(m, "{}", "local", "0.5")
+    });
+    raw.clicks_show = true;
+    ask(&mut raw, "save it");
+    assert_eq!(raw.acted().len(), 1);
+    let (_, said) = stop_message(&raw);
+    assert!(said.contains("the actions it wrote a second time were not run again"), "{said}");
 }
 
 /// Nothing was posted for a refused line, so nothing on screen can answer it:

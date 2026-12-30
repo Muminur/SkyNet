@@ -786,6 +786,58 @@ mod tests {
         assert_eq!(*grabs.borrow(), 2);
     }
 
+    /// A screen that each posted line changes, and that can be compared.
+    struct Lit(fakes::FakeCapture, fakes::FakeHandles);
+    impl Capture for Lit {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.0.displays()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            self.0.display_bounds(display)
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            self.0.windows()
+        }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            use crate::frame_gate::{COLS, ROWS};
+            let luma = if self.1.posted.borrow().is_empty() { 40 } else { 200 };
+            Ok(Frame { grid: Some(vec![luma; COLS * ROWS]), ..self.0.grab(display, plan)? })
+        }
+    }
+
+    /// The headless clients tell the brain that the screen is at rest too.
+    #[test]
+    fn the_brain_hears_that_the_screen_is_at_rest() {
+        let rects = |line: &str| {
+            let (transport, mut brain) = mem_pair();
+            let (mut backends, h) = fakes::backends(None);
+            backends.capture = Box::new(Lit(fakes::FakeCapture::new(), h));
+            let mut cfg = ClientConfig::new("test");
+            (cfg.mode, cfg.drive_consent) = (Mode::Drive, true);
+            cfg.heartbeat_s = 1000.0; // the usual one would come in between
+            let mut c = Client::new(cfg, transport, backends);
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            c.capture_once().unwrap();
+            let cmd = json!({"cmds": [{"cmd_id": "c_1", "line": line, "frame_seq": 1}]});
+            brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 9, &cmd)).unwrap();
+            assert_eq!(wait_for_task(&mut c, Duration::from_secs(1), ticking(10)), Err(TASK_TIMEOUT.into()));
+            let mut out = vec![];
+            while let Ok(Some(m)) = brain.recv(Duration::from_millis(1)) {
+                if let Incoming::Text(t) = m
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(&t)
+                    && v["type"] == ev::FRAME_META
+                {
+                    out.push(v["data"]["changed_rect"] == json!([]));
+                }
+            }
+            out
+        };
+        assert_eq!(rects("click 10 10"), [false, false, true], "first picture, what the click did, at rest");
+        assert_eq!(rects("wait 1"), [false], "nothing changed");
+    }
+
     /// The session keeps its newest 1000 results: a command after that many
     /// still brings the next look forward, and the printout says what it lacks.
     #[test]

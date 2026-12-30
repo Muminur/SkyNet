@@ -1001,12 +1001,19 @@ All offline; every URL is http://127.0.0.1.
   rest: a heartbeat (`changed_rect: []`) behind the frame with the change. The
   Windows and Linux clients send it 160 ms or a little more after the change
   (`looks.rs` of the client core); the elements read for that change are used,
-  not waited for again. An older client and the macOS one do not send it so
+  not waited for again. After a line that may open something (anything but
+  typing that stays in its field, focusing one, and scrolling; one such line in
+  the turn is enough) that ends the wait only once a tenth of the picture or
+  more changed: a button lights up at once, and the page it opens comes later.
+  A tenth is more than a bar of controls across the window, or a button and the
+  field that lost the focus to it in one form. Without such a change the 300 ms
+  hold. An older client and the macOS one do not send it so
   soon: 300 ms.
 - What moves by itself (a spinner, a ticker) does not hold the next turn up:
   the area in which every change since the model was asked lies, three or more
-  before the first action, the last within a second, at most a quarter of the
-  picture. That counts only once something changed outside that area after the
+  before the first action, the last within a second, at most a twenty-fifth of
+  the picture. A change in it that is larger than those seen before is one of
+  its own (a dialog). That counts only once something changed outside that area after the
   action; the picture outside then rests for 300 ms, counted from the action at
   the earliest. Until then, what the action did may lie in that area, and the
   wait is as long as ever.
@@ -1018,7 +1025,7 @@ All offline; every URL is http://127.0.0.1.
   the model is told so; without `done` they run (one more Tab on purpose), as
   do lines that differ, or whose `#N` is another element now. For that the
   lines wait until the reply differs or ends; in one that is cut off they do
-  not run. A `done` that is not accepted
+  not run. When no turn follows, the user hears that they were not run. A `done` that is not accepted
   four times in a row ends the task as unverified, three replies in a row
   without a command end it as stuck (there Python's message does not quote
   the model), and Python does not count turns that change nothing on screen: its

@@ -26,6 +26,10 @@ pub struct Frame {
     pub windows: Option<u32>,
 }
 
+/// The heartbeat that says that the screen is at rest comes this soon (seconds)
+/// after the frame with the change; a usual one a second after it.
+const REST_WITHIN_S: f64 = 0.5;
+
 /// How long (seconds) a client that says what changed in its frames is waited
 /// for: its word (`media.frame.meta`) comes right behind the pixels.
 pub const META_WAIT_S: f64 = 0.25;
@@ -37,7 +41,8 @@ pub const META_WAIT_S: f64 = 0.25;
 /// about the rest.
 const MOVING_CHANGES: usize = 3;
 const MOVING_LATELY_S: f64 = 1.0;
-const MOVING_SHARE: f64 = 0.25;
+/// (A ticker as wide as the window and one line high has it, or an animation of 200 x 200.)
+const MOVING_SHARE: f64 = 0.04;
 /// Pixels a change may reach past the area.
 const MOVING_MARGIN: i64 = 8;
 
@@ -47,19 +52,27 @@ const MOVING_MARGIN: i64 = 8;
 pub struct Moving {
     /// Left, top, right, bottom.
     area: [i64; 4],
+    /// Width and height of its largest single change: a panel that opens in
+    /// the area is no change of its own.
+    most: [i64; 2],
     size: (u32, u32),
     region: Option<[f64; 4]>,
     windows: Option<u32>,
 }
 
 impl Moving {
-    /// Everything that changed in `f` lies in the area.
+    /// Everything that changed in `f` lies in the area, and is about as large as what changes there.
     fn holds(&self, f: &Frame) -> bool {
         let m = MOVING_MARGIN;
         f.changed
             && self.sees(f)
             && rect_of(f).is_some_and(|[l, t, r, b]| {
-                l >= self.area[0] - m && t >= self.area[1] - m && r <= self.area[2] + m && b <= self.area[3] + m
+                l >= self.area[0] - m
+                    && t >= self.area[1] - m
+                    && r <= self.area[2] + m
+                    && b <= self.area[3] + m
+                    && r - l <= self.most[0] + 2 * m
+                    && b - t <= self.most[1] + 2 * m
             })
     }
 
@@ -191,35 +204,47 @@ impl FrameRing {
 
     /// The screen changed after a line (`changed_after`) and has come to rest:
     /// the newest frame is one of which the client says that it shows the same
-    /// picture (a heartbeat; `Looks::tells_rest`). Its seq, and the seq of the
-    /// frame with the change.
-    pub fn rest_after(&self, t: f64, client_t: Option<f64>) -> Option<(u64, u64)> {
-        let rest = self.newest().filter(|f| f.changed_rect.as_ref().is_some_and(Vec::is_empty))?;
-        let change = self.frames.iter().rev().find(|f| f.changed)?;
-        (self.pending.is_none() && rest.seq > change.seq && shows_after(change, t, client_t)).then_some((rest.seq, change.seq))
+    /// picture (a heartbeat; `Looks::tells_rest`). `least`: only after a change
+    /// of at least this share of the picture; 0: any.
+    pub fn rest_after(&self, t: f64, client_t: Option<f64>, least: f64) -> bool {
+        let share = |f: &Frame| {
+            let [l, t, r, b] = rect_of(f).unwrap_or_default();
+            (r - l) as f64 * (b - t) as f64 / (f.width as f64 * f.height as f64).max(1.0)
+        };
+        self.newest().is_some_and(|f| f.changed_rect.as_ref().is_some_and(Vec::is_empty))
+            && self.frames.iter().any(|f| f.changed && shows_after(f, t, client_t) && (least <= 0.0 || share(f) >= least))
     }
 
-    /// The seq of the frame that brought the picture of frame `seq`: an earlier
-    /// one when the client said that this one shows the same (a heartbeat).
-    pub fn picture_seq(&self, seq: u64) -> u64 {
-        let mut frames = self.frames.iter().rev().skip_while(|f| f.seq > seq);
-        frames.find(|f| f.changed_rect.as_ref().is_none_or(|r| !r.is_empty())).map_or(seq, |f| f.seq)
+    /// The seq of the frame whose elements are those of the picture in frame
+    /// `seq`: the one before it when `seq` only says, with the same bytes, that
+    /// the screen is at rest since. Any other frame, a usual heartbeat too,
+    /// needs elements of its own: they may have changed since.
+    pub fn elements_seq(&self, seq: u64) -> u64 {
+        let pair = self.frames.iter().zip(self.frames.iter().skip(1)).find(|(_, b)| b.seq == seq);
+        let Some((change, rest)) = pair else { return seq };
+        let after = match (change.captured, rest.captured) {
+            (Some(a), Some(b)) => b - a,
+            _ => rest.t - change.t,
+        };
+        let same = rest.changed_rect.as_ref().is_some_and(Vec::is_empty) && change.jpeg == rest.jpeg;
+        if same && change.changed && after < REST_WITHIN_S { change.seq } else { seq }
     }
 
     /// The part of the picture that has been moving by itself since `since`,
     /// when the model was asked: nobody has done anything since.
     pub fn moving(&self, since: f64, now: f64) -> Option<Moving> {
         let last = self.newest()?;
-        let of = |area| Moving { area, size: (last.width, last.height), region: last.region, windows: last.windows };
+        let of = |area, most| Moving { area, most, size: (last.width, last.height), region: last.region, windows: last.windows };
         let changes: Vec<&Frame> = self.frames.iter().filter(|f| f.changed && f.t > since).collect();
         let lately = changes.last().is_some_and(|f| now - f.t <= MOVING_LATELY_S);
-        if changes.len() < MOVING_CHANGES || !lately || !changes.iter().all(|f| of([0; 4]).sees(f)) {
+        if changes.len() < MOVING_CHANGES || !lately || !changes.iter().all(|f| of([0; 4], [0; 2]).sees(f)) {
             return None;
         }
         let rects: Vec<[i64; 4]> = changes.iter().map(|f| rect_of(f)).collect::<Option<_>>()?;
+        let most = [0, 1].map(|i| rects.iter().map(|r| r[i + 2] - r[i]).max().unwrap_or(0));
         let all = rects.into_iter().reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
         let share = (all[2] - all[0]) as f64 * (all[3] - all[1]) as f64;
-        (share <= MOVING_SHARE * last.width as f64 * last.height as f64).then(|| of(all))
+        (share <= MOVING_SHARE * last.width as f64 * last.height as f64).then(|| of(all, most))
     }
 
     /// `last_differing_t` for what changed outside `moving`, once a line had an
@@ -339,17 +364,48 @@ pub(crate) mod tests {
     fn the_client_says_that_the_screen_is_at_rest_after_a_line() {
         let page: &[i64] = &[0, 0, 900, 600];
         let r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
-        assert_eq!(r.rest_after(0.5, None), Some((3, 2)));
-        assert_eq!(r.rest_after(1.1, None), None, "the change was there before the line");
-        assert_eq!((r.picture_seq(3), r.picture_seq(2)), (2, 2));
+        assert!(r.rest_after(0.5, None, 0.0));
+        assert!(!r.rest_after(1.1, None, 0.0), "the change was there before the line");
         // A caret in it is no change.
-        assert_eq!(told(&[(1.0, "a", page), (1.2, "caret", &[])]).rest_after(0.5, None), Some((3, 2)));
+        assert!(told(&[(1.0, "a", page), (1.2, "caret", &[])]).rest_after(0.5, None, 0.0));
         // Nothing changed yet, or it changed again since.
-        assert_eq!(told(&[(1.0, "caret", &[]), (1.2, "caret", &[])]).rest_after(0.5, None), None);
-        assert_eq!(told(&[(1.0, "a", page), (1.2, "a", &[]), (1.3, "b", page)]).rest_after(0.5, None), None);
+        assert!(!told(&[(1.0, "caret", &[]), (1.2, "caret", &[])]).rest_after(0.5, None, 0.0));
+        assert!(!told(&[(1.0, "a", page), (1.2, "a", &[]), (1.3, "b", page)]).rest_after(0.5, None, 0.0));
         let mut r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
         r.push(frame(9, 1.3, b"b", true));
-        assert_eq!(r.rest_after(0.5, None), None, "nobody has said yet what the newest one shows");
+        assert!(!r.rest_after(0.5, None, 0.0), "nobody has said yet what the newest one shows");
+        r.push(frame(10, 1.4, b"b", false));
+        assert!(!r.rest_after(0.5, None, 0.0), "nor of this one");
+    }
+
+    /// After a line that may open something the highlight of its button is no
+    /// effect yet; a page after it is.
+    #[test]
+    fn a_small_change_is_no_rest_when_a_large_one_may_follow() {
+        let (button, page): (&[i64], &[i64]) = (&[600, 300, 80, 24], &[0, 0, 900, 600]);
+        let small = [(1.0, "lit", button), (1.2, "lit", &[] as &[i64])];
+        assert!(told(&small).rest_after(0.5, None, 0.0) && !told(&small).rest_after(0.5, None, 0.1));
+        let r = told(&[small[0], small[1], (1.3, "page", page), (1.4, "tick", button), (1.6, "tick", &[])]);
+        assert!(r.rest_after(0.5, None, 0.1));
+        assert!(!r.rest_after(1.35, None, 0.1), "the page was there before the line");
+        // It does not say how much changed.
+        let mut r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
+        r.get_mut(2).unwrap().changed_rect = None;
+        assert!(r.rest_after(0.5, None, 0.0) && !r.rest_after(0.5, None, 0.1));
+    }
+
+    #[test]
+    fn only_the_frame_that_says_rest_borrows_the_elements_of_the_one_before() {
+        let page: &[i64] = &[0, 0, 900, 600];
+        let r = told(&[(1.0, "a", page), (1.2, "a", &[]), (2.2, "a", &[])]);
+        assert_eq!([2, 3, 4, 99].map(|s| r.elements_seq(s)), [2, 2, 4, 99], "a usual heartbeat needs its own");
+        assert_eq!(told(&[(1.0, "a", page), (2.0, "a", &[])]).elements_seq(3), 3, "a usual one right after the change");
+        assert_eq!(told(&[(1.0, "a", page), (1.2, "one letter", &[])]).elements_seq(3), 3, "other pixels, too few to count");
+        assert_eq!(told(&[(1.0, "a", page), (1.2, "a", &[]), (1.4, "a", &[])]).elements_seq(4), 4, "only the change lends them");
+        // When it was captured decides, not when it came.
+        let mut r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
+        (r.get_mut(2).unwrap().captured, r.get_mut(3).unwrap().captured) = (Some(5.0), Some(6.0));
+        assert_eq!(r.elements_seq(3), 3);
     }
 
     #[test]
@@ -361,6 +417,16 @@ pub(crate) mod tests {
         assert_eq!(m.area, [100, 100, 148, 148]);
         assert_eq!(r.moving(1.1, 1.6), None, "two changes may be an app that still draws");
         assert_eq!(r.moving(0.5, 2.6), None, "it stopped");
+        // A dialog over it is no change of its own, nor is one inside the area of a ticker.
+        let mut dialog = told(&[turns.as_slice(), &[(1.7, "d", &[300, 300, 90, 20]), (1.9, "e", &[95, 95, 58, 90])]].concat());
+        assert_eq!(dialog.last_outside_t(&m, 1.6, None), Some(1.9));
+        let tick: &[i64] = &[100, 100, 20, 20];
+        let ticker = told(&[(1.0, "a", tick), (1.25, "b", &[280, 100, 20, 20]), (1.5, "c", tick)]).moving(0.5, 1.6).unwrap();
+        dialog.get_mut(6).unwrap().changed_rect = Some(vec![100, 100, 200, 20]);
+        assert_eq!(dialog.last_outside_t(&ticker, 1.6, None), Some(1.9));
+        // A panel of 400 x 300 is no spinner.
+        let panel: &[i64] = &[300, 200, 400, 300];
+        assert_eq!(told(&[(1.0, "a", panel), (1.25, "b", panel), (1.5, "c", panel)]).moving(0.5, 1.6), None);
         let video: &[i64] = &[0, 0, 1000, 600];
         assert_eq!(told(&[(1.0, "a", video), (1.25, "b", video), (1.5, "c", video)]).moving(0.5, 1.6), None);
         let far: &[i64] = &[1200, 650, 40, 40];

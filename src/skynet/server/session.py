@@ -189,7 +189,7 @@ def failure_message(result) -> str:
             text = "Task failed" + (f": {reason}" if reason else "")
     elif result.status == "max_turns":
         unit = "turn" if result.turns == 1 else "turns"
-        text = f"Stopped after {result.turns} {unit} without finishing"
+        text = f"Stopped after {result.turns} {unit} without finishing" + (f": {reason}" if reason else "")
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
     elif result.status == "stuck":

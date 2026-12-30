@@ -122,6 +122,10 @@ UNSEEN_DONE = (
     "if the task is complete, reply with done alone; otherwise continue."
 )
 
+# The same, for the user, when no turn follows (without the lines, which may
+# hold typed text).
+NOT_RUN_TWICE = "the actions it wrote a second time were not run again"
+
 
 def not_run_again(lines: list[str]) -> str:
     """What the model is told when it wrote the same action lines and `done`
@@ -136,6 +140,16 @@ def acts(cmd: Command) -> bool:
     """A line that acts on the app. `move` and `release` are part of a drag, and
     a `move` alone may open a menu."""
     return cmd.verb in MUTATING or cmd.verb in ("move", "release")
+
+
+def may_open(cmd: Command) -> bool:
+    """A line that may open something, so that a small change right after it is
+    no effect yet (CONTROL_SHARE): any but typing that stays in its field,
+    focusing one, and scrolling."""
+    if cmd.verb in ("type", "el_type"):
+        text = cmd.args["text"]
+        return leaves_field_at(text) >= 0 or bool(LINE_BREAKS & set(text))
+    return cmd.verb not in ("scroll", "el_focus")
 
 
 def act_key(cmd: Command) -> str:
@@ -157,6 +171,10 @@ def act_key(cmd: Command) -> str:
 QUIET_LEAST_S = 0.3
 QUIET_S = 0.4
 QUIET_MOST_S = 1.0
+# After a line that may open something (may_open), a smaller change than this
+# share of the picture is no rest: a button lights up at once, the page it opens
+# comes later (planner.rs CONTROL_SHARE has the sizes).
+CONTROL_SHARE = 0.1
 # What the model is told about a reply that ended too early (StreamTiming.cut).
 CUT_NOTES = {
     "length": "Your last reply was cut off at its length limit. The line it broke off in did not run. Look at the new "
@@ -568,9 +586,8 @@ class Brain:
         self._turn_actions: list[str] = []
         # The part of the picture that was moving by itself before this turn's first action.
         self._moving: Moving | None = None
-        # The client said with this frame (seq) that the screen is at rest
-        # since the frame of the other: that one's elements are read already.
-        self._rest: tuple[int, int] | None = None
+        # A line of this turn that was sent may open something (may_open).
+        self._turn_opens = False
         # This turn's action lines, and whether each ran.
         self._turn_acts: list[tuple[str, bool]] = []
         # Those of a turn whose `done` was not taken because nobody had seen
@@ -1510,6 +1527,7 @@ class Brain:
                 self._last_dispatch_t, self._settled_t = timing.dispatched_t, None
                 self._last_dispatch_client_t = res.posted_client_t
                 self._turn_posted = True
+                self._turn_opens = self._turn_opens or may_open(cmd)
             if cmd.verb != "copy" and res.error is None:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
@@ -1518,7 +1536,7 @@ class Brain:
             # A drag ends here: what it did is waited for like any action.
             self._last_dispatch_t, self._settled_t = timing.dispatched_t, None
             self._last_dispatch_client_t = res.posted_client_t
-            self._turn_posted = True
+            self._turn_posted = self._turn_opens = True
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1708,9 +1726,8 @@ class Brain:
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
-        # A frame that only says that the screen is at rest shows the same
-        # picture: its elements were read for the frame that brought it.
-        seq = self._rest[1] if self._rest and self._rest[0] == frame.seq else frame.seq
+        # What only says that the screen is at rest has the elements of the frame before it.
+        seq = getattr(self.ring, "elements_seq", int)(frame.seq)
         self.table = await self.elements.wait_for(seq, frame.width, frame.height) if self.elements else None
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
@@ -2014,7 +2031,8 @@ class Brain:
                 run_held()  # the same lines without `done`: the model wants them once more
             elif held:
                 # Nobody knows whether `done` was to follow.
-                self.feedback.append(not_run_again([c.as_written for c, _, _ in held if acts(c)]))
+                self._again = [c.as_written for c, _, _ in held if acts(c)]
+                self.feedback.append(not_run_again(self._again))
             model_ms = round(1000 * (self.clock.now() - request_t), 1)
             queue.put_nowait(None)
             await disp_task
@@ -2305,24 +2323,26 @@ class Brain:
         """The model plans from the newest picture: let the app finish drawing
         first (QUIET_LEAST_S and the lines below it). `early`: the step_done
         question on its way, if one is. Without it, it ends at once when the
-        client says that the screen is at rest."""
+        client says that the screen is at rest (after a line that may open
+        something, only once more than a control changed)."""
         start = since = time.monotonic()
         changes = getattr(self.ring, "changes", None)
         last_t = getattr(self.ring, "last_differing_t", lambda: None)
         acted = self.clock.now() if self._last_dispatch_t is None else self._last_dispatch_t
         client_t = self._last_dispatch_client_t
-        rest_after = getattr(self.ring, "rest_after", lambda *_: None)
+        rest_after = getattr(self.ring, "rest_after", lambda *_: False)
+        least = CONTROL_SHARE if self._turn_opens else 0.0
         while not self._says_done(early) and not self._stopping():
             now, last = time.monotonic(), last_t()
             if early is not None and not early.done():
                 rests = now - since >= QUIET_S
             else:
-                self._rest = rest_after(acted, client_t)
+                at_rest = rest_after(acted, client_t, least)
                 # Beside a spinner: what the action did elsewhere, and not
                 # sooner after it than on a still screen.
                 beside = self.ring.last_outside_t(self._moving, acted, client_t) if self._moving else None
                 last = last if beside is None else max(beside, acted)
-                rests = bool(self._rest) or last is None or self.clock.now() - last >= QUIET_LEAST_S
+                rests = at_rest or last is None or self.clock.now() - last >= QUIET_LEAST_S
             if rests or now - start >= QUIET_MOST_S:
                 break
             await asyncio.sleep(0.02)
@@ -2363,8 +2383,8 @@ class Brain:
         # Never wait here (a decision is on the critical path) and never use a
         # table read before this frame: its values could contradict the image.
         table = self.elements.for_frame(frame.width, frame.height)
-        # (A heartbeat shows the picture of the frame before it.)
-        seq = getattr(self.ring, "picture_seq", int)(frame.seq)
+        # (What only says that the screen is at rest has those of the frame before it.)
+        seq = getattr(self.ring, "elements_seq", int)(frame.seq)
         state = table.state_text() if table and table.frame_seq >= seq else ""
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
@@ -2503,6 +2523,7 @@ class Brain:
         await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
         self._changes_checked = getattr(self.ring, "changes", None)
+        self._unseen_acts = []
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         retries = 0  # how often this turn's model call was made again after a failure
@@ -2570,7 +2591,7 @@ class Brain:
                     turn -= 1
                     continue
             self._turn_mutated = self._turn_posted = False
-            self._moving, self._turn_acts, self._again = None, [], []
+            self._moving, self._turn_opens, self._turn_acts, self._again = None, False, [], []
             self._inspected = self._showed = self._refused_turn = False
             self._turn_dropped = self._turn_halted = self._turn_question = False
             self._turn_cut = None
@@ -2770,6 +2791,9 @@ class Brain:
             if await self._after_repeat(result):
                 break
         result.turns = turn
+        if self._again and result.status in ("unverified", "max_turns"):
+            # The model is not asked again: the user hears it.
+            result.error = "; ".join(filter(None, [result.error, NOT_RUN_TWICE]))
         # Clocks still waiting for a screen change are not worth waiting for.
         for w in self._watchers:
             w.cancel()

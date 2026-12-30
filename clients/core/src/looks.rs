@@ -31,6 +31,11 @@ const AT_REST: Duration = Duration::from_millis(160);
 /// The brain is told that the screen is at rest (`Looks::tells_rest`) only this
 /// soon after the last change: by then it goes on without being told.
 const WORTH_TELLING: Duration = Duration::from_millis(300);
+/// The looks follow closely up to this long after the last change, also when
+/// the screen was at rest before: the brain waits 300 ms where the change was
+/// too small to be what the command did (a button that lights up), and the page
+/// that comes in that time is to be seen before the brain goes on.
+const LAST_CLOSE: Duration = Duration::from_millis(290);
 
 /// What one look at the screen found (`Client::last_look`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -62,6 +67,8 @@ struct After {
     /// then found the same picture.
     changed: Option<Duration>,
     same: bool,
+    /// A look since then showed that the screen is at rest.
+    rested: bool,
 }
 
 impl Default for Looks {
@@ -94,14 +101,14 @@ impl Looks {
     /// that changed something.
     pub fn tells_rest(&self, now: Duration) -> bool {
         self.after.as_ref().is_some_and(|a| {
-            a.same && a.changed.is_some_and(|c| (AT_REST..WORTH_TELLING).contains(&now.saturating_sub(c)))
+            a.same && !a.rested && a.changed.is_some_and(|c| (AT_REST..WORTH_TELLING).contains(&now.saturating_sub(c)))
         })
     }
 
     pub fn command_ran(&mut self, now: Duration) {
         let rhythm = self.after.as_ref().map_or(self.due, |a| a.rhythm);
         self.due = self.due.min(now + AFTER_COMMAND);
-        self.after = Some(After { command: now, rhythm, close: Some(now), changed: None, same: false });
+        self.after = Some(After { command: now, rhythm, close: Some(now), changed: None, same: false, rested: false });
     }
 
     /// A look took from `began` to `now`. One that took long (an app slow to
@@ -116,7 +123,10 @@ impl Looks {
         }
         let first = after.command + AFTER_COMMAND;
         if began < first {
-            // It was due anyway, too soon to show what the command did.
+            // It was due anyway, too soon to show all that the command did.
+            if found == Look::Changed {
+                after.changed = Some(began);
+            }
             self.due = first.max(now + took);
             return;
         }
@@ -126,16 +136,20 @@ impl Looks {
                 if after.changed.is_none() && after.close.is_none() {
                     after.close = Some(began); // what the command did, seen late
                 }
-                (after.changed, after.same) = (Some(began), false);
+                (after.changed, after.same, after.rested) = (Some(began), false, false);
                 after.close.is_some_and(|since| now.saturating_sub(since) < UNTIL_STILL_AT_MOST)
             }
             Look::Same => match after.changed {
                 Some(changed) => {
-                    let rests = after.same && began.saturating_sub(changed) >= AT_REST;
+                    after.rested |= after.same && began.saturating_sub(changed) >= AT_REST;
                     after.same = true;
-                    // Not later than the look that can tell (a usual one may have come between).
-                    next = next.min((changed + AT_REST).max(now + took));
-                    !rests && next.saturating_sub(changed) < WORTH_TELLING
+                    // The look that can tell, then the last one: neither later than it must be
+                    // (a usual one may have come between), and none right before the last.
+                    let aim = changed + if after.rested { LAST_CLOSE } else { AT_REST };
+                    if next > aim || after.rested && next + UNTIL_STILL / 2 > aim {
+                        next = aim.max(if took > UNTIL_STILL { now + took } else { now });
+                    }
+                    began < changed + LAST_CLOSE && next.saturating_sub(changed) < WORTH_TELLING
                 }
                 None => {
                     // Nothing new at all may only mean that the app has not drawn yet.
@@ -183,12 +197,14 @@ mod tests {
     fn the_looks_after_a_command_go_on_until_the_screen_is_at_rest() {
         // The app draws at once: seen at 50, still at 130 and at 210, then every 250 ms.
         let once = |t: Duration| if t < ms(100) { Look::Changed } else { Look::Same };
-        assert_eq!(looks_after_a_command(ms(0), ms(1100), once), [50, 130, 210, 250, 500, 750, 1000]);
+        assert_eq!(looks_after_a_command(ms(0), ms(1100), once), [50, 130, 210, 250, 340, 500, 750, 1000]);
         // It draws in steps for 200 ms: each step is seen, and the end of it.
         let steps = |t: Duration| if t < ms(250) { Look::Changed } else { Look::Same };
-        assert_eq!(looks_after_a_command(ms(0), ms(700), steps), [50, 130, 210, 250, 330, 370, 500]);
+        assert_eq!(looks_after_a_command(ms(0), ms(700), steps), [50, 130, 210, 250, 330, 370, 450, 500]);
         // Nothing happens: three extra looks, and the usual rhythm.
         assert_eq!(looks_after_a_command(ms(0), ms(700), |_| Look::Same), [50, 130, 210, 250, 500]);
+        // With the elements read after a picture that goes out (60 ms) the last one still comes in time.
+        assert_eq!(looks_after_a_command(ms(60), ms(700), once), [50, 190, 250, 340, 500]);
     }
 
     /// When the brain is told that the screen is at rest after a command at 0
@@ -230,6 +246,33 @@ mod tests {
         assert_eq!((told, seen), (vec![660], vec![500]));
         // Slow to look at: the brain does not wait that long, so nothing is told.
         assert_eq!(rest_told(ms(120), &[20], true).0, [] as [u64; 0]);
+    }
+
+    /// A button lights up, and its page comes within the 300 ms the brain waits
+    /// after that: it is seen before they are over, at whatever moment of the
+    /// usual rhythm the command came.
+    #[test]
+    fn what_follows_a_small_change_is_seen_in_time() {
+        for since_look in (0..250).step_by(5) {
+            for page in (60..330).step_by(10) {
+                let mut looks = Looks::default();
+                looks.due = ms(1000 - since_look + 250);
+                looks.command_ran(ms(1000));
+                let mut seen: Vec<Duration> = vec![]; // the button, then the page
+                while seen.len() < 2 {
+                    let at = looks.due();
+                    let drawn = if at >= ms(1000 + page) { 2 } else { 1 };
+                    let found = if drawn > seen.len() { Look::Changed } else { Look::Same };
+                    if found == Look::Changed {
+                        seen.resize(drawn, at);
+                    }
+                    looks.looked(at, at, found);
+                }
+                if ms(1000 + page) <= seen[0] + LAST_CLOSE {
+                    assert!(seen[1] < seen[0] + WORTH_TELLING, "{since_look} {page}: {seen:?}");
+                }
+            }
+        }
     }
 
     #[test]
