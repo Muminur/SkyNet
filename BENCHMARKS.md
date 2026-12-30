@@ -258,27 +258,36 @@ The model still takes most of the time. A real call took about 1.8 s the same da
 
 ### The wait between two steps
 
-SkyNet asks the model for the next step only once the app has finished drawing. Since 0.4.0 the client says when the screen is at rest, and after typing that ends the wait of 300 ms. After a click or a key it does not, since what they open may come a moment later. The same recorded tasks, but `background-type-1turn` takes two model calls: its reply holds an action and `done`, and the model looks at the result once more.
+SkyNet asks the model for the next step only once the picture has not changed for a while. Since 0.4.0 the client looks closely all that time, so that it sees what comes in it, and what moves by itself beside the effect (a spinner) no longer holds the next step up. The same recorded tasks, none with a spinner, but `background-type-1turn` takes two model calls: its reply holds an action and `done`, and the model looks at the result once more.
 
-2 runs each, in turn, each case replayed 5 times per run. Intel Core i5-10500, Windows 11, 1920x1080, 2026-12-30. Commits 0ef7a9c and 6ad73bc. Raw: [`windows/step-wait.json`](benchmarks/windows/step-wait.json).
+2 runs each, in turn, each case replayed 5 times per run. Intel Core i5-10500, Windows 11, 1920x1080, 2026-12-30. Commits 4b536a8 and 71dcefd. Raw: [`windows/step-wait.json`](benchmarks/windows/step-wait.json).
 
 | case | before (ms) | after (ms) | change (ms) |
 |---|---:|---:|---:|
-| `background-type-1turn` | 543 | 558 | +15 |
-| `background-type-3turns` | 1042 | 874 | -168 |
-| `background-type-3turns-slowtree` | 1162 | 1178 | +16 |
-| `drive-notepad-3turns` | 890 | 767 | -122 |
-| `dryrun-notepad` | 28 | 27 | -1 |
-| `guide-format-menu` | 21 | 22 | +0 |
-| **mean of the cases** | 614 | 571 | -43 |
+| `background-type-1turn` | 559 | 542 | -17 |
+| `background-type-3turns` | 1056 | 974 | -82 |
+| `background-type-3turns-slowtree` | 1206 | 1191 | -15 |
+| `drive-notepad-3turns` | 889 | 889 | +0 |
+| `dryrun-notepad` | 31 | 29 | -2 |
+| `guide-format-menu` | 23 | 24 | +0 |
+| **mean of the cases** | 627 | 608 | -19 |
+
+Beside a spinner, the wait after an action on simulated screens:
+
+| action | before (ms) | after (ms) |
+|---|---:|---:|
+| after a click or key, Drive | 1082 | 440 |
+| after a click or key, Background | 1083 | 536 |
+| after typing, Drive | 1080 | 468 |
+| after typing, Background | 1044 | 544 |
 
 Model requests sent too early, on a picture that was not finished yet, on simulated screens:
 
 | screen | before | after |
 |---|---:|---:|
-| a button lights up, its page comes 250 ms later, after a click or key | 37 of 60 | 0 of 60 |
+| a button lights up, its page comes 250 ms later, after a click or key | 35 of 60 | 0 of 60 |
 | a button lights up, its page comes 250 ms later, after typing | 0 of 40 | 0 of 40 |
-| two halves, 150 ms apart, after a click or key | 4 of 60 | 0 of 60 |
-| two halves, 150 ms apart, after typing | 0 of 40 | 0 of 40 |
-| two halves, 250 ms apart, after a click or key | 25 of 60 | 0 of 60 |
-| two halves, 250 ms apart, after typing | 15 of 40 | 17 of 40 |
+| two halves, 150 ms apart, after a click or key | 7 of 60 | 0 of 60 |
+| two halves, 150 ms apart, after typing | 4 of 40 | 0 of 40 |
+| two halves, 250 ms apart, after a click or key | 26 of 60 | 0 of 60 |
+| two halves, 250 ms apart, after typing | 16 of 40 | 0 of 40 |

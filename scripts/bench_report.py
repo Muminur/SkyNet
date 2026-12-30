@@ -287,7 +287,7 @@ def windows_section(runs_dir: Path) -> list[str]:
 
 
 def step_wait(runs_dir: Path) -> list[str]:
-    """The wait between two steps, before and after the client said when the screen is at rest."""
+    """The wait between two steps, before and after the client looked closely all that time."""
     name = "windows/step-wait"
     data = load(name, runs_dir)
     before, after = data["before"], data["after"]
@@ -298,9 +298,9 @@ def step_wait(runs_dir: Path) -> list[str]:
         "",
         "### The wait between two steps",
         "",
-        "SkyNet asks the model for the next step only once the app has finished drawing. Since 0.4.0 the client says "
-        "when the screen is at rest, and after typing that ends the wait of 300 ms. After a click or a key it does not, "
-        "since what they open may come a moment later. The same recorded tasks, but "
+        "SkyNet asks the model for the next step only once the picture has not changed for a while. Since 0.4.0 the "
+        "client looks closely all that time, so that it sees what comes in it, and what moves by itself beside the "
+        "effect (a spinner) no longer holds the next step up. The same recorded tasks, none with a spinner, but "
         "`background-type-1turn` takes two model calls: its reply holds an action and `done`, and the model looks "
         "at the result once more.",
         "",
@@ -311,6 +311,12 @@ def step_wait(runs_dir: Path) -> list[str]:
         "| case | before (ms) | after (ms) | change (ms) |",
         "|---|---:|---:|---:|",
         *(f"| {label} | {_mean(b):.0f} | {_mean(a):.0f} | {_mean(a) - _mean(b):+.0f} |" for label, b, a in rows),
+        "",
+        "Beside a spinner, the wait after an action on simulated screens:",
+        "",
+        "| action | before (ms) | after (ms) |",
+        "|---|---:|---:|",
+        *(f"| {k} | {_mean(b):.0f} | {_mean(after['spinner'][k]):.0f} |" for k, b in before["spinner"].items()),
         "",
         "Model requests sent too early, on a picture that was not finished yet, on simulated screens:",
         "",
