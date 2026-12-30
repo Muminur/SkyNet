@@ -103,6 +103,8 @@ struct Raw {
     clicks_late: bool,
     /// Every click and text changes a spot as large as a button, and a heartbeat follows.
     lights_up: bool,
+    /// After the next line the app shows another picture, with this button as #2.
+    then_button: Option<&'static str>,
     /// The same for every `press`: a new picture each time, for a press that is refused.
     presses_blink: bool,
 }
@@ -125,7 +127,7 @@ impl Raw {
         let url = format!("ws://127.0.0.1:{}/v1/session", b.port);
         let ws = tungstenite::client::client(url, stream).unwrap().0;
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None, clicks_show: false, clicks_blink: false, clicks_late: false, lights_up: false, presses_blink: false }
+        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None, clicks_show: false, clicks_blink: false, clicks_late: false, lights_up: false, then_button: None, presses_blink: false }
     }
 
     fn send(&mut self, kind: &str, data: Value) {
@@ -209,6 +211,13 @@ impl Raw {
                         std::thread::sleep(Duration::from_millis(150));
                         let meta = json!({"captured": at + 0.5, "changed_rect": [100, 100, 800, 500]});
                         self.send_frame(at + 0.5, format!("picture {}", self.seq).as_bytes(), meta);
+                    }
+                    if let Some(name) = self.then_button.take() {
+                        let at = 5.0 + self.seq as f64;
+                        self.send_frame(at, name.as_bytes(), json!({"captured": at, "changed_rect": [100, 100, 800, 500]}));
+                        let mut t = table();
+                        (t["table"], t["frame_seq"], t["elements"][1]["title"]) = (json!("t2"), json!(self.seq), json!(name));
+                        self.send("ax.elements", t);
                     }
                     if self.lights_up && cmds.iter().any(|c| c["line"].as_str().is_some_and(|l| l.starts_with("click") || l.starts_with("type"))) {
                         let (at, lit) = (5.0 + self.seq as f64, format!("lit {}", self.seq));
@@ -1034,6 +1043,15 @@ fn which_lines_written_again_with_done_run() {
     raw.seen.clear();
     assert_eq!(ask(&mut raw, "save it again")["data"]["state"], "done", "{:?}", raw.seen);
     assert_eq!(raw.acted().len(), 1, "another task");
+
+    // #2 of the next table: the same button is not pressed again, another one is.
+    for (next, presses) in [("Go", 1), ("Save", 2)] {
+        let press = "press #2\ndone \"saved\"\n";
+        let (_m, _b, mut raw) = start(&[press, press, done]);
+        raw.then_button = Some(next);
+        assert_eq!(ask(&mut raw, "save it")["data"]["state"], "done", "{:?}", raw.seen);
+        assert_eq!(raw.acted().len(), presses, "{next}: {:?}", raw.acted());
+    }
 
     let both = "click 200 300\nclick 500 300\ndone \"saved\"\n";
     let (_m, _b, mut raw) = start(&[both, both, done]);

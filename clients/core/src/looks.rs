@@ -174,6 +174,11 @@ mod tests {
         // It draws in steps for 200 ms: each step is seen, and the end of it.
         let steps = |t: Duration| if t < ms(250) { Look::Changed } else { Look::Same };
         assert_eq!(looks_after_a_command(ms(0), ms(700), steps), [50, 130, 210, 250, 330, 410, 500]);
+        // It takes its time: found by a usual look, and followed as closely. After 1.5 s it was not the command.
+        let late = |t: Duration| if t == ms(500) { Look::Changed } else { Look::Same };
+        assert_eq!(looks_after_a_command(ms(0), ms(1100), late), [50, 130, 210, 250, 500, 580, 660, 740, 750, 790, 1000]);
+        let later = |t: Duration| if t == ms(1750) { Look::Changed } else { Look::Same };
+        assert_eq!(looks_after_a_command(ms(0), ms(2100), later)[4..], [500, 750, 1000, 1250, 1500, 1750, 2000]);
         // Nothing happens: three extra looks, and the usual rhythm.
         assert_eq!(looks_after_a_command(ms(0), ms(700), |_| Look::Same), [50, 130, 210, 250, 500]);
     }

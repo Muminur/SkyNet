@@ -25,6 +25,7 @@ from skynet.clock import SessionClock
 from skynet.commands import parse_line
 from skynet.decide.fake import FakeDecider
 from skynet.decide.local import LocalDecider
+from skynet.elements import ElementStore, parse_table
 from skynet.providers.fake import FakeProvider
 from skynet.safety.gate import AX_FOCUS_FAILED, SafetyGate
 from skynet.safety.killswitch import KillSwitch
@@ -938,6 +939,30 @@ def test_the_same_lines_in_a_reply_that_was_cut_off_do_not_run_again():
     result = asyncio.run(brain.run("save it"))
     assert result.status == "done" and len(clicks(backend)) == 1
     assert not_run_again(["click 10 10"]) in _context(provider, 2)
+
+
+def test_a_number_that_names_another_element_now_is_pressed():
+    """#3 opened a dialog, whose #3 is another button."""
+
+    def table(name, seq):
+        el = dict(n=3, role="AXButton", title=name, x=10, y=10, w=80, h=20)
+        return parse_table(dict(table=name, frame_seq=seq, frame=[1280, 831], elements=[el]))
+
+    for later, presses in (("Open", 1), ("Save", 2)):
+        brain, _, _ = _local(['press #3\ndone "saved"\n'] * 2 + ['done "saved"\n'])
+        brain.elements, sent = ElementStore(), []
+        brain.elements.put(table("Open", 1))
+
+        async def execute(cmd, frame, brain=brain, sent=sent, later=later):
+            if cmd.verb == "el_press":
+                sent.append(cmd.args["element"]["title"])
+                _show(brain, f"after {len(sent)}", [0, 0, 900, 600])
+                brain.elements.put(table(later, brain.ring.seq))
+            return ExecResult(cmd)
+
+        brain.executor.execute = execute
+        assert asyncio.run(brain.run("save it")).status == "done"
+        assert sent == ["Open", "Save"][:presses]
 
 
 def test_a_number_names_another_element_in_another_table():
