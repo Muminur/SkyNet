@@ -94,8 +94,8 @@ const EARLY_DONE_THRESHOLD: f64 = 0.8;
 /// action, when the decider cannot judge the screen (`loop.UNSEEN_DONE`).
 const UNSEEN_DONE: &str = "You wrote done in the same reply as an action, so you have not seen its result. Look at the \
                            new screenshot: if the task is complete, reply with done alone; otherwise continue.";
-/// The same, for the user, when no turn follows (`loop.NOT_RUN_TWICE`; without
-/// the lines, which may hold typed text).
+/// The same, for the user, when the task ends and they have not run since
+/// (`loop.NOT_RUN_TWICE`; without the lines, which may hold typed text).
 const NOT_RUN_TWICE: &str = "the actions it wrote a second time were not run again";
 /// What it is told when it wrote the same action lines and `done` once more:
 /// they are not run a second time (`loop.not_run_again`).
@@ -404,6 +404,8 @@ pub struct RunResult {
     pub turns: u32,
     pub commands: u32,
     pub failed_model: String,
+    /// Status "done": what the user is to know besides (`NOT_RUN_TWICE`).
+    pub notice: &'static str,
 }
 
 impl RunResult {
@@ -415,6 +417,7 @@ impl RunResult {
             turns: 0,
             commands: 0,
             failed_model: String::new(),
+            notice: "",
         }
     }
 }
@@ -552,6 +555,9 @@ pub struct Brain {
     differs: bool,
     /// They were, with `done`, and were not run a second time (as shown).
     not_run: Vec<String>,
+    /// The lines of this task that were not run a second time and have not run
+    /// since: the user hears of them when the task ends.
+    left_out: Vec<String>,
     /// The waits before the coming turn, for the run log: `settle_ms`, `quiet_ms`.
     waited: Map<String, Value>,
     /// The line in `timings` whose effect on the screen is waited for.
@@ -777,6 +783,7 @@ impl Brain {
             held_back: vec![],
             differs: false,
             not_run: vec![],
+            left_out: vec![],
             waited: Map::new(),
             watched: None,
             changes_at_mutation: 0,
@@ -2604,6 +2611,7 @@ impl Brain {
             } else if !self.held_back.is_empty() {
                 // Nobody knows whether `done` was to follow.
                 let held: Vec<String> = self.held_back.iter().filter(|(c, _)| acts(c)).map(|(c, _)| self.shown(c)).collect();
+                self.leave_out();
                 self.held_back.clear();
                 self.feedback.push(not_run_again(&held));
                 self.not_run = held;
@@ -2683,6 +2691,7 @@ impl Brain {
                 if cmd.verb == "done" && same == self.unseen_acts.len() {
                     // Exactly those, and `done`: a second click or a text typed twice is not wanted.
                     let marks = self.line_marks;
+                    self.leave_out();
                     for (held, clocks) in std::mem::take(&mut self.held_back) {
                         if acts(&held) {
                             let shown = self.shown(&held);
@@ -2707,6 +2716,13 @@ impl Brain {
                 self.run_line(cmd, frame, n, done_queued)
             }
         }
+    }
+
+    /// The action lines held back are not run.
+    fn leave_out(&mut self) {
+        let keys: Vec<String> = self.held_back.iter().filter(|(c, _)| acts(c)).map(|(c, _)| act_key(c)).collect();
+        self.left_out.retain(|k| !keys.contains(k));
+        self.left_out.extend(keys);
     }
 
     /// The lines held back run after all: the reply goes on differently.
@@ -2741,6 +2757,9 @@ impl Brain {
             let ran = self.outcomes.last().is_some_and(|o| {
                 matches!(o.verdict, Some(Action::Allow | Action::Confirm)) && o.error.is_none() && !o.skipped
             });
+            if ran && let Some(i) = self.left_out.iter().position(|k| *k == line) {
+                self.left_out.remove(i);
+            }
             self.turn_acts.push((line, ran));
         }
         Ok(())
@@ -3191,6 +3210,7 @@ impl Brain {
         let mut result = RunResult::new("max_turns");
         self.changes_checked = self.s.lock().ring.changes;
         self.unseen_acts.clear();
+        self.left_out.clear();
         let mut turn = 0;
         // This turn was already planned again after an unreadable reply (#1060).
         let mut reread = false;
@@ -3418,10 +3438,16 @@ impl Brain {
             }
         }
         result.turns = turn;
-        if !self.not_run.is_empty() && matches!(result.status.as_str(), "unverified" | "max_turns") {
-            // The model is not asked again: the user hears it.
-            let why = if result.error.is_empty() { "" } else { "; " };
-            result.error += &format!("{why}{NOT_RUN_TWICE}");
+        if !self.left_out.is_empty() {
+            // The model may have wanted them: the user hears it.
+            match result.status.as_str() {
+                "done" => result.notice = NOT_RUN_TWICE,
+                "unverified" | "max_turns" => {
+                    let why = if result.error.is_empty() { "" } else { "; " };
+                    result.error += &format!("{why}{NOT_RUN_TWICE}");
+                }
+                _ => {}
+            }
         }
         self.log_run_done(&result);
         Ok(result)
@@ -4161,7 +4187,14 @@ pub fn plan_task(
     let mut candidate = None;
     if result.status == "done" || result.status == "asked" {
         let note = if result.summary.is_empty() { result.status.clone() } else { result.summary.clone() };
-        s.lock().tasks.note(&note, Some(task_id));
+        {
+            let mut st = s.lock();
+            st.tasks.note(&note, Some(task_id));
+            if !result.notice.is_empty() {
+                // The clients show a task's notes one behind the other.
+                st.tasks.note(&format!("({})", result.notice), Some(task_id));
+            }
+        }
         candidate = b.recording.as_ref().and_then(|r| r.candidate(&result.status)).map(|r| r.payload());
     } else {
         let message = failure_message(&result);
@@ -5064,9 +5097,10 @@ mod tests {
         assert_eq!(all_that_ran(&[line("a", true), line("b", true)]), ["a", "b"]);
         assert!(all_that_ran(&[line("a", true), line("b", false)]).is_empty());
         let (mut b, _rx, _) = shaky(vec![]); // it answers without a command
-        b.unseen_acts = vec!["click 10 10".into()];
-        b.run("another task").unwrap();
+        (b.unseen_acts, b.left_out) = (vec!["click 10 10".into()], vec!["click 10 10".into()]);
+        let r = b.run("another task").unwrap();
         assert!(b.unseen_acts.is_empty());
+        assert!(r.error.is_empty() && r.notice.is_empty(), "{r:?}");
     }
 
     /// `#3` of another table may be another element.

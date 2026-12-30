@@ -1225,6 +1225,8 @@ class Session:
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
                 self.tasks.note(result.summary or result.status, t.id)
+                if result.notice:  # the clients show a task's notes one behind the other
+                    self.tasks.note(f"({result.notice})", t.id)
                 if getattr(b, "recording", None) is not None:
                     candidate = b.recording.candidate(result.status)
             else:

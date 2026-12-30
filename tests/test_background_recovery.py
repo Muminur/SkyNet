@@ -17,6 +17,7 @@ import asyncio
 
 import pytest
 
+from skynet.brain.loop import NOT_RUN_TWICE
 from skynet.brain.prompt import BACKGROUND_HINT, system_prompt
 from skynet.decide.fake import FakeDecider
 from skynet.providers.fake import FakeProvider
@@ -90,6 +91,26 @@ def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkey
     # The second turn was told what happened and what to do instead.
     feedback = seen[1][1]
     assert "press cmd+l did not run (no_target_app)" in feedback and 'open "App name"' in feedback
+
+
+def test_a_done_task_says_in_its_notes_that_a_repeat_was_left_out(monkeypatch):
+    """The clients show a task's notes: its summary, and behind it what was not run."""
+    as_brain_host(monkeypatch, "windows")
+    again, seen = ["press tab", 'done "Moved twice."'], []
+    planner(monkeypatch, [again, again, ['done "Moved twice."']], seen)
+
+    async def run():
+        async with client("background", platform="windows") as (ws, s):
+            s.cfg.provider, s.cfg.decider = "openrouter:test/planner", "local"
+            await send(ws, "input.text.append", text="press Tab twice")
+            for line in ("press tab", *['done "Moved twice."'] * 3):
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                assert c["line"] == line
+                await ack(ws, c)
+            task = await until(ws, "task.updated", state="done")
+            assert task["notes"] == ["Moved twice.", f"({NOT_RUN_TWICE})"] and not s.stopped
+
+    asyncio.run(run())
 
 
 def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatch):

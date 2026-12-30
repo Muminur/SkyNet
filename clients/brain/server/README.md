@@ -1004,7 +1004,9 @@ All offline; every URL is http://127.0.0.1.
   its own (a dialog). That counts only once something changed outside that area
   after the action; the picture outside then rests for 300 ms, counted from the
   action at the earliest. Until then, what the action did may lie in that area,
-  and the wait is as long as ever.
+  and the wait is as long as ever. A real change in the same place that is no
+  larger is taken for the movement: the next turn may then be planned before it
+  is seen.
 - `done`: the decider judges it (`step_done`); Nemotron, which gets no
   picture, does so from the text alone. `local` cannot, and gives no
   verdict. A `done` alone, on a picture taken after the last action, is then accepted; one written in the same reply as an action
@@ -1013,7 +1015,10 @@ All offline; every URL is http://127.0.0.1.
   the model is told so; without `done` they run (one more Tab on purpose), as
   do lines that differ, or whose `#N` is another element now. For that the
   lines wait until the reply differs or ends; in one that is cut off they do
-  not run. When no turn follows, the user hears that they were not run. A `done` that is not accepted
+  not run. When the
+  task ends and they have not run since, the user hears that they were not run:
+  in the message of a task that did not finish, and in the notes of one that is
+  done, behind its summary. A `done` that is not accepted
   four times in a row ends the task as unverified, three replies in a row
   without a command end it as stuck (there Python's message does not quote
   the model), and Python does not count turns that change nothing on screen: its

@@ -78,3 +78,25 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
         assert [(e.kind, e.key) for e in recorder.posted] == [("key_down", "shift"), ("key_up", "shift")]
         log = read_run(next(tmp_path.glob("*.jsonl")))
         assert [e["status"] for e in log if e["type"] == "run_done"] == ["stopped"]
+
+
+def test_a_done_run_says_what_was_left_out(monkeypatch, tmp_path, capsys):
+    """`skynet run` prints it behind the summary; the result stays done."""
+    from skynet.brain.loop import NOT_RUN_TWICE, Brain, RunResult
+
+    async def run(self, task):
+        return RunResult("done", "Pressed twice.", notice=NOT_RUN_TWICE)
+
+    display = DisplayGeometry(1, 0, 0, 64, 48, 1.0)
+    monkeypatch.setattr(Brain, "run", run)
+    monkeypatch.setattr(providers, "get_provider", lambda *_: FakeProvider())
+    monkeypatch.setattr(backend, "make_input_backend", lambda live: DryRunBackend())
+    monkeypatch.setattr(displays, "pick_display", lambda _: display)
+    monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
+    grab = lambda *_: Image.new("RGB", (64, 48))  # noqa: E731
+    monkeypatch.setattr(backends, "make_backend", lambda *_: SimpleNamespace(name="fake", grab=grab))
+    cfg = Config(provider="fake:demo", decider="local", fps=100, runs_dir=str(tmp_path), data_dir=str(tmp_path))
+    monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
+    assert cli.main(["run", "--text", "press Next twice", "--no-tap"]) == 0
+    out = capsys.readouterr().out
+    assert "result: done" in out and f": Pressed twice. [{NOT_RUN_TWICE}]" in out

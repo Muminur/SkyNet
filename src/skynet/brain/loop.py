@@ -122,8 +122,8 @@ UNSEEN_DONE = (
     "if the task is complete, reply with done alone; otherwise continue."
 )
 
-# The same, for the user, when no turn follows (without the lines, which may
-# hold typed text).
+# The same, for the user, when the task ends and they have not run since
+# (without the lines, which may hold typed text).
 NOT_RUN_TWICE = "the actions it wrote a second time were not run again"
 
 
@@ -350,8 +350,9 @@ class RunResult:
     # call itself failed (bad key, rate limit, network, a reply that could not
     # be read); "" for any other failure.
     failed_model: str = ""
-    # status "stuck": why, in a fixed text of the brain's own (CUT_STUCK). Never
-    # words of the model, so failure_message may show it.
+    # status "stuck": why, in a fixed text of the brain's own (CUT_STUCK); "done":
+    # what the user is to know besides (NOT_RUN_TWICE). Never words of the
+    # model, so failure_message may show it.
     notice: str = ""
 
 
@@ -577,6 +578,9 @@ class Brain:
         # and the ones written again, with `done`, that were not run a second time.
         self._unseen_acts: list[str] = []
         self._again: list[str] = []
+        # The lines of this task that were not run a second time and have not
+        # run since: the user hears of them when the task ends.
+        self._left_out: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
         self._repeat_warning: str | None = None  # for the next prompt, unless the screen moves first
@@ -1821,6 +1825,8 @@ class Brain:
                     x = timing.extra
                     ran = x.get("verdict") in ("allow", "confirm") and not x.get("error") and not x.get("skipped")
                     self._turn_acts.append((act_key(cmd), ran))
+                    if ran and act_key(cmd) in self._left_out:
+                        self._left_out.remove(act_key(cmd))
                 if self.killswitch.stopped or timing.extra.get("skipped"):
                     self._turn_dropped = True
                     continue  # the lines left in the queue are skipped as interrupted
@@ -1849,6 +1855,10 @@ class Brain:
         held: list[tuple[Command, float, float | None]] = []
         differs = not self._unseen_acts
 
+        def leave_out() -> None:
+            keys = [act_key(c) for c, _, _ in held if acts(c)]
+            self._left_out = [k for k in self._left_out if k not in keys] + keys
+
         def run_held() -> None:
             """The lines held back run after all: the reply goes on differently."""
             nonlocal differs
@@ -1865,6 +1875,7 @@ class Brain:
                 return False
             same = sum(acts(c) for c, _, _ in held)
             if p.verb == "done" and same == len(self._unseen_acts):
+                leave_out()
                 lines = held[:]
                 held.clear()
                 for line in lines:
@@ -2010,6 +2021,7 @@ class Brain:
                 run_held()  # the same lines without `done`: the model wants them once more
             elif held:
                 # Nobody knows whether `done` was to follow.
+                leave_out()
                 self._again = [c.as_written for c, _, _ in held if acts(c)]
                 self.feedback.append(not_run_again(self._again))
             model_ms = round(1000 * (self.clock.now() - request_t), 1)
@@ -2495,7 +2507,7 @@ class Brain:
         await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
         self._changes_checked = getattr(self.ring, "changes", None)
-        self._unseen_acts = []
+        self._unseen_acts, self._left_out = [], []
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         retries = 0  # how often this turn's model call was made again after a failure
@@ -2763,9 +2775,12 @@ class Brain:
             if await self._after_repeat(result):
                 break
         result.turns = turn
-        if self._again and result.status in ("unverified", "max_turns"):
-            # The model is not asked again: the user hears it.
-            result.error = "; ".join(filter(None, [result.error, NOT_RUN_TWICE]))
+        if self._left_out:
+            # The model may have wanted them: the user hears it.
+            if result.status == "done":
+                result.notice = NOT_RUN_TWICE
+            elif result.status in ("unverified", "max_turns"):
+                result.error = "; ".join(filter(None, [result.error, NOT_RUN_TWICE]))
         # Clocks still waiting for a screen change are not worth waiting for.
         for w in self._watchers:
             w.cancel()

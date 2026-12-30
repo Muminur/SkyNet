@@ -925,6 +925,51 @@ def test_the_user_hears_of_lines_that_were_not_run_when_no_turn_follows():
     assert failure_message(asyncio.run(brain.run("t"))) == "Stopped after 2 turns without finishing"
 
 
+def test_a_wanted_repeat_that_was_left_out_does_not_end_silently():
+    """ "Press Next twice": the second click is not run, and the model calls it done."""
+    again, done = 'click 640 700\ndone "Pressed twice."\n', 'done "Pressed twice."\n'
+    brain, _, backend = _local([again, again, done, done])
+    result = asyncio.run(brain.run("press Next twice"))
+    assert (result.status, result.summary, len(clicks(backend))) == ("done", "Pressed twice.", 1)
+    assert result.notice == NOT_RUN_TWICE and not result.error
+    # The next task starts without it.
+    assert asyncio.run(brain.run("and now?")).notice == ""
+
+    # Run after all: nothing was left out.
+    brain, _, backend = _local([again, again, "click 640 700\n", done])
+    result = asyncio.run(brain.run("press Next twice"))
+    assert (result.status, len(clicks(backend)), result.notice) == ("done", 2, "")
+    # Something else runs, and only one of two lines: it still was.
+    both = 'click 10 10\nclick 30 30\ndone "x"\n'
+    for later in ("click 50 50\n", "click 10 10\n"):
+        brain, _, _ = _local([both, both, later, 'done "x"\n'])
+        assert asyncio.run(brain.run("t")).notice == NOT_RUN_TWICE, later
+    # The first of two was, though the second ran after all.
+    other = 'click 30 30\ndone "x"\n'
+    brain, _, _ = _local([again, again, "click 30 30\n", other, other, "click 30 30\n", done], max_turns=9)
+    assert asyncio.run(brain.run("t")).notice == NOT_RUN_TWICE
+    # Any other end says it once, however long ago it was, and however often.
+    for scripts, turns in (([again, again, "wait 1\n"], 3), ([again] * 4, 9)):
+        brain, _, _ = _local(scripts, max_turns=turns)
+        result = asyncio.run(brain.run("press Next twice"))
+        assert result.status in ("max_turns", "unverified") and result.error.count(NOT_RUN_TWICE) == 1
+        assert result.notice == ""
+
+
+def test_a_repeat_left_out_of_a_reply_that_was_cut_off_is_told_when_done():
+    brain, provider, _ = _local(['click 10 10\ndone "saved"\n', 'click 10 10\ndone "sa', 'done "saved"\n'])
+    stream = provider.stream
+
+    async def cut_the_second(*a, **k):
+        async for chunk in stream(*a, **k):
+            yield chunk
+        provider.timing.cut = "length" if len(provider.calls) == 2 else None
+
+    provider.stream = cut_the_second
+    result = asyncio.run(brain.run("save it"))
+    assert (result.status, result.notice) == ("done", NOT_RUN_TWICE)
+
+
 def test_the_same_lines_in_a_reply_that_was_cut_off_do_not_run_again():
     """Nobody knows whether `done` was to follow."""
     brain, provider, backend = _local(['click 10 10\ndone "saved"\n', 'click 10 10\ndone "sa', 'done "saved"\n'])
@@ -1226,6 +1271,26 @@ def test_an_area_that_moves_by_itself_is_known_and_bounded():
     assert not outside([150, 150, 40, 40]) and not outside([150, 150, 56, 56])
     assert outside([150, 150, 57, 40]) and outside([150, 150, 40, 57]), "wider, or higher"
     assert outside([91, 150, 40, 40]) and not outside([92, 150, 40, 40])
+
+
+def test_a_moving_area_ends_with_a_new_window_and_soon_after_it_stops():
+    brain, _, _, _ = _live("click 10 10\n")
+    ring = brain.ring
+    ring.told(ring.newest())
+    asked = brain.clock.now()
+    time.sleep(0.02)
+    for jpeg in "abc":
+        last = _show(brain, jpeg, SPIN, windows=1)
+    assert ring.moving(asked, last.t + 0.99)
+    assert not ring.moving(asked, last.t + 1.01), "it stopped"
+    moving = ring.moving(asked, last.t)
+    t = last.t - 1
+    _show(brain, "typed", TEXT, windows=1).t = t + 5
+    f = _show(brain, "spins", SPIN, windows=1)
+    f.t = t + 6
+    assert ring.last_outside_t(moving, t) == t + 5
+    f.meta["windows"] = 2
+    assert ring.last_outside_t(moving, t) == t + 6, "another picture"
 
 
 def test_beside_a_spinner_the_wait_counts_from_the_action():

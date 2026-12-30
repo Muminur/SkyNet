@@ -1069,6 +1069,44 @@ fn which_lines_written_again_with_done_run() {
     assert_eq!((sent("click"), sent("wait"), sent("say")), (1, 1, 2));
 }
 
+/// "Press Next twice": the second click is not run, and the model calls it done. The user hears it
+/// where a done task is shown: in its notes, behind what the model said.
+#[test]
+fn a_wanted_repeat_that_was_left_out_does_not_end_silently() {
+    let again = "click 640 700\ndone \"Pressed twice.\"\n";
+    let done = "done \"Pressed twice.\"\n";
+    let told = "(the actions it wrote a second time were not run again)";
+    let start = |replies: Vec<Reply>| {
+        let (m, b, mut raw) = start_on(replies, session_data("background", "windows"), |m| brain_with(m, "{}", "local", "0.5"));
+        raw.clicks_show = true;
+        (m, b, raw)
+    };
+    let (_m, _b, mut raw) = start([again, again, done, done].map(chat).to_vec());
+    let end = ask(&mut raw, "press Next twice");
+    assert_eq!((end["data"]["state"].as_str(), raw.acted().len()), (Some("done"), 1));
+    assert_eq!(end["data"]["notes"], json!(["Pressed twice.", told]));
+    assert!(!raw.seen.iter().any(|m| m["type"] == "error"), "no failure");
+    raw.seen.clear();
+    assert_eq!(ask(&mut raw, "is that all?")["data"]["notes"], json!(["Pressed twice."]), "another task");
+
+    // Run after all: nothing was left out.
+    let (_m, _b, mut raw) = start([again, again, "click 640 700\n", done].map(chat).to_vec());
+    let end = ask(&mut raw, "press Next twice");
+    assert_eq!((end["data"]["notes"].clone(), raw.acted().len()), (json!(["Pressed twice."]), 2));
+    // Of two lines only one: the other still was.
+    let both = "click 10 10\nclick 30 30\ndone \"x\"\n";
+    let (_m, _b, mut raw) = start([both, both, "click 10 10\n", "done \"x\"\n"].map(chat).to_vec());
+    assert_eq!(ask(&mut raw, "press them")["data"]["notes"], json!(["x", told]));
+    // The first of two was, though the second ran after all.
+    let (other, alone) = ("click 30 30\ndone \"x\"\n", "click 30 30\n");
+    let (_m, _b, mut raw) = start([again, again, alone, other, other, alone, done].map(chat).to_vec());
+    assert_eq!(ask(&mut raw, "press them")["data"]["notes"], json!(["Pressed twice.", told]));
+    // Left out of a reply that was cut off.
+    let cut = json!({"choices": [{"delta": {"content": "click 640 700\ndone \"Pr"}, "finish_reason": "length"}]});
+    let (_m, _b, mut raw) = start(vec![chat(again), sse(&[cut], true), chat(done)]);
+    assert_eq!(ask(&mut raw, "press Next twice")["data"]["notes"], json!(["Pressed twice.", told]));
+}
+
 /// What an action does at once (a button lights up, a letter appears) may not be all: the next model
 /// request comes 300 ms after it at the soonest, also when a heartbeat says that nothing changed since.
 #[test]
@@ -1097,7 +1135,7 @@ fn the_user_hears_of_lines_that_were_not_run() {
     assert_eq!(raw.acted().len(), 1);
     let (_, said) = stop_message(&raw);
     let not_run = "the actions it wrote a second time were not run again";
-    assert!(said.contains(not_run), "{said}");
+    assert_eq!(said.matches(not_run).count(), 1, "{said}");
     // A reply that is cut off on the last turn.
     let cut = json!({"choices": [{"delta": {"content": "click 200 300\ndone \"sa"}, "finish_reason": "length"}]});
     let (_m, _b, mut raw) = start_on(vec![chat(again), sse(&[cut], true)], session_data("background", "windows"), |m| {
@@ -1108,6 +1146,14 @@ fn the_user_hears_of_lines_that_were_not_run() {
     assert_eq!(raw.acted().len(), 1);
     let (_, said) = stop_message(&raw);
     assert_eq!(said, format!("Stopped after 2 turns without finishing: {not_run}"));
+    // Not in the last turn, but in one before it.
+    let replies = [again, again, "wait 1\n"].map(chat).to_vec();
+    let (_m, _b, mut raw) =
+        start_on(replies, session_data("background", "windows"), |m| brain_of(m, "{}", "local", "0.5", 3));
+    raw.clicks_show = true;
+    ask(&mut raw, "save it");
+    let (_, said) = stop_message(&raw);
+    assert_eq!(said, format!("Stopped after 3 turns without finishing: {not_run}"));
 }
 
 /// Nothing was posted for a refused line, so nothing on screen can answer it:
