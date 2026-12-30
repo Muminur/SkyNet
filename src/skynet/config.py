@@ -30,6 +30,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "openrouter": ["OPENROUTER_API_KEY"],
     "deepseek": ["DEEPSEEK_API_KEY"],
     "groq": ["GROQ_API_KEY"],
+    "mistral": ["MISTRAL_API_KEY"],
     "vercel": ["AI_GATEWAY_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
@@ -46,6 +47,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "openrouter": "https://openrouter.ai/api/v1",
     "deepseek": "https://api.deepseek.com",
     "groq": "https://api.groq.com/openai/v1",
+    "mistral": "https://api.mistral.ai/v1",
     "vercel": "https://ai-gateway.vercel.sh/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
@@ -103,6 +105,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # and sends screen crops to the grounder.
         "live_provider",
         "grounder",
+        # A cloned repo must not keep a forgotten microphone open.
+        "live_idle_s",
         # Session logs and run records: a cloned repo must not turn logging on
         # or point it into a folder it controls, where it could be committed.
         "data_dir",
@@ -199,7 +203,7 @@ class Config:
     # file, SKYNET_MAX_TURNS or --max-turns, is used in every mode.
     max_turns: int = 0
     max_seconds: float = 120.0
-    max_tokens: int = 600
+    max_tokens: int = 4000  # room to think and still answer
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
@@ -260,6 +264,9 @@ class Config:
     live_provider: str = "gemini-live:gemini-4-live"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+    # Live turns itself off after this long with nobody talking and nothing
+    # done (SKYNET_LIVE_IDLE_S); 0: never.
+    live_idle_s: float = 600.0
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual
@@ -275,7 +282,7 @@ class Config:
     # OpenAI-compatible servers (openai-compatible, lmstudio, vllm, and
     # ollama with thinking kept on): sent as `reasoning_effort` when set, e.g.
     # "none" to turn thinking off on a server that thinks by default. "" =
-    # not sent. OpenRouter, DeepSeek and Vercel never send it.
+    # not sent. OpenRouter, DeepSeek, Groq, Mistral and Vercel never send it.
     reasoning_effort: str = ""
 
     # storage
@@ -475,7 +482,7 @@ def _check_times(cfg: Config, files: list[Path]) -> None:
     compared (below 0 is as 0, and has always been taken), but nan and inf are
     no numbers there."""
     waits = ("risk_timeout_s", "app_response_timeout_s")
-    for name in (*waits, "partial_every_s", "pointer_max_seconds", "max_seconds"):
+    for name in (*waits, "partial_every_s", "pointer_max_seconds", "max_seconds", "live_idle_s"):
         value = getattr(cfg, name)
         if not math.isfinite(value) or (name in waits and not 0 <= value < 1e18):
             where = "".join(f" or {f}" for f in files)

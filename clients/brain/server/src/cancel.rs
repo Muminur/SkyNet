@@ -10,6 +10,8 @@
 //! far more.
 
 use std::cell::{Cell, RefCell};
+use std::io::ErrorKind;
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -78,6 +80,34 @@ pub fn current() -> Option<Arc<AtomicBool>> {
 
 pub fn is_set(flag: &Option<Arc<AtomicBool>>) -> bool {
     flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+}
+
+/// `f` in the scope of a flag that is set once the peer of `stream` hangs up:
+/// what `f` waits for, nobody waits for any more.
+pub fn while_there<T>(stream: &TcpStream, f: impl FnOnce() -> T) -> T {
+    let (gone, over) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    if let Ok(peer) = stream.try_clone() {
+        let (gone, over) = (gone.clone(), over.clone());
+        // Without this thread the wait is only as long as it was asked to be.
+        let _ = std::thread::Builder::new().name("skynet-peer".into()).spawn(move || {
+            let _ = peer.set_read_timeout(Some(Duration::from_millis(100)));
+            while !over.load(Ordering::SeqCst) {
+                match peer.peek(&mut [0]) {
+                    Ok(0) => break,
+                    Ok(_) => std::thread::sleep(Duration::from_millis(100)), // it says more: it is there
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+                    Err(_) => break,
+                }
+            }
+            gone.store(true, Ordering::SeqCst);
+        });
+    }
+    let done = {
+        let _scope = scope(gone);
+        f()
+    };
+    over.store(true, Ordering::SeqCst);
+    done
 }
 
 /// `rx.recv_timeout(wait)` that a stop ends early (`Ok(None)` when it did),

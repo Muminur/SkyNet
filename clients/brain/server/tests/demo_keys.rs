@@ -17,7 +17,7 @@ const DEMO_ONLY: &str = "The Demo model only shows a plan. Pick a model in Setti
 /// Every variable a provider key is read from (`config::DEFAULT_KEY_ENVS`).
 const KEY_ENVS: &[&str] = &[
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY",
-    "DEEPSEEK_API_KEY", "GROQ_API_KEY", "AI_GATEWAY_API_KEY", "OPENAI_COMPATIBLE_API_KEY", "DEEPGRAM_API_KEY",
+    "DEEPSEEK_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY", "AI_GATEWAY_API_KEY", "OPENAI_COMPATIBLE_API_KEY", "DEEPGRAM_API_KEY",
     "TYPESAFE_API_KEY", "DASHSCOPE_API_KEY", "SKYNET_DEXTER_KEY",
 ];
 
@@ -114,6 +114,12 @@ fn the_demo_refusal_names_the_providers_with_a_key_and_never_a_key() {
     for key in [openai, gemini, "dg-test-0123456789"] {
         assert!(!text.contains(key), "{text}");
     }
+    let mistral = "k3yF".repeat(8);
+    let b = brain(&[("MISTRAL_API_KEY", &mistral)]);
+    let text = refusal(&b);
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["data"]["detail"], "mistral");
+    assert!(!text.contains(&mistral), "{text}");
     // No key at all: the refusal as it was.
     let b = brain(&[]);
     let v: Value = serde_json::from_str(&refusal(&b)).unwrap();

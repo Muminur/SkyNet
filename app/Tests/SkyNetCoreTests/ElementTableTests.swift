@@ -53,6 +53,35 @@ import Testing
         #expect(ElementCheck.changed(then, snap(pid: 7)) == "element in another process")
     }
 
+    /// The app used its dialog again for another question: the same button.
+    @Test func staleCheckComparesWhatTheDialogSays() {
+        func said(_ dialog: String, _ button: String = "OK") -> ElementSnapshot {
+            var s = snap(name: button + "\u{1F}\u{1F}\u{1F}")
+            s.dialog = dialog
+            return s
+        }
+        let then = said("Confirm Save the copy? 9 seconds left")
+        #expect(ElementCheck.changed(then, said("Confirm Save the copy? 1 second left")) == nil)  // it only counts down
+        #expect(ElementCheck.changed(then, said("Confirm Erase the disk? 9 seconds left")) == "dialog changed")
+        #expect(ElementCheck.changed(said("Delete Report 12?"), said("Delete Report 13?")) == "dialog changed")
+        #expect(ElementCheck.changed(then, said("")) == "dialog changed")
+        #expect(ElementCheck.changed(said(""), then) == "dialog changed")
+        // "Cancel" does nothing whatever the dialog says.
+        #expect(ElementCheck.changed(said("Copying a.txt", "Cancel"), said("Copying b.txt", "Cancel")) == nil)
+        #expect(ElementCheck.changed(said("Copying a.txt", "Cancel"), said("", "Cancel")) == "dialog changed")
+        // Cut at the limit, a longer number moves the end.
+        func long(_ start: String) -> String { ElementContext.dialogText(title: start, texts: [String(repeating: "x", count: 300)]) }
+        #expect(long("9 s left").count == ElementContext.dialogLimit)
+        #expect(ElementContext.sameDialog(long("9 s left"), long("10 s left")))
+        #expect(!ElementContext.sameDialog(long("9 s left"), long("9 s gone")))
+        #expect(!ElementContext.sameDialog(long("9 s left"), "0 left") && !ElementContext.sameDialog(long("9 s left"), ""))
+        #expect(ElementContext.steady("12,5 % of 20, 1 second left") == "0 of 20, 0 left")
+        #expect(ElementContext.steady("Refund 5 % of 1.5 l?") == "Refund 5 % of 1.5 l?")
+        #expect(ElementContext.steady("Older than 24 hours? Closes in 9 s. Why?") == "Older than 24 hours? Closes in 0. Why?")
+        #expect(ElementContext.steady("Delete Report 12 Minutes will be lost") == "Delete Report 12 Minutes will be lost")
+        #expect(ElementContext.steady("Pay 5,000.50 for 9 sections v2.") == "Pay 5,000.50 for 9 sections v2.")
+    }
+
     func entry(_ role: String, _ x: Int, _ y: Int, actionable: Bool, enabled: Bool = true, ref: Int) -> ElementEntry<Int> {
         ElementEntry(info: AXElementInfo(role: role, title: "t\(ref)", x: x, y: y, w: 10, h: 10), actionable: actionable,
                      snapshot: snap(role, name: "t\(ref)", enabled: enabled), ref: ref)

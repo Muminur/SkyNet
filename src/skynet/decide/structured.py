@@ -126,7 +126,8 @@ class StructuredDecider:
         messages = [Message("system", _PROMPT), Message("user", json.dumps(payload))]
         chunks = [
             chunk
-            async for chunk in self.provider.stream(messages, images=images, max_tokens=max(800, 128 * len(questions)))
+            # With room to think, as the planner has (`Config.max_tokens`).
+            async for chunk in self.provider.stream(messages, images=images, max_tokens=max(4000, 128 * len(questions)))
         ]
         raw = "".join(chunks).strip()
         if raw.startswith("```") and raw.endswith("```"):

@@ -124,7 +124,7 @@ const FOCUS_SETTLE: Duration = Duration::from_millis(250);
 /// How often a wait inside a line looks whether the person stopped it.
 const STOP_POLL: Duration = Duration::from_millis(20);
 
-/// The least a click line keeps the foreground locked ([`ForegroundLock`]).
+/// The least a click line, or a text typed by number, keeps the foreground locked ([`ForegroundLock`]).
 const LOCK_AT_LEAST: Duration = Duration::from_millis(50);
 
 /// No other process may take the foreground while a Background click is
@@ -137,12 +137,19 @@ const LOCK_AT_LEAST: Duration = Duration::from_millis(50);
 /// (seen on a real desktop). Without that right the target cannot take it,
 /// and when this process cannot lock it holds nothing. Let go when
 /// dropped; the person's own Alt or click lets go of it too.
-struct ForegroundLock(bool);
+pub(super) struct ForegroundLock(bool);
 
 impl ForegroundLock {
-    fn take() -> ForegroundLock {
+    pub(super) fn take() -> ForegroundLock {
         // SAFETY: no arguments beyond the flag; fails when this process may not.
         ForegroundLock(unsafe { LockSetForegroundWindow(LSFW_LOCK) }.is_ok())
+    }
+
+    /// Waits until it was held long enough, `since` when it began.
+    pub(super) fn keep(&self, since: Instant) {
+        if self.0 {
+            std::thread::sleep(LOCK_AT_LEAST.saturating_sub(since.elapsed()));
+        }
     }
 }
 
@@ -158,7 +165,7 @@ impl Drop for ForegroundLock {
 }
 
 /// The window is the bound instance's (same pid, same start time).
-fn owned_by(h: HWND, target: TargetBinding) -> bool {
+pub(super) fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
 }
 
@@ -679,7 +686,7 @@ const FOREIGN: &str = "input: post: that part of the app is drawn by another pro
                        elements instead";
 
 /// The window and its parents up to its top-level window, top-level first.
-fn ancestry(h: HWND) -> Vec<isize> {
+pub(super) fn ancestry(h: HWND) -> Vec<isize> {
     let mut chain = vec![h.0 as isize];
     let mut here = h;
     while chain.len() < winlist::MAX_DEPTH {
@@ -888,7 +895,7 @@ impl WinInput {
             let start = Instant::now();
             self.posted.settle(); // waited for here: a browser's not again
             let _ = focus_window(target, self.posted.clicked, true);
-            std::thread::sleep(LOCK_AT_LEAST.saturating_sub(start.elapsed()));
+            lock.keep(start);
         }
         drop(lock);
         Ok("pid-events")

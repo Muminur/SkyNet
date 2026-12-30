@@ -15,13 +15,13 @@ and safety gate as text.
 from __future__ import annotations
 
 import json
-from typing import Any, AsyncIterator, Sequence
+from typing import Any, AsyncGenerator, Sequence
 
 from ..commands import quote
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, status_of
-from .openai_compatible import OpenAICompatibleProvider
+from .openai_compatible import OpenAICompatibleProvider, delta_text, event_error
 
 BASE_URL = "https://ai-gateway.vercel.sh/v1"
 KEY_ENV = "AI_GATEWAY_API_KEY"
@@ -101,7 +101,7 @@ class VercelProvider(OpenAICompatibleProvider):
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str, None]:
         if not self.base_url:
             raise ProviderError("no base URL for vercel")
         self.timing = StreamTiming()
@@ -114,15 +114,14 @@ class VercelProvider(OpenAICompatibleProvider):
             timing=self.timing,
             base_url=self.base_url,
         ):
-            if ev.get("error") is not None:  # some servers send null in every event
-                err = ev["error"]
+            if (err := event_error(ev)) is not None:
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 raise ProviderError(f"vercel error: {redact_provider_text(msg)[:200]}", status=status_of(err))
             for choice in ev.get("choices") or []:
                 if choice.get("finish_reason"):
                     self.timing.finish(choice["finish_reason"])
                 delta = choice.get("delta") or {}
-                text = delta.get("content")
+                text = delta_text(delta.get("content"))
                 if text:
                     self.timing.mark_token()
                     tail = (tail + text).rpartition("\n")[2]

@@ -34,7 +34,8 @@ public enum ElementReader {
                 late = true
                 return nil
             }
-            guard let snap = snapshot(node) else { return nil }
+            guard var snap = snapshot(node) else { return nil }
+            snap.dialog = info.dialog ?? ""
             return ElementEntry(info: info, actionable: actionable.contains(info.role), snapshot: snap, ref: node)
         }
         let (numbered, cut) = ElementOrdering.numbered(entries, limit: limit)

@@ -118,6 +118,19 @@ import Testing
                                                                           openAIKey: false)) == "Screen → OpenAI")
     }
 
+    /// Every service a brain can plan with is named, and one this app does not
+    /// know is named as it is written: neither reads as "stays on this Mac".
+    @Test func everyServiceIsNamedAndOnlyLocalOnesStay() {
+        for (vendor, company) in [("groq", "Groq"), ("mistral", "Mistral"), ("vercel", "Vercel AI Gateway"),
+                                  ("claude", "Anthropic"), ("google", "Google"), ("openai-responses", "OpenAI"),
+                                  (" Mistral", "Mistral"), ("some-new-lab", "some-new-lab")] {
+            #expect(Disclosure.company(vendor: vendor) == company)
+        }
+        for local in ["fake", "ollama", "lmstudio", "vllm", "openai-compatible", ""] {
+            #expect(Disclosure.company(vendor: local) == nil)
+        }
+    }
+
     /// Picking DeepSeek (planner, and push to talk when no OpenAI key is
     /// saved) adds DeepSeek: nothing goes there until the user agrees to a
     /// disclosure that names it.

@@ -156,7 +156,7 @@ This section and the ones below describe the Windows app. The macOS and Linux pr
 
 - **🎙️ Talk, it clicks.** Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere and say it, or type in the popover. A dry run with Claude Haiku planned *"Open the Start menu and find Notepad"* (`press win`, `type "notepad"`, `wait`, `done`) in about **2 seconds**.
 - **🦀 Small, native, written in Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 24 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
-- **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working. One known limit: typing into a field by its element number (`type #N`) goes through UI Automation and can bring that app to the front.
+- **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working. Typing into a classic Windows text field by its element number (`type #N`) goes by window messages and normally leaves that app where it is (tried on Windows' plain edit control only). Other kinds of fields, and buttons pressed by their number (`press #N`), go through UI Automation, and that can bring the app to the front: in SkyNet's own test it did with Microsoft Edge and with a WPF window.
 - **🔒 Your voice stays on your PC.** On-device speech (Parakeet, a one-click download in Settings): a spoken request became text in about **0.9 s** once the model was loaded, on a 4-core laptop. The model starts to load when you first push to talk, not when SkyNet starts, so that first request is slower (27.7 s in one early measurement on that laptop, not repeated on this build; [details](docs/windows-verification.md)).
 - **🛡️ Safety in code, not in a prompt.** Every command passes a safety gate. Sending, deleting, paying and passwords wait for a confirm pill, and waiting it out means no. **Esc twice** or Stop ends a running task (about **0.6 s** on a real PC, with an earlier build).
 - **🧠 Any model, your key, your PC.** Claude, OpenAI, Gemini, OpenRouter, DeepSeek, Ollama / LM Studio / vLLM, or your ChatGPT plan through the Codex CLI. Keys live in Windows Credential Manager. Other agents (Claude Code, Codex, Cursor) can drive it through MCP.
@@ -197,6 +197,16 @@ Then type a request and press Enter. Dry-run is the default, so the first thing 
   Escape and the arrows work. Clicks by position do not reach a window's title
   bar, menu bar or scroll bars, or a window waiting behind its own dialog, and
   SkyNet says so instead of clicking.
+- When SkyNet uses a button or field by its number, it reads it again right
+  before. It must still be there with the same name and place, in the same
+  window, and in a dialog also with the same title and text around it: an "OK"
+  in the next dialog is not the one the safety check looked at. Else nothing is
+  pressed and the model looks again. So in a dialog whose text keeps changing
+  (more than a percentage or a countdown, for example the name of each copied
+  file) only "Cancel" can be pressed by number, and after five such refusals in
+  a row the task ends. A dialog that a web page draws without saying that it is
+  one is not recognised, and on Linux a text that an app reports without a name
+  is not compared.
 - Typing into a **password field** always asks first. Before SkyNet types or
   presses a key, it checks where the keys would go: a classic Windows text
   box says for itself whether it is a password field, and any other control
@@ -331,7 +341,7 @@ These are real screenshots of the installed MSI on a Windows 10 PC, taken from a
 | Mode | What it does | Your pointer |
 |---|---|---|
 | 🧪 **Dry-run** (default) | Plans on your real screen and shows every step. Clicks and types nothing. | untouched |
-| 🫥 **Background** | Acts inside the one app you pick, through UI Automation and messages posted to that app's windows. It remembers the app and can bring back a minimized one behind your windows. No Ctrl, Alt, Shift or Win shortcuts. You keep working elsewhere, with one known limit: typing by element number (`type #N`) can bring that app to the front. Typing into a password field always asks first. | never moves |
+| 🫥 **Background** | Acts inside the one app you pick, through UI Automation and messages posted to that app's windows. It remembers the app and can bring back a minimized one behind your windows. No Ctrl, Alt, Shift or Win shortcuts. You keep working elsewhere. Typing by element number (`type #N`) normally leaves a classic text field's app where it is; other kinds of fields, and buttons pressed by number, go through UI Automation, and an app can come to the front there. Typing into a password field always asks first. | never moves |
 | 🧑‍🏫 **Guide** | Explains and points: boxes, arrows, step badges and labels on a click-through overlay. Never clicks or types. | never moves |
 | 🚗 **Drive** | Uses the real mouse and keyboard (`SendInput`), behind a one-time consent dialog. Move the mouse, click or press a key and you take over at once. | moves |
 
@@ -350,12 +360,12 @@ Confirmations and **Esc twice** work the same in every mode.
 
 And the rest:
 
-- **Voice.** The microphone opens only while you hold <kbd>Ctrl</kbd>+<kbd>Space</kbd>, or while Live is on. With on-device speech (Parakeet) your voice is turned into text on this PC. Live streams voice and screen to the Live model (Gemini Live: Google; OpenAI Realtime: OpenAI) while it is on, and SkyNet asks once per company before the first use. Live turns itself off when the PC is locked or goes to sleep, and after ten minutes in which nobody talks to it. A lost connection is tried again for a minute; what you say meanwhile is not heard.
-- **Passwords stay out.** SkyNet never asks Windows for the text of a field that Windows reports as a password field. It checks that again right before it reads a field's text, also for a password field inside that field (an editable combo box holds one), and a check that fails counts as a password field. Such a field is never typed into by element number either. Typing into one always asks first, even with confirmations turned off, and what was typed is shown as dots in the pill, in History and in the logs, unless SkyNet has checked that the keys go into an ordinary field (a Dry-run checks no field, so there the lines that type text or press character keys are stored as dots, and your own request and the model's sentences as written). SkyNet can only see what an app reports to UI Automation, so an app with no accessibility tree (a remote desktop or virtual machine window, a terminal asking for a password, a custom-drawn or Java window) can hide a password field from it. More gaps remain: a field that turns into a password field in the instant between the check and the read can still be read, and so can a secret that an app puts in the name or help text of a control. A password field inside another field can be missed when it does not answer Windows, which may then skip it without saying so. The list of a combo box with many choices is not searched again right before the read, so a password field inside that list can be missed when it appeared or was masked after SkyNet listed the window's controls, when Windows does not count it as a control, or when Windows left it out of the controls of a window made of more than some 500 child windows. Any other field that holds too much to check quickly, and most fields that hold something once a window has taken four seconds to read, is shown to the model as "text not read".
+- **Voice.** The microphone opens only while you hold <kbd>Ctrl</kbd>+<kbd>Space</kbd>, or while Live is on. With on-device speech (Parakeet) your voice is turned into text on this PC. Live streams voice and screen to the Live model (Gemini Live: Google; OpenAI Realtime: OpenAI) while it is on, and SkyNet asks once per company before the first use. Live turns itself off when the PC is locked or goes to sleep, and after ten minutes in which nobody talks to it and nothing runs. The macOS preview has the ten-minute rule too. It is also made to end Live, and to drop a push to talk that is still open (which also stops a running task), when the Mac is locked, goes to sleep, turns its screens off or switches to another user, but that was tested only with simulated notifications, never on a real Mac, and Apple does not document the lock notification: turn Live off yourself before you leave. On both, Live stays off until you turn it on again. A lost connection is tried again for a minute; what you say meanwhile is not heard.
+- **Passwords stay out.** SkyNet never asks Windows for the text of a field that Windows reports as a password field. It checks that again right before it reads a field's text, also for a password field inside that field (an editable combo box holds one), and a check that fails counts as a password field. SkyNet checks again after the read and drops the text when the field is a password field then. A field that is unmasked again in that instant is still read; its text is on the screen then. A password field is never typed into by element number either. Typing into one always asks first, even with confirmations turned off, and what was typed is shown as dots in the pill, in History and in the logs, unless SkyNet has checked that the keys go into an ordinary field (a Dry-run checks no field, so there the lines that type text or press character keys are stored as dots, and your own request and the model's sentences as written). SkyNet can only see what an app reports to UI Automation, so an app with no accessibility tree (a remote desktop or virtual machine window, a terminal asking for a password, a custom-drawn or Java window) can hide a password field from it. Some login windows keep the password in a second, hidden text box, for "show password". SkyNet neither reads nor types into a text field that has no size, nor, in a window that holds a password field, one that Windows calls off-screen or that lies outside the window. In such a window it also leaves out a label that cannot be seen. It cannot tell a hidden copy that is transparent, lies behind something, is only a pixel in size, is cut off by a part of its window, or is in another window than the password field. And a web page that turns its only password field into plain text ("show password") has no password field meanwhile. More gaps remain: a secret that an app puts in the name or help text of a control can be read. A password field inside another field can be missed when it does not answer Windows, which may then skip it without saying so. The list of a combo box with many choices is not searched again right before or after the read, so a password field inside that list can be missed when it appeared or was masked after SkyNet listed the window's controls, when Windows does not count it as a control, or when Windows left it out of the controls of a window made of more than some 500 child windows. Any other field that holds too much to check quickly, and most fields that hold something once a window has taken four seconds to read, is shown to the model as "text not read".
 - **The confirm pill.** Sending, deleting, paying and entering credentials ask first. Hovering pauses it, Esc is Cancel, no key ever confirms, and running out of time means no.
 - **Esc twice, or Stop.** Ends everything in every mode, and lets go of any key or button the agent holds. Measured on a real PC with an earlier build: about 0.6 s. On the macOS preview, stopping the screen sharing does the same: the running task and Live end, and SkyNet acts again only after you choose "Share again" in its menu and ask for something.
-- **Your input wins in Drive.** Moving the mouse, a click or a key press takes over, also between two steps and while the model thinks (in the first second after your request only a click or a key does, so your hand can leave the mouse). Whatever the model had already sent is refused. One exception: with Live on, your input between two of Live's steps, while the Live model decides what to do next, does not take over yet; it does while a step runs, and Esc twice and Stop always work. If Live is on it stays on, but it should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet). What you type after a stop goes to the Live model (Gemini, OpenAI), which may act to answer it; at any other time typing starts a normal task.
-- **No telemetry.** SkyNet has no analytics and no phone-home. It connects only to the model provider you pick, to Hugging Face when it downloads a speech model, and to GitHub when you check for updates (off by default, and updates must be signed). History, memory and run logs stay on your PC. A local model keeps everything on your machine.
+- **Your input wins in Drive.** Moving the mouse, a click or a key press takes over, also between two steps and while the model thinks (in the Windows and Linux app, in the first second after your request only a click or a key does, so your hand can leave the mouse; the macOS preview has no such pause). Whatever the model had already sent is refused. With Live on it is the same between two of Live's steps, once it has clicked, typed or done anything else for your request (not when it only drew: you can click what it shows you), until its model ends its turn, you say something new, or ten seconds pass without a sign of it (a move of the mouse then stops nothing, because nothing runs). If Live is on it stays on, but it should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet). What you type after a stop goes to the Live model (Gemini, OpenAI), which may act to answer it; at any other time typing starts a normal task.
+- **No telemetry.** SkyNet has no analytics and no phone-home. It connects only to the model provider you pick, to Hugging Face when it downloads a speech model, and to GitHub when you check for updates (off by default, and updates must be signed). A version without an update key, like this one, never contacts GitHub: it could not verify an update. History, memory and run logs stay on your PC. A local model keeps everything on your machine.
 - **Loopback only.** The brain listens on 127.0.0.1. Its MCP HTTP server needs a bearer token.
 
 Report vulnerabilities privately: [SECURITY.md](SECURITY.md).
@@ -371,7 +381,8 @@ The model step in setup offers **OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek
 | `gemini:<model>` | Google Gemini, streamed |
 | `openrouter:<model id>` | any model on OpenRouter |
 | `deepseek:<model>` | DeepSeek, streamed |
-| `groq:<model>` | Groq's OpenAI-compatible endpoint |
+| `groq:<model>` | Groq's OpenAI-compatible endpoint (up to version 0.3.1 on Windows only). Its one vision model open to everyone, `qwen/qwen3.8-27b`, is a preview at Groq: it may change or go at short notice |
+| `mistral:<model>` | Mistral, for example `mistral:mistral-small-latest` (after version 0.3.1). Tested with stand-ins only, not yet with a Mistral account, so setup and the model list do not offer it: choose Custom in Settings > Models and type it |
 | `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:` | local or self-hosted servers, no key needed. At an `http://` address, a model gets up to 5 minutes to load before its first word |
 | `vercel:<model>` | Vercel AI Gateway |
 | `chatgpt:` | your ChatGPT plan, no API key, through the Codex CLI you signed in with; locked down to one tool that returns command lines. Codex starts when SkyNet opens a session (also for `structured:chatgpt:` as the decision model), and a later `codex login` counts from the next task on |
@@ -399,7 +410,9 @@ HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `s
 | `skynet_observe` | Latest screen frame plus mode and tasks |
 | `skynet_run_task` | Start a task; returns a task id |
 | `skynet_task_status`, `skynet_tasks` | Follow one task or list them |
-| `skynet_act` | Send command lines, through the safety gate |
+| `skynet_elements` | (after version 0.3.1) What is in the app you chose in SkyNet, as numbered lines (`#3 button "Save" @120,40`): the same list the model gets, without password fields. No app chosen, no list |
+| `skynet_act` | Send command lines, through the safety gate. With the `table` that `skynet_elements` gave (after version 0.3.1), lines such as `press #3` are sent only if those numbers still hold when the call begins; else nothing is sent. That is checked once, not again before each line of the call; each `#N` is still used only in the same window and dialog |
+| `skynet_wait` | (after version 0.3.1) Wait up to 50 seconds until a task ends or SkyNet asks you something ("Waiting for you"). The other program is told that you are asked; only you can answer, in SkyNet |
 | `skynet_decide` | Ask the decision model typed questions about the frame |
 | `skynet_point` | Hand one pointer step to the optional pointer lane |
 | `skynet_stop` | Stop the planner and cancel pending commands, at once even while another call still runs. Live stays on, but should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet) |
@@ -425,7 +438,7 @@ skynet-brain bench --provider anthropic:<model>             # time a provider
 
 `models ollama` (and `lmstudio`, `vllm`, `openai-compatible`) asks the server at its configured address which models it serves, and says so when nothing answers there; plain `http://` is accepted only for this computer. `skynet-brain run --text "..."` is a developer command: it needs the developer client `skynet-windows.exe` (built from `clients/windows`; the installer does not include it), so to give SkyNet a task use the SkyNet app.
 
-Keys come from the usual environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, ...). Every option: [`clients/brain/server/README.md`](clients/brain/server/README.md).
+Keys come from the usual environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, ...). Every option: [`clients/brain/server/README.md`](clients/brain/server/README.md).
 
 </details>
 
@@ -436,24 +449,43 @@ Windows is the main platform. The other two are previews, built and checked on G
 - **macOS:** the original menu-bar app in Swift ([`app/`](app)), for macOS 14 or later on Apple silicon. [Download the DMG](#-download-for-macos-preview), or build the app with `make app` and the DMG with `make dmg`.
   History is `~/Library/Application Support/SkyNet/history.json` and Memory is
   `~/.skynet/memory.json`. SkyNet never writes over one it has not been able
-  to read: every save, also the one at quit for what is not saved yet, reads
-  the file again first and adds the new entries to it. If it stays unreadable
-  until you quit, the file is untouched and what you did in that run is lost.
+  to read. It tries again every 5 seconds (a file over 8 MB only when there is
+  something to save or you open History or Settings), at each save and at quit,
+  and then adds the new entries to it. If it stays unreadable until you quit,
+  the file is untouched and what you did in that run is lost.
   The same goes for an unreadable file that goes missing: it has 5 seconds to
   come back, from the first try that finds it missing, and quitting before that
   loses what is new. One that is away for longer, or was already away when
   SkyNet started, counts as gone: a new file is started, and if the old one
-  comes back later, the next save replaces it.
-  Once SkyNet has read the file, each save replaces it, also when another
-  program changed it since.
+  comes back while SkyNet runs, it is merged like any other change.
+  When another program changed the file since SkyNet read or wrote it, SkyNet
+  merges it before the next save, when you open History or Settings, and at
+  quit: the newest entries of both are kept (200 tasks, 12 remembered requests
+  and 12 preferences). "Newest" goes by the clock of the Mac that wrote the
+  entry, so a wrong clock can push out or keep the wrong ones. An entry you delete in the file by hand while SkyNet
+  runs comes back: quit SkyNet first. A change in the very instant of a save
+  can still be lost. A changed file that SkyNet cannot understand may be half
+  written: it counts as damaged once it has stayed the same for 5 seconds, or
+  when you quit.
   A file that is damaged or from a newer SkyNet is renamed to
   `<file>.unreadable-<time>` in the same folder (the oldest and the newest four
   are kept) and a new one is started. The popover says so. **Clear memory** in
-  Settings deletes Memory's renamed copies too; delete History's by hand.
-  If SkyNet could not read the Memory file in this run and the file is
-  missing when you clear Memory, it is removed if it is back when you open
-  Settings or quit. If it comes back later, or SkyNet crashes before you
-  quit, delete it by hand.
+  Settings and **Clear history** in the History window delete the renamed and
+  half-written copies too. Both ask first; Clear history keeps only a task that
+  is running. A copy of the file that is put back while SkyNet is running is
+  deleted as well, if it holds only what you cleared, and the popover says so.
+  To restore a backup, put it back while SkyNet is closed: it is read normally
+  at the next start. If the copy also holds something else, older or newer,
+  that is merged, and what you cleared stays gone. Clearing on one of two Macs
+  that sync the file does not clear the other: do it on both, or the other Mac
+  brings back what you cleared once SkyNet has started again here. If SkyNet had not
+  been able to read the file before you cleared it, only the dates tell: everything up to the clear
+  counts as cleared, and if the file was missing then and cannot be read when it
+  comes back, it is deleted unread, unless SkyNet has saved something new in
+  its place since. If the file is a link, clearing removes the link only: the
+  file it points to keeps what it holds.
+  All this was tested on GitHub's Macs with changes made by the tests, never
+  with a real sync tool.
 - **Linux:** a command-line client in Rust, for X11 and Wayland ([`clients/README.md`](clients/README.md)). [Download the AppImage](#-download-for-linux-preview), or build it with `make appimage-linux`.
 
 Both use the Python brain, which is inside the download, over the same loopback protocol as the Windows app. The speed changes and the password-field fix of 0.3.0 are in the Windows app and its Rust brain; the Linux client got only the parts in the shared client code. The Mac app also got the fix for history and memory files.
@@ -496,7 +528,7 @@ The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET
 - [x] Native Windows tray app in Rust: popover, first-run setup, settings, history, memory and app notes, light and dark
 - [x] The whole brain in Rust (`skynet-brain`): planner and providers, safety gate, decision models, memory, voice, Live, MCP, CLI
 - [x] One per-user setup, released as `SkyNet-Setup.exe`: no admin rights, no Python
-- [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC (an earlier build); Background and the password-field checks were re-run on Windows 11 against the project's own test window, on an earlier stage of the code only. The 0.2.0 setup was installed on a Windows 11 PC by 2026-12-21, where the app started and its windows were looked through, and a newer build on 2026-12-22. The author has also run 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished (2026-12-22). The real-desktop tests were last started on 2026-12-20, nine times, and stopped at a locked desktop each time. See [`docs/windows-verification.md`](docs/windows-verification.md)
+- [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC (an earlier build); Background and the password-field checks were re-run on Windows 11 against the project's own test window, on an earlier stage of the code only. The real-desktop tests now run on GitHub's Windows Server 2022 machine for every pull request, against the project's own test windows and test page; on a real PC they were last started on 2026-12-20, nine times, and stopped at a locked desktop each time. The 0.2.0 setup was installed on a Windows 11 PC by 2026-12-21, where the app started and its windows were looked through, and a newer build on 2026-12-22. The author has also run 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished (2026-12-22). See [`docs/windows-verification.md`](docs/windows-verification.md)
 - [x] Esc twice and Stop, checked on a real PC (an earlier build)
 - [x] On-device speech (Parakeet) and spoken replies with Windows voices
 - [x] Drive mode behind a consent dialog
@@ -507,14 +539,20 @@ The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET
 - [x] The app reconnects to its brain by itself
 - [x] Preview downloads for macOS (DMG, unsigned) and Linux (AppImage), built and checked on GitHub's machines
 
+- [x] More providers: `mistral:` in both brains, and `groq:` on macOS and Linux too (tested with stand-ins only)
+- [x] More MCP tools: `skynet_elements` and `skynet_wait` (tested with a scripted app, a stand-in for yours)
+
 **Next**
 
-- [ ] The new code in 0.3.0 and 0.3.1 run on a real Windows desktop with real apps, a real microphone and real providers
-- [ ] The macOS and Linux previews run on a real Mac and a real Linux desktop
-- [ ] Drive mode and several monitors checked on a real desk (tested with fakes today)
-- [ ] Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in browsers, UWP and WPF apps, checked on a real PC (see the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
-- [ ] Code-signed Windows setup, signed and notarized macOS app, and a public update key, so signed updates install in one click
-- [ ] More providers, decision models and MCP tools
+Most of what is left needs a person at a real desk. [`docs/owner-checks.md`](docs/owner-checks.md) lists it step by step, the quick checks first: anybody can help.
+
+- [ ] The new code since 0.3.0 run on a real Windows desktop with real apps, a real microphone and real providers ([checklist](docs/owner-checks.md#windows-quick-5-minutes-each))
+- [ ] The macOS and Linux previews run on a [real Mac](docs/owner-checks.md#a-mac-about-30-minutes) and a [real Linux desktop](docs/owner-checks.md#a-linux-desktop-about-30-minutes)
+- [ ] The Linux client asks before a step that needs a yes, and runs until its task is done ([checklist](docs/owner-checks.md#a-linux-desktop-about-30-minutes))
+- [ ] Drive mode and several monitors checked on a [real desk](docs/owner-checks.md#windows-with-one-of-your-apps-about-10-minutes-each) (today: fakes, and on GitHub's machine the project's own test window on one monitor)
+- [ ] Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in UWP apps and in other browsers and apps than the test's own page in Microsoft Edge and its own WPF window (both checked on GitHub's Windows machine only), checked on a real PC ([checklist](docs/owner-checks.md#with-an-account-at-a-provider-about-15-minutes-each), and the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
+- [ ] Code-signed Windows setup, signed and notarized macOS app, and a public update key, so signed updates install in one click. Prepared: the tool that makes the update key and signs a release with it, and the places in the build where the Windows files get their signature (tried with a test certificate), and separate jobs that sign and notarize the macOS app once there is a certificate. To do by the owner: the key and the certificates ([checklist](docs/owner-checks.md#only-the-owner-of-the-repository-about-60-minutes-each-once))
+- [ ] `mistral:` tried with a real Mistral account, then offered in setup ([checklist](docs/owner-checks.md#with-an-account-at-a-provider-about-15-minutes-each))
 
 ## 🤝 Contributing
 

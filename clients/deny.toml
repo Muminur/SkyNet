@@ -5,11 +5,12 @@
 # No targets here: `make ci-deps` runs this once for each target (DENY_TARGETS
 # in the Makefile), each time over the whole workspace with the features that
 # target's release is built with. A run without
-# `--target` also reports crates that no build contains, such as the zbus
-# 5.13.2 that Slint asks for on Linux: it stays in Cargo.lock, but the app that
-# uses Slint does so on Windows only, where Slint has no zbus. That version has
-# RUSTSEC-2026-0724, so a scanner that only reads the lock file may still
-# report it. No ignore for it here: that would hide it in the Linux client too.
+# `--target` also reports crates that no build contains, such as the zbus 5
+# that Slint asks for on Linux: it stays in Cargo.lock, but the app that uses
+# Slint does so on Windows only, where Slint has no zbus. A scanner that only
+# reads the lock file reports its flaws all the same, so it is updated with the
+# Linux client's own zbus. No ignore for either here: that would hide a flaw in
+# the Linux client too.
 [graph]
 all-features = false
 

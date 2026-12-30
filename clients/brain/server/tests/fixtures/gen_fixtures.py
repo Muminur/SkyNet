@@ -197,11 +197,21 @@ for text in [
     "\u5bc6AQ.Ab3dEf6hIj9kLm2nOp5qRs8t\u5bc6AIzaSyA1234567890123456789012345678901\u5bc6",
     "\u5bc6Signature=abcdef123456\u5bc6eyJhbGciOiJI.eyJzdWIi.abcdEFGH\u5bc6vck_abcdefghijklmnopqrst",
     "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx",
+    "bad key gsk_abcdefghijklmnopqrstuvwx. Try gsk_short, msgsk_abcdefghijklmnopqrstuvwx or gsk_name_of_a_long_setting",
 ]:
     out["redact"].append([text, redact.redact(text), redact.redact_provider_text(text)])
 for body in [b'{"error": {"message": "Invalid key sk-abcdefghijklmnopqrst", "code": "invalid_api_key"}}',
              b'[{"error": {"message": "quota", "status": "RESOURCE_EXHAUSTED"}}]',
-             b"not json at all", b'{"error": "plain string"}', b'{"type": "overloaded_error"}']:
+             b"not json at all", b'{"error": "plain string"}', b'{"type": "overloaded_error"}',
+             b'{"object": "error", "message": "Rate limit exceeded", "type": "rate_limited", "code": "1300"}',
+             b'{"detail": "Invalid API Key"}',
+             b'{"detail": [{"type": "extra_forbidden", "loc": ["body", "store"], "msg": "Extra inputs are not permitted", '
+             b'"input": "text of the screen"}, {"loc": ["body", "messages", 0, "content"], "msg": "Field required"}, '
+             b'{"msg": "x"}, {"input": "text of the screen"}]}',
+             b'{"object": "error", "message": {"detail": [{"loc": ["body", "messages", 0], "msg": "Extra inputs are not '
+             b'permitted", "input": "text of the screen"}]}, "type": "invalid_request_error"}',
+             b'{"detail": ["text of the screen", {"msg": "x"}]}',
+             b'{"message": "both", "detail": "not this"}']:
     out["safe_error_text"].append([body.decode(), openai_compatible.__dict__.get("_safe_error_text",
                                     __import__("skynet.providers._http", fromlist=["x"])._safe_error_text)(body)])
 
@@ -891,6 +901,17 @@ out["chatgpt"] = {
         ("[]", 2), ("[]", 0), ('[{"name": "a"}, {"name": "b-c_1"}]', 0), ('[{"name": ""}]', 0)]],
 }
 
+# The MCP tools (mcp/__init__.py), read from the source: their names, what a
+# caller is told of them, their arguments and whether each may be left out.
+import ast as _mcp_ast  # noqa: E402
+
+out["mcp_tools"] = [
+    [fn.name, " ".join(_mcp_ast.get_docstring(fn).split()),
+     [[a.arg, i >= len(fn.args.args) - len(fn.args.defaults)] for i, a in enumerate(fn.args.args)]]
+    for fn in _mcp_ast.walk(_mcp_ast.parse((SRC / "skynet" / "mcp" / "__init__.py").read_text(encoding="utf-8")))
+    if isinstance(fn, _mcp_ast.AsyncFunctionDef) and fn.decorator_list and fn.name.startswith("skynet_")
+]
+
 # Vercel AI Gateway (providers/vercel.py): tool calls as command lines, and
 # the request body (Chat Completions, no extras).
 from skynet.providers import vercel as VC  # noqa: E402
@@ -910,6 +931,30 @@ out["vercel"] = {
     "tool_call_line": [[n, a, t, VC.tool_call_line(n, a, [_click] if t else [])] for n, a, t in _calls],
     "payload": [VC.VercelProvider("google/gemini-3.1-flash-lite", "k", VC.BASE_URL).request(m, images, [], 600)
                 for m in (msgs, [Message("system", "SYS")]) for images in ([], [img])],
+}
+
+# Groq and Mistral (providers/groq.py, mistral.py): the request bodies, which
+# leave out what each refuses, and how little each Mistral model may reason.
+from skynet.providers import groq as GQ  # noqa: E402
+from skynet.providers import mistral as MI  # noqa: E402
+
+_five = [Frame(b"%d" % i, 1280, 720, 1.0) for i in range(5)]
+
+
+def _bodies(provider):
+    return [provider.payload(m, images, 600)
+            for m in (msgs, [Message("system", "SYS")]) for images in ([], [img], _five)]
+
+
+out["groq"] = {m: _bodies(GQ.GroqProvider(m, "k", "http://127.0.0.1:9/v1"))
+               for m in ("qwen/qwen3.8-27b", "openai/gpt-oss-20b")}
+out["mistral"] = {
+    "payload": {m: _bodies(MI.MistralProvider(m, "k", "http://127.0.0.1:9/v1"))
+                for m in ("mistral-small-latest", "mistral-large-4-0", "mistral-5-flash")},
+    "effort": [[m, MI.reasoning_effort(m)] for m in (
+        "mistral-small-latest", "mistral-small-2603", "mistral-small-4-0-26-03", "Mistral-Medium-3-5",
+        "mistral-medium-latest", "mistral-medium-2508", "mistral-large", "mistral-large-latest", "mistral-large-4",
+        "mistral-large-4-0", "mistral-large-2512", "ministral-14b-latest", "mistral-5-flash", "zai-glm-5-3", "m")],
 }
 
 # Jev and Nemotron (decide/jev.py): the System One questions and answers.

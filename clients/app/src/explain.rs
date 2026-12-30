@@ -148,17 +148,24 @@ pub fn page_covered(app: &str) -> String {
 }
 
 /// The Demo model's refusal to act (`dry_run_only`): with `detail`, the
-/// providers whose key the brain has (`openai,gemini`), the first one is
-/// named; without, the brain's own words.
+/// providers whose key the brain has (`openai,gemini`), the first one the
+/// picker offers is named, else the first; without, the brain's own words.
 pub fn demo_only(detail: Option<&str>, message: &str) -> String {
-    let first = detail
+    let saved: Vec<_> = detail
         .unwrap_or_default()
         .split(',')
-        .find_map(|id| crate::providers::KEYS.iter().find(|k| k.vendor == id.trim() && !id.trim().is_empty()));
-    match first {
+        .filter_map(|id| crate::providers::KEYS.iter().find(|k| k.vendor == id.trim() && !id.trim().is_empty()))
+        .collect();
+    let offered = |k: &&&crate::providers::KeyKind| crate::providers::planner_for_key(k.env).is_some();
+    match saved.iter().find(offered).or(saved.first()) {
         Some(k) => {
             let a = if crate::onboarding::article(k.label) == "an" { "an" } else { "a" };
-            format!("You have {a} {} key saved. Choose {} in Settings > Models.", k.label, k.label)
+            let choose = if offered(&k) {
+                format!("Choose {} in Settings > Models.", k.label)
+            } else {
+                format!("Choose Custom in Settings > Models and type {}:<model>.", k.vendor)
+            };
+            format!("You have {a} {} key saved. {choose}", k.label)
         }
         None => message.to_string(),
     }
@@ -347,6 +354,12 @@ mod tests {
         assert_eq!(demo_only(Some(" openrouter , deepseek"), BRAIN), "You have an OpenRouter key saved. Choose OpenRouter in Settings > Models.");
         assert_eq!(demo_only(Some("deepseek"), BRAIN), "You have a DeepSeek key saved. Choose DeepSeek in Settings > Models.");
         assert_eq!(demo_only(Some("unknown-lab,groq"), BRAIN), "You have a Groq key saved. Choose Groq in Settings > Models.");
+        // Not in the picker: where to type it.
+        assert_eq!(
+            demo_only(Some("mistral"), BRAIN),
+            "You have a Mistral key saved. Choose Custom in Settings > Models and type mistral:<model>."
+        );
+        assert_eq!(demo_only(Some("mistral,groq"), BRAIN), "You have a Groq key saved. Choose Groq in Settings > Models.");
         // No detail (an older brain, or no key): the brain's words.
         assert_eq!(demo_only(None, BRAIN), BRAIN);
         assert_eq!(demo_only(Some(""), BRAIN), BRAIN);

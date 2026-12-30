@@ -5,7 +5,7 @@
 #            published for it yet
 #   builds   SkyNet-Setup.exe (installed, used, removed and installed over
 #            the previous release on a clean Windows runner),
-#            SkyNet-macOS.dmg (unsigned) and
+#            SkyNet-macOS.dmg (unsigned, until the owner adds a certificate) and
 #            SkyNet-linux-x86_64.AppImage, each checked where it was built
 #   gather   all three files, one SHA256SUMS.txt and the update manifest
 #            (skynet-update.json), or nothing
@@ -44,11 +44,14 @@ on:
       - "clients/app/installer/**"
       - "clients/linux/packaging/**"
       - "clients/scripts/build-msi.ps1"
+      - "packaging/macos/**"
       - "packaging/windows/**"
       - "scripts/brain-lock*.txt"
       - "scripts/build_dmg.sh"
       - "scripts/check_dmg.sh"
       - "scripts/ci/install-wix.ps1"
+      - "scripts/ci/macos_app.py"
+      - "scripts/ci/macos_signing.py"
       - "scripts/ci/msi.ps1"
       - "scripts/ci/release.py"
       - "scripts/ci/release_files.py"
@@ -56,6 +59,7 @@ on:
       - "scripts/ci/versions.py"
       - "scripts/dmg_brain.py"
       - "scripts/hdiutil.sh"
+      - "scripts/macho_magic.txt"
       - "scripts/update_key.py"
       - "src/skynet/update.py"
       - "src/skynet/update_keys.json"
@@ -113,10 +117,17 @@ jobs:
     needs: plan
     runs-on: windows-2022
     timeout-minutes: 120
+    outputs:
+      sha256: ${{ steps.sum.outputs.sha256 }}
     env:
       # The Makefile's RUST_TOOLCHAIN (tests/test_ci_gate.py checks it).
       RUST_TOOLCHAIN: 1.98.1-x86_64-pc-windows-msvc
       VERSION: ${{ needs.plan.outputs.version }}
+      # packaging/windows/sign.ps1. A release is not signed yet. A pull request
+      # tries the way with a certificate that lasts for one step and that no
+      # machine trusts; sign.ps1 refuses it in every other run, and release.py
+      # refuses to publish such a setup.
+      SIGNING: ${{ github.event_name == 'pull_request' && 'test' || 'none' }}
     defaults:
       run:
         shell: powershell
@@ -142,8 +153,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'installing WiX failed' }
           Join-Path $env:USERPROFILE '.dotnet\tools' | Out-File -Append -Encoding ascii $env:GITHUB_PATH
 
+      - name: Try the signing script
+        if: github.event_name == 'pull_request'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\sign.ps1 -Mode test -SelfTest
+
       - name: Build SkyNet-Setup.exe
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1 -OnlineOnly -Toolchain $env:RUST_TOOLCHAIN
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1 -OnlineOnly -Toolchain $env:RUST_TOOLCHAIN -Signing $env:SIGNING
 
       - name: Download the previous release's setup and check its SHA-256
         env:
@@ -165,7 +180,14 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci\smoke-setup.ps1
           -Setup clients\target\dist\SkyNet-Setup.exe -Version $env:VERSION
           -Msi "clients\target\msi\SkyNet-$env:VERSION-x64.msi"
+          -ModelMsi clients\target\setup\model\SkyNet-SpeechModel.msi -Signing $env:SIGNING
           -PreviousSetup "$env:RUNNER_TEMP\previous\SkyNet-Setup.exe" -PreviousVersion $env:PREVIOUS
+
+      - name: Tell the gather job which file this is
+        id: sum
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 clients\target\dist\SkyNet-Setup.exe).Hash.ToLowerInvariant()
+          "sha256=$hash" | Out-File -Append -Encoding ascii $env:GITHUB_OUTPUT
 
       - name: Keep the setup's logs when something failed
         if: failure()
@@ -186,25 +208,182 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-  # Unsigned: an ad-hoc signature, no notarization (the action says and checks it).
-  macos:
-    name: Build and check the macOS DMG
+  # The Mac app in three jobs, each on a machine of its own, so that nothing the
+  # build ran (compilers, the brain's packages) is near the owner's certificate:
+  #   macos-app    builds it; no secrets
+  #   macos        signs and packs it; takes the app as data and starts nothing of it
+  #   macos-check  mounts the DMG and runs what is inside; no secrets
+  # Without the six Apple secrets the same three run with an ad-hoc signature.
+  macos-app:
+    name: Build the macOS app
     needs: plan
     runs-on: macos-26 # Apple silicon
     timeout-minutes: 60
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
 
-      - uses: ./.github/actions/macos-dmg # zizmor: ignore[self-repository]
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      - name: Show macOS, Xcode, the SDK and Swift
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --show-sdk-version
+          swift --version
+
+      - name: Build the app with its brain
+        run: scripts/build_dmg.sh --stage
+
+      - name: Pack it for the job that signs
+        id: pack
+        run: python3 scripts/ci/macos_app.py pack build/dmg/stage/SkyNet.app SkyNet.app.tar
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-app
+          path: SkyNet.app.tar
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+
+  # The only job that enters the protected environment "release" (CONTRIBUTING.md),
+  # and only in a run that publishes a tag. A pull request and a dry run cannot
+  # read its secrets, and `env.PUBLISH` keeps any other secret of these names out.
+  macos:
+    name: Sign and pack the macOS DMG
+    needs: [plan, macos-app]
+    runs-on: macos-26 # Apple silicon
+    timeout-minutes: 120 # Apple's notary may take 30 minutes, twice
+    environment: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) && 'release' || '' }}
+    outputs:
+      signature: ${{ steps.sign.outputs.signature }}
+      team_id: ${{ steps.sign.outputs.team_id }}
+      sha256: ${{ steps.name.outputs.sha256 }}
+    env:
+      PUBLISH: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      # This job may hold the certificate, so it should take the Python that is on
+      # GitHub's image already. If it is not there any more, it is downloaded.
+      - name: Warn if the image has another Python by now
+        env:
+          VERSION: "3.13.17"
+        run: |
+          if [ ! -d "$RUNNER_TOOL_CACHE/Python/$VERSION" ]; then
+            echo "::warning::Python $VERSION is not on the image any more. Change it here, in the tests and in CONTRIBUTING.md to one that is:"
+            ls "$RUNNER_TOOL_CACHE/Python"
+          fi
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13.17"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-app
+          path: app-from-build
+
+      - name: Unpack the app, as data
+        env:
+          SHA256: ${{ needs.macos-app.outputs.sha256 }}
+        run: python3 scripts/ci/macos_app.py unpack app-from-build/SkyNet.app.tar build/dmg/stage --sha256 "$SHA256"
+
+      - name: Sign it if there are secrets, and pack the DMG
+        id: sign
+        env:
+          MACOS_CERT_P12_BASE64: ${{ env.PUBLISH == 'true' && secrets.MACOS_CERT_P12_BASE64 || '' }}
+          MACOS_CERT_PASSWORD: ${{ env.PUBLISH == 'true' && secrets.MACOS_CERT_PASSWORD || '' }}
+          MACOS_SIGN_ID: ${{ env.PUBLISH == 'true' && secrets.MACOS_SIGN_ID || '' }}
+          MACOS_NOTARY_KEY_P8_BASE64: ${{ env.PUBLISH == 'true' && secrets.MACOS_NOTARY_KEY_P8_BASE64 || '' }}
+          MACOS_NOTARY_KEY_ID: ${{ env.PUBLISH == 'true' && secrets.MACOS_NOTARY_KEY_ID || '' }}
+          MACOS_NOTARY_ISSUER_ID: ${{ env.PUBLISH == 'true' && secrets.MACOS_NOTARY_ISSUER_ID || '' }}
+        run: python3 scripts/ci/macos_signing.py run -- scripts/build_dmg.sh --finish
+
+      # The step before deletes it itself. Here once more, if it was killed.
+      - name: Delete the signing keychain
+        if: always()
+        run: python3 scripts/ci/macos_signing.py cleanup
+
+      # The name docs/install.sh downloads.
+      - name: Give it its release name and checksum
+        id: name
+        run: |
+          mkdir -p dist/macos
+          cp dist/SkyNet.dmg dist/macos/SkyNet-macOS.dmg
+          cd dist/macos
+          shasum -a 256 SkyNet-macOS.dmg | tee SHA256SUMS.txt
+          echo "sha256=$(cut -d ' ' -f 1 SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: |
+            dist/macos/SkyNet-macOS.dmg
+            dist/macos/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  macos-check:
+    name: Check the macOS DMG
+    needs: [plan, macos]
+    runs-on: macos-26 # Apple silicon
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos
+          path: dist/macos
+
+      # Checks the signature and the versions, and runs the app's own self-test:
+      # its bundled brain, the Demo model, one dry run, no permission.
+      - name: Mount it and run what is inside
+        env:
+          SHA256: ${{ needs.macos.outputs.sha256 }}
+          SKYNET_EXPECT_SIGNATURE: ${{ needs.macos.outputs.signature }}
+          SKYNET_EXPECT_TEAM: ${{ needs.macos.outputs.team_id }}
+        run: |
+          echo "$SHA256  dist/macos/SkyNet-macOS.dmg" | shasum -a 256 --check
+          SKYNET_EXPECT_VERSION=$(python3 scripts/ci/versions.py --print)
+          export SKYNET_EXPECT_VERSION
+          scripts/check_dmg.sh dist/macos/SkyNet-macOS.dmg
+
+      - name: Keep the self-test's output when something failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-logs
+          path: build/dmg/check
+          if-no-files-found: ignore
+          retention-days: 7
 
   linux:
     name: Build and check the Linux AppImage
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      sha256: ${{ steps.appimage.outputs.sha256 }}
     env:
       # The Makefile's RUST_TOOLCHAIN (tests/test_ci_gate.py checks it).
       RUSTUP_TOOLCHAIN: 1.98.1
@@ -215,12 +394,16 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/linux-appimage # zizmor: ignore[self-repository]
+        id: appimage
 
   gather:
     name: Gather all three files and their checksums
-    needs: [plan, setup, macos, linux]
+    needs: [plan, setup, macos, macos-check, linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      sums_sha256: ${{ steps.gather.outputs.sums_sha256 }}
+      manifest_sha256: ${{ steps.gather.outputs.manifest_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -244,11 +427,23 @@ jobs:
 
       # The time of the commit, not of the run: a second run writes the same.
       - name: Check each file, write the one SHA256SUMS.txt and the update manifest
+        id: gather
         env:
           VERSION: ${{ needs.plan.outputs.version }}
+          TEAM_ID: ${{ needs.macos.outputs.team_id }} # empty: not signed
+          SETUP_SHA256: ${{ needs.setup.outputs.sha256 }}
+          DMG_SHA256: ${{ needs.macos.outputs.sha256 }}
+          APPIMAGE_SHA256: ${{ needs.linux.outputs.sha256 }}
         run: |
+          # The files those three jobs made. Artifacts have only a name, and the
+          # other jobs of the run, which start downloaded code, can write some too.
+          sha256sum --check --strict <<EOF
+          $SETUP_SHA256  parts/setup/SkyNet-Setup.exe
+          $DMG_SHA256  parts/macos/SkyNet-macOS.dmg
+          $APPIMAGE_SHA256  parts/linux/SkyNet-linux-x86_64.AppImage
+          EOF
           published=$(TZ=UTC git show --no-patch --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD)
-          python3 scripts/ci/release_files.py gather parts dist --tag "v$VERSION" --published "$published"
+          python3 scripts/ci/release_files.py gather parts dist --tag "v$VERSION" --published "$published" --team-id "$TEAM_ID"
           cat dist/SHA256SUMS.txt dist/skynet-update.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -270,16 +465,14 @@ jobs:
       contents: write # the release and its files
       id-token: write # signs the attestation
       attestations: write # stores it
+    env:
+      SUMS_SHA256: ${{ needs.gather.outputs.sums_sha256 }}
+      MANIFEST_SHA256: ${{ needs.gather.outputs.manifest_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release
-          path: dist
 
       - name: Check that the tag still names the commit that was built
         env:
@@ -290,9 +483,16 @@ jobs:
             exit 1
           fi
 
-      - name: Check that these are the release's files and nothing else
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+
+      # By what the gather job said: any job of the run could have
+      # replaced the artifact, with checksums and a manifest that fit it.
+      - name: Check that these are the files that were gathered and nothing else
         run: |
-          python3 scripts/ci/release_files.py check dist
+          python3 scripts/ci/release_files.py check dist --sums-sha256 "$SUMS_SHA256" --manifest-sha256 "$MANIFEST_SHA256"
           cd dist
           sha256sum --check --strict SHA256SUMS.txt
 

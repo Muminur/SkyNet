@@ -159,15 +159,8 @@ upgrades it while it runs. Last, it removes the data too: once with one of
 SkyNet's files held open (the rest goes, the list names that file), once with
 nothing in the way (no folder is left).
 
-To sign the setups, sign the programs and the MSIs first (see "Code
-signing"), then each bundle's engine and the bundle:
-
-```
-wix burn detach SkyNet-Setup.exe -engine engine.exe
-signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a engine.exe
-wix burn reattach SkyNet-Setup.exe -engine engine.exe -o SkyNet-Setup.exe
-signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a /d SkyNet SkyNet-Setup.exe
-```
+The setups are not signed. The places where they would be are ready: see "Code
+signing".
 
 | What | Where |
 |---|---|
@@ -269,9 +262,38 @@ user's data, so a reinstall picks up where it left off, unless asked to
 
 ## Code signing
 
-The script does not sign anything. An unsigned MSI works, but SmartScreen
+No release is signed yet. An unsigned MSI works, but SmartScreen
 warns ("Windows protected your PC") until the file builds a reputation, and
-Apps & features shows no verified publisher. To sign a release:
+Apps & features shows no verified publisher.
+
+**What is ready.** [`packaging/windows/sign.ps1`](../../../packaging/windows/sign.ps1)
+is the one place that signs. `build-msi.ps1` and `build-setup.ps1` call it with
+their `-Signing` value, in the order that signatures need, because each file
+goes into the next one:
+
+1. `skynet.exe` and `skynet-brain.exe`, before WiX puts them into the MSI;
+2. the SkyNet MSI, and the speech model's MSI after its package code is written;
+3. the setup's engine, taken out with `wix burn detach` and put back with
+   `wix burn reattach`: Windows keeps that part for the uninstall;
+4. the whole setup.
+
+Then all of them are checked together, and the release workflow's trial checks
+them again with what it installed and what Windows kept. The modes:
+
+| `-Signing` | What it does |
+|---|---|
+| `none` (default, every release today) | Signs nothing. A file that is signed after all is an error, so no release goes out half signed. |
+| `test` | A self-signed certificate that no machine trusts, made on GitHub's throwaway machine and removed after each step. It only shows that the way through the build works. |
+
+`test` is for the workflow's dry run on a pull request. A published release
+cannot be built with it: the workflow asks for it on pull requests only,
+`sign.ps1` refuses it in every other run and on every PC, and
+`scripts/ci/release.py` refuses to publish a setup with that signature. (The
+last one sees the setup's own signature only. The files inside it are checked
+by the build and by the trial.) Never
+add a self-signed certificate to a list of trusted ones.
+
+**What a real signature needs:**
 
 1. **A certificate.** An Authenticode code signing certificate from a
    certificate authority (DigiCert, Sectigo, GlobalSign, SSL.com and
@@ -283,18 +305,17 @@ Apps & features shows no verified publisher. To sign a release:
    Never commit a certificate, a key or its password.
 2. **signtool.** It comes with the Windows SDK
    (`C:\Program Files (x86)\Windows Kits\10\bin\<version>\x64\signtool.exe`).
-3. **Sign the programs, then the MSI.** The executables go into the MSI,
-   so they are signed first: run the script with `-NoMsi`, sign the two
-   `.exe` files in `<target>\msi\stage`, then run WiX on the staged files
-   (the `wix build` line in the script) and sign the MSI:
+3. **One more mode in `sign.ps1`.** Add its name to the three `ValidateSet`
+   lists of the build and the one of `smoke-setup.ps1`; sign in `Add-Signature`
+   with the provider's own tool, or with
 
    ```
-   signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a <target>\msi\stage\skynet.exe <target>\msi\stage\skynet-brain.exe
-   signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a /d SkyNet <target>\msi\SkyNet-<version>-x64.msi
-   signtool verify /pa /v <target>\msi\SkyNet-<version>-x64.msi
+   signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a /d SkyNet <file>
    ```
 
-   `/a` picks the best certificate in the user's store (or the token's);
+   and let `Assert-Signing` accept only the status `Valid`, the certificate's
+   own subject and a timestamp. Then the workflow's `SIGNING` names the mode for
+   a release. `/a` picks the best certificate in the user's store (or the token's);
    `/sha1 <thumbprint>` names one. `/d` is the name UAC and SmartScreen
    show.
 4. **Timestamp, always.** `/tr` with `/td SHA256` adds an RFC 3161
@@ -302,6 +323,21 @@ Apps & features shows no verified publisher. To sign a release:
    Use the timestamp server of the certificate's authority
    (`http://timestamp.digicert.com`, `http://timestamp.sectigo.com`,
    `http://timestamp.globalsign.com/tsa/r6advanced1`, ...).
+5. **A job of its own, before any real certificate.** Today one job runs cargo,
+   and with it the build scripts of every dependency, and also packs the setup.
+   With signing rights in that job, any of that code could sign a file as
+   SkyNet. So split it first. The first job builds the two programs and hands
+   them on with the DLLs they ship with, and has no rights. The second takes
+   these files, runs no cargo, holds the right to sign (a protected environment
+   that a maintainer approves, with a short-lived login to the provider instead
+   of a stored secret), and does the four steps above. `build-msi.ps1` needs a
+   switch for that which packs a staged folder without building. The macOS app
+   is already made this way ([Signing the macOS app](../../../CONTRIBUTING.md#signing-the-macos-app)):
+   the second job takes the files as data, by their SHA-256, and a third job
+   without rights tries the result. For Windows this is not built yet. A new job must also be named in `JOBS` in
+   `scripts/update_key.py`, which checks on whose machines a release was built.
+6. **The update manifest.** `scripts/update_key.py` writes `"publisher": null`
+   for the setup, which means unsigned. A signed release names its publisher.
 
 ## The update key
 

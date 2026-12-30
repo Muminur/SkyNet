@@ -1,5 +1,5 @@
-# The macOS download, for ci.yml and release.yml: the same build and the same
-# check in both. Needs a checkout and an Apple silicon runner with Xcode.
+# The macOS download on one machine, for ci.yml. release.yml does the same with
+# the same scripts in three jobs, because one of them may hold a certificate. Needs a checkout and an Apple silicon runner with Xcode.
 # UNSIGNED: an ad-hoc signature only. There is no developer identity, no
 # notarization and no secret here, and the check fails if that ever differs.
 # It runs on GitHub's machine only; it says nothing about a real desktop.

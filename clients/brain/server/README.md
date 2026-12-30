@@ -76,7 +76,8 @@ default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only; that
 vendor is not in the Rust brain yet, so by default Live resolves by
 accessibility only),
 `SKYNET_LIVE_SILENCE_MS` (300), `SKYNET_LIVE_IDLE_S` (600: Live turns itself
-off after that long with nobody talking and nothing done; 0 never),
+off after that long with nobody talking and nothing done; 0 never; the Python
+brain also reads `live_idle_s` from the config file),
 `SKYNET_ALLOWED_PROVIDERS` and
 `SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick),
 `SKYNET_OPENROUTER_PROVIDERS` (comma-separated; see OpenRouter provider order below),
@@ -87,7 +88,7 @@ off after that long with nobody talking and nothing done; 0 never),
 `SKYNET_POINTER_GUARD_BOX` (the pointer lane).
 Keys come from the vendors' usual variables: `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`/`CLAUDE_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`,
-`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `AI_GATEWAY_API_KEY` (Vercel),
+`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `AI_GATEWAY_API_KEY` (Vercel),
 `OPENAI_COMPATIBLE_API_KEY`,
 `DASHSCOPE_API_KEY` (Qwen Live), `TYPESAFE_API_KEY` (Jev). A Gemini key may
 start with `AIza` or with the newer `AQ.`; both shapes are scrubbed from
@@ -97,8 +98,14 @@ a line `---`), `SKYNET_FAKE_ANSWERS` the `fake` decider.
 
 Providers: `openai:`, `anthropic:`/`claude:`, `gemini:`/`google:`,
 `openrouter:`, `deepseek:`, `groq:` (Groq's OpenAI-compatible endpoint; the
-apps offer `groq:qwen/qwen3.8-27b`, Groq's vision model, which takes at most
-3 images a request), `openai-compatible:`, `ollama:`, `lmstudio:`,
+apps offer `groq:qwen/qwen3.8-27b`, Groq's vision model, a preview there
+that may change or go at short notice; it takes at most 3 images a request, so
+the screenshot always goes, surplus `inspect` zooms do not, and the model is
+told which), `mistral:` (tested with stand-ins only, for example
+`mistral:mistral-small-latest`; Mistral Small 4 and Medium 3.5 are asked not
+to reason first and Large 4 to reason little, and an effort a model refuses is
+left out; what any other model reasons counts toward `SKYNET_MAX_TOKENS`;
+Mistral states no limit on images a request), `openai-compatible:`, `ollama:`, `lmstudio:`,
 `vllm:`, `vercel:` (AI Gateway; a streamed tool call becomes one command
 line), `chatgpt:`/`codex:`, `fake:`. Deciders: `local` (offline), `structured:<provider spec>`,
 `openai` (the Decisions API), `jev[:<model>]` and `jev:openrouter:<model>`
@@ -335,9 +342,30 @@ starts removes the files of brains that are gone: by process id and start
 time, or, for an older brain's file without them, when its port refuses the
 connection. `skynet-brain
 mcp` is its client and offers `skynet_observe`, `skynet_run_task`,
-`skynet_task_status`, `skynet_tasks`, `skynet_act`, `skynet_point`,
-`skynet_decide`, `skynet_stop` and `skynet_set_mode` with Python's semantics
-(a caller's provider or decider only within the config, `egress.rs`).
+`skynet_task_status`, `skynet_tasks`, `skynet_elements`, `skynet_wait`,
+`skynet_act`, `skynet_point`, `skynet_decide`, `skynet_stop` and
+`skynet_set_mode` with Python's semantics (a caller's provider or decider only
+within the config, `egress.rs`). A test compares the names, descriptions and
+arguments of both brains' tools. No tool answers a question SkyNet asks the
+user, and the control channel has no operation for it.
+
+- `skynet_elements` returns `{table, lines, truncated}`: the lines the planner
+  gets of the chosen app (`ElementTable::lines`, points in JPEG pixels), or an
+  error when no app is chosen or its elements have not been read. Its
+  description says that names and values are the app's text, not instructions.
+- `skynet_act` takes an optional `table`. If it is not the newest one and any
+  line has a `#N`, the whole call is refused with `stale_target` and nothing is
+  sent; the same when the elements for the newest picture have not come within
+  0.3 s. Lines without a number run as before. The id holds the session's, so
+  one from before the app reconnected is never taken for a new one. It is
+  checked once, when the call begins: later lines of a call act on the elements
+  that were listed.
+- `skynet_wait {task, seconds}` returns `{state, label}` when the task is no
+  longer active, when the label is "Waiting for you", or after `seconds` (1 to
+  50, 50 if left out). A stop ends it, and so do the app, the brain or the caller going
+  away (over stdio: a `notifications/cancelled`, or stdin closed). A task whose plan still runs
+  is active, whatever the model called it. At most 8 calls wait at a time; one more is refused at once. Over stdio
+  the calls after it wait their turn, `skynet_stop` excepted.
 
 Which brain it talks to: with `SKYNET_PORT` set, the one on that port.
 Without it (the `claude mcp add` setup in the repository README) it
@@ -355,8 +383,8 @@ confirm pill.
   a reason to run a local session instead: one that does not prove itself
   within 3 s ("the brain at 127.0.0.1:<port> did not answer within 3 s
   (stuck, or busy); nothing was sent to it"), or does not answer a call
-  within its limit (30 s for observe, tasks, task_status and set_mode; 120 s
-  run_task; 180 s stop; 300 s decide; 60 s plus 240 s a line for act, at
+  within its limit (30 s for observe, elements, tasks, task_status and set_mode; 80 s
+  wait; 120 s run_task; 180 s stop; 300 s decide; 60 s plus 240 s a line for act, at
   most an hour: "the brain did not answer <op> within <n> s; it may still be
   running it").
 - The brain that discovery ranks first (the app's, then the newest) is the
@@ -508,6 +536,19 @@ The model's own `task stop` ("stop that and open the mail") cancels what
 it called before that, but a later call may run at once, also one of the same
 message. It is also the one
 call that runs while the others are refused, and they still are after it.
+
+In Drive the person's own input is such a stop between two of Live's steps
+too. The client goes by the label, so once an `act` or `draw` is over, and a line
+of this turn has acted (click, type, press, move ...), the brain says Listening
+(the client lets go of held keys) and then Thinking, before the model has its
+answer. A turn that only drew stays at Listening: the person may click what a
+drawing shows. Listening comes again when the model's turn ends or is cut
+off, when the person says something new (with Gemini, when it does not report
+the start of speech: words after a pause; a noise can count as that), when the connection is a new one, when Live ends, or after 10
+seconds without a word or call of the model. The label of a stop (Paused) or of a
+task is never replaced, and a silent model does not keep Live on. In the other
+modes the label stays Listening. While Live is on, `skynet_decide` over MCP does
+not say Thinking.
 
 Limits:
 
@@ -702,7 +743,7 @@ desktop is on record (see `docs/windows-verification.md`).
 | `session.rs` | `server/session.py` (events, tasks, stop, labels, hints) |
 | `planner.rs` | `brain/loop.py` and `server/dispatch.py` (turns, dispatch, WireSink) |
 | `prompt.rs`, `prompt_text.rs` | `brain/prompt.py` (texts generated from it) |
-| `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, vercel, anthropic, gemini); `groq:` has no Python adapter |
+| `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, groq, mistral, vercel, anthropic, gemini) |
 | `chatgpt.rs` | `providers/chatgpt.py` (the ChatGPT plan through the user's Codex CLI) |
 | `codex_trust.rs` | none (the Windows trust rule for the Codex CLI; Python trusts no Codex on Windows) |
 | `http.rs` | `providers/_http.py` (SSE parsing, error text) |
@@ -792,8 +833,8 @@ All offline; every URL is http://127.0.0.1.
   resumption and a repeated call; refusals). Every Live frame is checked
   against the protocol types.
 - B6: `mcp_e2e.rs` (the stdio MCP server against a running brain and a
-  scripted app: observe, act, run_task, task_status, decide, set_mode,
-  stop, an egress refusal; finding the app's brain with no `SKYNET_PORT`; a
+  scripted app: observe, elements, act, run_task, task_status, wait, decide,
+  set_mode, stop, an egress refusal; finding the app's brain with no `SKYNET_PORT`; a
   control file with the wrong token refused; a brain that does not answer
   reported as an error; stale control files swept; HTTP auth; doctor; run's
   refusals) and unit
@@ -902,6 +943,12 @@ All offline; every URL is http://127.0.0.1.
   answers per frame size) drop the frame and, once tripped, stop Live and
   the task. Like Python, only a bench installs one; the client's own window
   mask is what keeps Private mode private.
+- Live turning itself off (`SKYNET_LIVE_IDLE_S`) is the same in both: speech
+  the provider reports, words it hears, an interruption (unless Live is
+  stopped) and what the user types to wake Live begin the wait again, and so
+  does the end of a call or a task that ran. A loud microphone, refused or
+  repeated calls and what the model itself says do not. A provider that takes
+  noise for speech keeps Live on.
 - Live: frames go whole (no changed-region crops for OpenAI Realtime) and
   the change gate compares bytes; no WebSocket proxy; Gemini's 1 fps cap uses wall time. On-device speech
   models install and check on every build, and transcribe in a build with
@@ -931,7 +978,7 @@ All offline; every URL is http://127.0.0.1.
   `clock.report` carries the same clocks as Python's: one report when the
   line ran, one more when the app's answer was seen. `input_tokens` and `output_tokens` are what a chat-completions
   server reports at the end of its stream (`openrouter:`, `deepseek:`,
-  `vercel:`, local servers), and null for the other providers, for a server
+  `vercel:`, local servers; for `mistral:` untested, its pages disagree), and null for the other providers, for a server
   that reports none and for a turn that ended early. `cached_tokens` (how
   many of the input tokens came from the provider's cache) and `served_by`
   (`openrouter:` only) are there only when they were reported.

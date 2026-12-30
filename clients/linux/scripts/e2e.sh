@@ -44,7 +44,8 @@ trap cleanup EXIT
 Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp +extension COMPOSITE +extension RANDR \
   3>"$SCRATCH/display" >"$SCRATCH/xvfb.log" 2>&1 &
 PIDS+=($!)
-for _ in $(seq 100); do
+# Usually under a second. On GitHub's machine it once took more than 5.
+for _ in $(seq 600); do
   [ -s "$SCRATCH/display" ] && break
   kill -0 "${PIDS[0]}" 2>/dev/null || break
   sleep 0.05
@@ -52,6 +53,9 @@ done
 if ! read -r DISPLAY_NUM <"$SCRATCH/display" || [[ ! "$DISPLAY_NUM" =~ ^[0-9]+$ ]]; then
   echo "Xvfb did not report a display" >&2
   cat "$SCRATCH/xvfb.log" >&2
+  # Still starting, waiting for something, or gone?
+  ps -o pid,stat,wchan:30,etime,time,args -p "${PIDS[0]}" >&2 || true
+  cat /proc/loadavg >&2 || true
   exit 1
 fi
 printf 'Xvfb ready on display :%s\n' "$DISPLAY_NUM"

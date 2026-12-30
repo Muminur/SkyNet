@@ -166,6 +166,16 @@ const RECOVERY_MESSAGES: &[(&str, &str)] = &[
         "that element takes no typed text. Click the text field by its position, then write type \"...\" without #N.",
     ),
     (
+        "bad_command: the field takes digits only",
+        "that field takes digits only, so nothing was typed. Write type #N again with digits and nothing else, or ask \
+         the user for the number if you do not have it.",
+    ),
+    (
+        "bad_command: the field is not on the screen",
+        "that field cannot be seen in the app's window, so nothing was typed. Use the field the screenshot shows, or \
+         scroll to it first.",
+    ),
+    (
         "uia: act:",
         "the app reported an error for that element action, but the action may already have taken effect (its \
          dialog may have closed, or the call timed out). Look at the new screenshot first. Only if it shows the \
@@ -361,6 +371,15 @@ fn target(cmd: &Command, frame: &Frame) -> Option<Value> {
         "y": a.get("y").or_else(|| a.get("y1")).cloned().unwrap_or(Value::Null),
         "display": frame.display,
     }))
+}
+
+const STALE_TABLE: &str = "stale_target: this is not the newest table of the app's elements, so its numbers may mean \
+                           something else now; nothing was sent. Call skynet_elements again";
+
+/// Whether a line is about an element by its number (`press #3`).
+fn names_element(line: &str) -> bool {
+    let at = line.split_whitespace().nth(1).and_then(|w| w.strip_prefix('#'));
+    at.is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// How a planned task ended (`RunResult`).
@@ -2097,7 +2116,11 @@ impl Brain {
         // A line that enters a password field is asked about masked: the text is the user's secret
         // (the app's pill is built from this summary, so it shows dots too). So is `type #N`: its
         // element may be a password field by now, which only the client tells when it acts.
-        let line = if cmd.verb == "el_type" { crate::redact::masked_entry(cmd) } else { self.raw_of(cmd) };
+        let line = match self.secure_lines.get(&cmd.raw) {
+            _ if cmd.verb == "el_type" => crate::redact::masked_entry(cmd),
+            Some(masked) if masked != cmd.as_written() => masked.clone(),
+            _ => crate::gate::question_line(cmd), // nothing of it is text
+        };
         let what = if !target.is_empty() {
             format!("{line} ({target})")
         } else if let Some(el) = command_element(cmd) {
@@ -2349,13 +2372,7 @@ impl Brain {
         if !self.elements_on {
             return Ok(None);
         }
-        let (seq, w, h) = (frame.seq as i64, frame.width as i64, frame.height as i64);
-        let got = self.s.wait_until(self.cancel(), Duration::from_millis(300), |st| {
-            let t = st.elements.latest.as_ref()?;
-            (t.frame_seq >= seq || st.elements.received == 0).then_some(())
-        })?;
-        let _ = got;
-        Ok(self.s.lock().elements.for_frame(w, h).cloned())
+        self.s.element_table(frame, self.cancel())
     }
 
     /// Start this turn's needs_replan watch (live modes, not Guide).
@@ -2410,26 +2427,28 @@ impl Brain {
         }
         self.planned_held = self.s.lock().gate_held.clone();
         (self.planned_with.0, self.planned_with.1) = (self.feedback.clone(), self.extra_images.clone());
+        let limit = self.provider.as_ref().and_then(|p| p.max_images());
+        let (shots, kept) = images_that_fit(limit, frames.len(), self.extra_images.len());
+        let frames = &frames[frames.len() - shots..];
         if !self.extra_images.is_empty() {
             // The number of full screenshots is only known on this turn.
-            let zooms: Vec<String> = self
-                .extra_images
-                .iter()
-                .enumerate()
-                .map(|(i, (_, label))| format!("Image {} shows {label}", i + frames.len() + 1))
-                .collect();
-            self.feedback.push(format!(
-                "Use image {} for screen coordinates. Zooms from the previous turn use pixel bounds (left, top, \
-                 right, bottom). {}.",
-                frames.len(),
-                zooms.join(". ")
-            ));
+            let mut told = vec![format!("Use image {shots} for screen coordinates.")];
+            if kept > 0 {
+                told.push("Zooms from the previous turn use pixel bounds (left, top, right, bottom).".into());
+            }
+            let (zooms, left_out) = self.extra_images.split_at(kept);
+            told.extend(zooms.iter().enumerate().map(|(i, (_, label))| format!("Image {} shows {label}.", i + shots + 1)));
+            if let Some(limit) = limit.filter(|_| !left_out.is_empty()) {
+                let labels: Vec<&str> = left_out.iter().map(|(_, label)| label.as_str()).collect();
+                told.push(format!("Left out, since this model takes at most {limit} images: {}.", labels.join(", ")));
+            }
+            self.feedback.push(told.join(" "));
         }
         self.moved(); // a change that came after the last turn's check: no warning
         self.planned_with.2 = self.repeat_warning.take();
         self.feedback.extend(self.planned_with.2.clone());
-        let mut req = self.prompt(&frames, turn);
-        req.images.extend(std::mem::take(&mut self.extra_images).into_iter().map(|(img, _)| img));
+        let mut req = self.prompt(frames, turn);
+        req.images.extend(std::mem::take(&mut self.extra_images).into_iter().take(kept).map(|(img, _)| img));
         self.feedback.clear();
         (self.turn_no, self.turn_index, self.turn_frame_t, self.request_t) = (turn, 0, frame.t, self.s.now());
         (self.headers_t, self.line_marks) = (None, (None, None));
@@ -3301,38 +3320,63 @@ impl Brain {
     /// Direct lines (instant commands, Insert): each through the gate and the
     /// client, stopping at the first refusal.
     pub fn raw(&mut self, lines: &[String]) -> Result<Vec<String>, String> {
-        self.raw_with(lines, None, None)
+        self.raw_with(lines, None, None, None)
+    }
+
+    /// `raw` for lines whose `#N` were read from the table `id`
+    /// (`Session::element_table_id`): if it is not the newest, nothing is sent.
+    pub fn raw_from(&mut self, lines: &[String], id: Option<&str>) -> Result<Vec<String>, String> {
+        self.raw_with(lines, None, None, id)
     }
 
     /// `raw` for lines planned on `seen` (their points are its pixels); None: the newest frame.
     pub fn raw_on(&mut self, lines: &[String], seen: Option<Frame>) -> Result<Vec<String>, String> {
-        self.raw_with(lines, seen, None)
+        self.raw_with(lines, seen, None, None)
     }
 
     /// `raw` for Live's lines: `about` is what the gate is to know of them, and
     /// the frame their points are from.
     pub fn raw_about(&mut self, lines: &[String], about: Option<LiveAct>) -> Result<Vec<String>, String> {
         let seen = about.as_ref().and_then(|a| a.frame.clone());
-        self.raw_with(lines, seen, about)
+        self.raw_with(lines, seen, about, None)
     }
 
-    fn raw_with(&mut self, lines: &[String], seen: Option<Frame>, about: Option<LiveAct>) -> Result<Vec<String>, String> {
+    fn raw_with(
+        &mut self,
+        lines: &[String],
+        seen: Option<Frame>,
+        about: Option<LiveAct>,
+        table_id: Option<&str>,
+    ) -> Result<Vec<String>, String> {
         self.about = about;
         let frame = seen.or_else(|| self.s.lock().ring.newest().cloned()).ok_or("need a frame and at least one command")?;
         if lines.is_empty() {
             return Err("need a frame and at least one command".into());
         }
-        let table = self.s.lock().elements.for_frame(frame.width as i64, frame.height as i64).cloned();
+        let table = match table_id {
+            None => self.s.lock().elements.for_frame(frame.width as i64, frame.height as i64).cloned(),
+            Some(_) => self.element_table(&frame).map_err(|_| "interrupted")?,
+        };
+        // The client reads the elements after it sent the picture: until they
+        // are here, nobody knows whether the numbers still hold.
+        let holds = |t: &ElementTable, id: &str| t.frame_seq >= frame.seq as i64 && self.s.element_table_id(t) == id;
+        let old = table_id.is_some_and(|id| !table.as_ref().is_some_and(|t| holds(t, id)));
         let elements = table.as_ref().map(|t| Elements {
             table: Value::String(t.table.clone()),
             items: t.elements.iter().map(|(n, el)| (*n, Value::Object(el.clone()))).collect(),
         });
+        if old && lines.iter().any(|l| names_element(l)) {
+            return Err(STALE_TABLE.into());
+        }
         let mut cmds = vec![];
         for (i, line) in lines.iter().enumerate() {
             match parse_line(line, Some(frame.width as i64), Some(frame.height as i64), i as i64, elements.as_ref(), cfg!(windows)) {
                 Some(Parsed::Command(c)) if !line.contains('\n') && !line.contains('\r') => cmds.push(c),
                 _ => return Err("invalid command batch".into()),
             }
+        }
+        if old && cmds.iter().any(|c| command_element(c).is_some()) {
+            return Err(STALE_TABLE.into());
         }
         self.task = self.about.as_ref().map_or("Direct commands".into(), |a| a.task.clone());
         self.direct = true;
@@ -4176,6 +4220,15 @@ pub fn run_insert(s: Arc<Session>, line: String, decider: Box<dyn Decider>, canc
     s.label("Listening");
 }
 
+/// `images_that_fit`: how many of the screenshots (the newest) and of the
+/// zooms (the first) go to a model that takes at most `limit` images. The
+/// newest screenshot always goes: coordinates are read from it.
+fn images_that_fit(limit: Option<usize>, frames: usize, zooms: usize) -> (usize, usize) {
+    let Some(limit) = limit else { return (frames, zooms) };
+    let kept = zooms.min(limit - 1);
+    (frames.min(limit - kept), kept)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4319,6 +4372,8 @@ mod tests {
             OFF_TARGET_UNSENT,
             NO_MODIFIERS,
             "bad_command: element takes no text",
+            "bad_command: the field takes digits only",
+            "bad_command: the field is not on the screen",
             "no_target_app",
             "no_shortcut_key: Cmd or Control is held and a character of this text has no key of its own; nothing was typed",
             "off_target_app: Background acts only in Notepad.",
@@ -4852,6 +4907,59 @@ mod tests {
         let mut b = Brain::new(s, Some(Box::new(planner)), decider, Arc::default());
         b.max_turns = 1;
         (b, rx, told)
+    }
+
+    /// Takes at most so many images; keeps the text and the images' widths of its call.
+    struct FewImages(Option<usize>, Arc<Mutex<(String, Vec<u32>)>>);
+    impl crate::provider::Provider for FewImages {
+        fn name(&self) -> &str {
+            "test:few"
+        }
+        fn max_images(&self) -> Option<usize> {
+            self.0
+        }
+        fn stream(&mut self, r: &Request) -> Result<crate::provider::Stream<'_>, CallError> {
+            *self.1.lock().unwrap() = (r.messages[1].content.clone(), r.images.iter().map(|i| i.width).collect());
+            Ok(Box::new(std::iter::once(Ok("hm\n".to_string().into()))))
+        }
+    }
+
+    /// Groq takes 3 images: with 3 zooms the screenshot was the one left out.
+    #[test]
+    fn a_model_with_an_image_limit_always_gets_the_screenshot() {
+        for (limit, frames, zooms, want) in [
+            (Some(3), 1, 3, (1, 2)),
+            (Some(3), 3, 3, (1, 2)),
+            (Some(4), 3, 3, (1, 3)),
+            (Some(5), 3, 3, (2, 3)),
+            (Some(3), 5, 0, (3, 0)),
+            (Some(1), 2, 3, (1, 0)),
+            (None, 3, 3, (3, 3)),
+        ] {
+            assert_eq!(images_that_fit(limit, frames, zooms), want, "{limit:?}");
+        }
+        for (limit, kept) in [(Some(3), 2), (Some(1), 0), (Some(4), 3), (None, 3)] {
+            let (s, _rx) = client_in("dry-run");
+            let screen = s.lock().ring.latest(1)[0].width;
+            let told = Arc::new(Mutex::new((String::new(), vec![])));
+            let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+            let mut b = Brain::new(s.clone(), Some(Box::new(FewImages(limit, told.clone()))), decider, Arc::default());
+            for i in 0..3 {
+                b.extra_images.push((Image { jpeg: Arc::new(vec![]), width: i, height: 1 }, format!("zoom {i}")));
+            }
+            b.max_turns = 1;
+            b.run("open the page").unwrap();
+            let (text, widths) = told.lock().unwrap().clone();
+            let want: Vec<u32> = std::iter::once(screen).chain(0..kept).collect();
+            assert_eq!(widths, want, "{limit:?}: the screenshot, then the zooms that fit");
+            assert!(text.contains("Use image 1 for screen coordinates."), "{text}");
+            for i in 0..3 {
+                assert_eq!(text.contains(&format!("Image {} shows zoom {i}", i + 2)), i < kept, "{text}");
+            }
+            let left: Vec<String> = (kept..3).map(|i| format!("zoom {i}")).collect();
+            let said = format!("Left out, since this model takes at most {} images: {}.", limit.unwrap_or(0), left.join(", "));
+            assert_eq!((text.contains(&said), text.contains("Left out")), (kept < 3, kept < 3), "{text}");
+        }
     }
 
     #[test]

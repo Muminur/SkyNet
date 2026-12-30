@@ -34,6 +34,11 @@ MACOS_ONLY = {
         "test_install_script.py::test_bad_or_missing_hash_installs_nothing",
         "test_install_script.py::test_bad_hash_keeps_the_existing_install",
     ],
+    "needs macOS security and codesign": [
+        "test_macos_signing.py::test_on_a_real_mac_the_build_can_sign_and_nothing_is_left",
+        "test_macos_signing.py::test_on_a_real_mac_a_wrong_password_stops_the_build",
+        "test_macos_signing.py::test_on_a_real_mac_the_check_tells_a_developer_id_from_a_self_made_one",
+    ],
     "needs macOS say and afconvert": [
         "test_voice_local.py::test_voice_file_with_whisper_local_runs_offline",
         "test_voice_local.py::test_spanish_request_drives_a_dry_run_session_through_the_scripted_model",
@@ -48,7 +53,12 @@ SKIPS: dict[str, dict[str, list[str]]] = {
         **MACOS_ONLY,
         **NO_SHELLCHECK,
         "shell-script fakes and POSIX ownership checks": ["test_accounts.py"],
-        "POSIX permission bits": ["test_app_notes.py::test_the_notes_file_is_owner_only"],
+        "POSIX permission bits": [
+            "test_app_notes.py::test_the_notes_file_is_owner_only",
+            "test_macos_signing.py::test_the_files_are_for_this_user_only",
+            "test_macos_app.py::test_links_inside_the_app_stay",
+            "test_dmg_scripts.py::test_a_name_that_would_be_read_as_two_files_is_refused",
+        ],
         "pseudo-terminals are POSIX": [
             "test_confirm_typeahead.py::test_a_yes_typed_before_the_prompt_opens_does_not_approve",
             "test_confirm_typeahead.py::test_a_yes_typed_after_the_prompt_opens_approves",
@@ -96,6 +106,12 @@ SKIPS: dict[str, dict[str, list[str]]] = {
             "test_windows_input.py::test_input_struct_layout_matches_win32",
             "test_windows_input.py::test_backend_factory_selects_by_platform",
         ],
+        "Windows PowerShell checks the signatures": [
+            "test_release_files.py::test_signing_off_and_a_signed_file_fails",
+            "test_release_files.py::test_signing_on_and_an_unsigned_file_fails",
+            "test_release_files.py::test_the_test_certificate_is_refused_outside_a_pull_request",
+        ],
+        "Windows PowerShell parses the script": ["test_readme_claims.py::test_the_desktop_script_parses"],
         "the script builds Windows paths": [
             "test_msi_toolchain.py::test_the_speech_brain_build_gets_separate_arguments"
         ],

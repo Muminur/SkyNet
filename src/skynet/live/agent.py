@@ -156,9 +156,14 @@ MAX_REFUSED = 20
 WENT_ON = (
     "it went on calling tools after your stop, so it was turned off. Your microphone and screen are no longer shared."
 )
+# Nobody has talked to Live for `Config.live_idle_s`: a forgotten one streams a
+# room and a screen.
+NOBODY = "nobody talked to it for {time}, so it turned itself off. Your microphone and screen are no longer shared."
+IDLE_LOOK_S = 0.5  # how often `_idle` looks whether it is so
 # How much of a session's history is kept (a Live can stay on for days).
 KEEP = 2000
 KEEP_TEXT = 4000
+ACTS = MUTATING | {"move", "release"}  # they use the mouse or the keyboard, or change something
 ORDERED = {"act", "draw", "check"}  # one at a time, across the model's turns too
 
 
@@ -368,6 +373,8 @@ class LiveAgent:
         self.speak = speak
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
+        self.last_used_t = 0.0  # when somebody last talked to it, or it last did something
+        self._last_job: Any = None  # the session's job when `_idle` last looked
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}  # the newest (MAX_REFS)
@@ -390,6 +397,7 @@ class LiveAgent:
         self.waiting = False  # stopped, and the user has said nothing new since
         self.heard = False  # the microphone heard a voice since the stop
         self.voice_t: float | None = None  # when it last did, before the stop too
+        self.voice_from = 0.0  # and since when, without a pause
         # The user spoke when the stop came, and has not paused since: the rest
         # of that sentence is no new voice.
         self.mid_voice = False
@@ -409,6 +417,11 @@ class LiveAgent:
         self.more = 0  # words typed since, before that reply was over: as many turns more
         self.typed_texts: list[str] = []  # since the stop
         self.opened_t = 0.0  # when new words or speech last opened the gate
+        # In Drive the model decides its next step (_decides): since when, and
+        # when it last gave a sign of life.
+        self.deciding: float | None = None
+        self.acted = False  # a line of this turn has acted
+        self.sign_t = 0.0
         self.refused = 0  # calls refused since the stop
         # The calls that have their task, by it: `_waits` puts them in order.
         self._runs: dict[asyncio.Task | None, _Run] = {}
@@ -453,12 +466,13 @@ class LiveAgent:
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
         await self.backend.connect(LIVE_PROMPT, TOOLS)
-        self.metrics.started_t = self.s.clock.now()
+        self.metrics.started_t = self.last_used_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
             asyncio.create_task(self._frames()),
             asyncio.create_task(self._audio()),
             asyncio.create_task(self._read()),
+            asyncio.create_task(self._idle()),
         ]
 
     async def close(self) -> None:
@@ -485,6 +499,7 @@ class LiveAgent:
             self.waiting, self.heard = True, False
             self.mid_voice = self.voice_t is not None and now - self.voice_t < self._silence_s()
             self.typing, self.more, self.refused, self.typed_texts = None, 0, 0, []
+            self.deciding, self.acted = None, False  # the stop has a label of its own
             mark = getattr(self.backend, "mark_stop", None)
             if mark is not None:
                 mark(self.stops)
@@ -526,8 +541,11 @@ class LiveAgent:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
         if voiced(pcm):
             now = self.s.clock.now()
+            anew = self.voice_t is None or now - self.voice_t >= self._silence_s()
+            if anew:
+                self.voice_from = now
             if self.waiting:
-                if self.voice_t is None or now - self.voice_t >= self._silence_s():
+                if anew:
                     self.mid_voice = False
                 self.heard = self.heard or not self.mid_voice
             self.voice_t = now
@@ -637,24 +655,73 @@ class LiveAgent:
     async def _read(self) -> None:
         """Note when each event arrived, whatever the one before it waits for."""
         async for ev in self.backend.events():
+            if self._is_talk(ev):
+                self._used()
             self.inbox.put_nowait((self.stops, ev))
+
+    def _is_talk(self, ev: LiveEvent) -> bool:
+        """Whether this says that somebody talks to Live. A loud room does not,
+        nor does what the model says: neither keeps a forgotten Live on. (The
+        calls it makes: _call.)"""
+        if ev.kind == "interrupted":  # by a voice, unless a stop cut it off
+            return not self._shut()
+        return ev.kind in ("activity", "transcript_in")
+
+    def _used(self) -> None:
+        self.last_used_t = self.s.clock.now()
+
+    def _idle_too_long(self) -> str | None:
+        """Nobody has talked to Live for `Config.live_idle_s`, and nothing runs:
+        why it turns off."""
+        limit = self.s.cfg.live_idle_s
+        if limit <= 0:
+            return None
+        job, before = self.s.job, self._last_job
+        self._last_job = job
+        # Work keeps it on, and the wait starts when it ends: also when a task
+        # was so short that no look saw it run. The model's own `task stop` is
+        # no work, and only let finish.
+        begun = job is not None and job is not before
+        if begun or self._task_runs() or any(not r.stops for r in self._runs.values()):
+            self._used()
+            return None
+        if self._runs or self.s.clock.now() - self.last_used_t < limit:
+            return None
+        return NOBODY.format(time=f"{limit:.0f} seconds" if limit < 90 else f"{limit / 60:.0f} minutes")
+
+    async def _idle(self) -> None:
+        """A task of its own: `_events` waits for the model's next word."""
+        while True:
+            await asyncio.sleep(IDLE_LOOK_S)
+            why = self._idle_too_long()
+            if why and self.s.live is self:
+                await self.s.live_stop(why=why)
+                return
 
     async def _next(self) -> tuple[int, LiveEvent] | None:
         """What the backend said next; None: nothing for `look_s`, and calls
-        are waiting for the user's words."""
-        if not self._parked:
-            return await self.inbox.get()
-        try:
-            async with asyncio.timeout(self.look_s):
-                return await self.inbox.get()
-        except TimeoutError:
-            return None
+        are waiting for the user's words, or the model decides."""
+        if not self._parked and self.deciding is None:
+            said = await self.inbox.get()
+        else:
+            try:
+                async with asyncio.timeout(self.look_s):
+                    said = await self.inbox.get()
+            except TimeoutError:
+                return None
+        return None if said[1].kind == "deciding" else said
 
     async def _events(self) -> None:
         while True:
             said = await self._next()
             # First: words that come after the limit start none of these.
             await self._drop_parked(PARK_S)
+            if (
+                self.deciding is not None
+                and self.s.clock.now() - self.sign_t >= QUIET_S
+                and all(r.watches for r in self._runs.values())
+            ):
+                await self.decided()  # a model that says no more has no next step
             if said is None:
                 continue
             arrived, ev = said
@@ -678,6 +745,8 @@ class LiveAgent:
         now = s.clock.now()
         if not old and self.passed != self.stops:  # the first event after a stop
             self.passed, self.old_turn = self.stops, self.mid_turn
+        if ev.kind in ("audio_out", "transcript_out", "tool_call"):
+            self.sign_t = now
         # (Not transcript_out: Gemini sends it on its own, in no promised order.)
         if ev.kind in ("audio_out", "tool_call"):
             if isinstance(self.typing, float) and not self.mid_turn and self._replies():
@@ -705,9 +774,10 @@ class LiveAgent:
                     self.more -= 1
                 else:
                     self.typing = None
+            self.mid_turn, self.old_turn, self.cut = False, False, cut_off
             if not goes_on:
                 self.owed_t = None
-            self.mid_turn, self.old_turn, self.cut = False, False, cut_off
+                await self.decided()
         if ev.kind == "typed":
             if not old and self._replies():
                 # No stop since the words before these: what runs for them goes on.
@@ -732,6 +802,9 @@ class LiveAgent:
                         self._note(call, {"ok": False, "error": "cancelled"}, dropped=True)
                 self._parked = [(t, call) for t, call in self._parked if call.call_id != cid_str]
         elif ev.kind == "transcript_in":
+            # (Without a new voice since: the words of the request, come late.)
+            if self.deciding is not None and not self.tells_speech and self.voice_from > self.deciding:
+                await self.decided()  # a new request
             if not self.waiting:
                 self.owed_t = now
             if not old and self.waiting and self._words_count():
@@ -765,6 +838,7 @@ class LiveAgent:
                 # This model does tell: what it called before this speech is
                 # not about it.
                 await self._drop_parked(0.0)
+                await self.decided()
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
@@ -795,6 +869,7 @@ class LiveAgent:
         """The model is on a new connection: the turn on the old one has no end.
         It may go on from a state before the last stop, or before the user's
         words since: what it calls then is no new request."""
+        await self.decided()  # no next step comes from the old turn
         now = self.s.clock.now()
         if self.stops and ev.state_age is not None and now - ev.state_age <= max(self.stopped_t, self.opened_t):
             self.waiting, self.heard = True, False
@@ -878,6 +953,7 @@ class LiveAgent:
         if self.closed or not self.waiting:
             return False
         self.typed_texts = [*self.typed_texts[-15:], text]
+        self._used()  # before they go out, or Live could turn off meanwhile and lose them
         try:
             await self.backend.send_text(text)
         except Exception as exc:
@@ -889,6 +965,32 @@ class LiveAgent:
         _keep(self.trace, {"t": round(self.s.clock.now(), 3), "typed": text[-200:]})
         await self.s.emit("live.transcript", role="user", text=text[-400:], final=True)
         return True
+
+    # ------------------------------------------------------------ the next step
+    def _task_runs(self) -> bool:
+        return self.s.job is not None and not self.s.job.done()
+
+    async def _decides(self) -> None:
+        """A step is over and the model decides what comes next. In Drive the
+        label says so once the turn has acted: input of the person then stops
+        Live, as it does between two steps of a task (the client goes by the
+        label). Not in a turn that only drew: the person may click what a
+        drawing shows. Never over the label of a stop or of a task."""
+        s = self.s
+        busy = not self.acted or self.closed or s.stopping or self._task_runs()
+        if s.mode != "drive" or busy or s.status not in ("Listening", "Thinking"):
+            return
+        self.deciding = self.sign_t = s.clock.now()
+        self.inbox.put_nowait((self.stops, LiveEvent("deciding")))  # _next looks at the clock from now on
+        await s.label("Thinking")
+
+    async def decided(self) -> None:
+        """No next step comes: the model's turn is over, the person asks for
+        something new, the model is silent, its connection is a new one, or
+        Live ends."""
+        deciding, self.deciding, self.acted = self.deciding, None, False
+        if deciding is not None and self.s.status == "Thinking" and not self._task_runs():
+            await self.s.label("Listening")
 
     # ------------------------------------------------------------------- tools
     def _wake(self) -> None:
@@ -960,6 +1062,7 @@ class LiveAgent:
             return
         if not (stops and self._shut()):  # that opens nothing
             self.refused = 0
+            self._used()
         task = asyncio.create_task(self._tool(ev))
         self._runs[task] = _Run(ev.seq, ev.batch, ordered=ev.name in ORDERED, stops=stops)
         self.tasks.add(task)
@@ -1049,6 +1152,8 @@ class LiveAgent:
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result},
         )
         try:
+            if ev.name in ("act", "draw") and not skip:
+                await self._decides()
             await self._show_after(run)
         except asyncio.CancelledError:
             # What the call did stands, and the model is not asked to go on.
@@ -1075,7 +1180,7 @@ class LiveAgent:
         self._quiet &= self._answered.keys()
 
     async def _send(self, ev: LiveEvent, result: dict, dropped: bool) -> None:
-        self.owed_t = self.s.clock.now()
+        self.owed_t = self.sign_t = self.s.clock.now()
         try:
             if dropped:
                 await self.backend.send_tool_result(ev.call_id, ev.name, result, reply=False)
@@ -1295,6 +1400,9 @@ class LiveAgent:
                         targets += [f.label for _, _, f in used]
                         done.append(status)
                         self.last_act_t = self.s.clock.now()
+                        # (An error can come after a part of it was done.)
+                        if not act_failed(status) or (_trailing_group(status) or "").startswith("error"):
+                            self.acted = self.acted or _verb(resolved or "") in ACTS
                         if act_failed(status):
                             return out_of(ok=False, done=done, error=status)
                         if _verb(resolved or "") in MUTATING:
