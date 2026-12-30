@@ -69,8 +69,10 @@ pub mod property {
     pub const AUTOMATION_ID: i32 = 30011;
     pub const HELP_TEXT: i32 = 30013;
     pub const IS_PASSWORD: i32 = 30019;
+    pub const NATIVE_WINDOW_HANDLE: i32 = 30020;
+    pub const IS_OFFSCREEN: i32 = 30022;
 
-    pub const CACHED: [i32; 8] = [
+    pub const CACHED: [i32; 10] = [
         BOUNDING_RECTANGLE,
         PROCESS_ID,
         CONTROL_TYPE,
@@ -79,6 +81,8 @@ pub mod property {
         AUTOMATION_ID,
         HELP_TEXT,
         IS_PASSWORD,
+        IS_OFFSCREEN,
+        NATIVE_WINDOW_HANDLE,
     ];
 }
 
@@ -121,7 +125,7 @@ pub struct UiaElement {
     pub help_text: String,
     /// ValuePattern.Value; never read for password fields.
     pub value: Option<String>,
-    /// The value was held back ([`Look::Withhold`]).
+    /// The value was held back ([`Look::Withhold`], [`can_be_seen`]).
     pub unread: bool,
     pub is_enabled: bool,
     /// UIA_IsPasswordPropertyId.
@@ -129,6 +133,17 @@ pub struct UiaElement {
     pub process_id: u32,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
+    /// The rectangle on the screen of the top-level window it is in, when what
+    /// was read with it holds a password field ([`can_be_seen`]).
+    pub login: Option<[i64; 4]>,
+    /// The live element is a classic edit control of the target
+    /// ([`crate::secure::edit_class`]). Known only while an action on it is
+    /// planned, never in a read.
+    pub classic_edit: bool,
+    /// It is this top-level window itself; 0: it is not one.
+    pub window: isize,
+    /// A dialog, also one inside a web page.
+    pub dialog: bool,
     pub children: Vec<UiaElement>,
 }
 
@@ -155,6 +170,8 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
             start_time,
         }),
         rect: e.rect,
+        window: (e.window != 0).then_some(e.window as u64),
+        dialog: e.dialog,
         children: if e.is_password {
             Vec::new()
         } else {
@@ -177,9 +194,19 @@ pub fn frame_rect(screen: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 
     ]
 }
 
+/// The window that what was read from a listed top-level window is in: the
+/// root element's `own` (0 when it is no top-level window), else the `listed`
+/// one. A Store app is read from its CoreWindow, inside the listed frame.
+pub fn read_from(own: isize, listed: isize) -> isize {
+    if own != 0 { own } else { listed }
+}
+
 /// The live element the session picked from the table: walked with the same
 /// rules as the table (other processes and password subtrees skipped), same
-/// role and names, rect within a pixel. None when it is gone.
+/// role and names. The one at exactly that place, enabled or not as `el` says:
+/// the session has looked at the window that one is in, and another window of
+/// the app can have its like a pixel off, or disabled at the same place. Else
+/// the first within a pixel. None when it is gone.
 pub fn locate<'a>(
     roots: &'a [UiaElement],
     el: &AxElement,
@@ -191,6 +218,7 @@ pub fn locate<'a>(
         el: &AxElement,
         start_time: &dyn Fn(u32) -> Option<u64>,
         target: TargetBinding,
+        exact: bool,
     ) -> Option<&'a UiaElement> {
         if e.is_password || start_time(e.process_id) != Some(target.start_time) || e.process_id != target.pid {
             return None;
@@ -202,7 +230,8 @@ pub fn locate<'a>(
             },
             start_time,
         );
-        let close = |a: i64, b: i64| (a - b).abs() <= 1;
+        let off = if exact { 0 } else { 1 };
+        let close = |a: i64, b: i64| (a - b).abs() <= off;
         if n.role == el.role
             && (n.title.as_ref(), n.label.as_ref(), n.id.as_ref())
                 == (el.title.as_ref(), el.label.as_ref(), el.id.as_ref())
@@ -210,12 +239,14 @@ pub fn locate<'a>(
             && close(n.rect[1], el.y)
             && close(n.rect[2], el.w)
             && close(n.rect[3], el.h)
+            && (!exact || n.enabled == (el.enabled != Some(false)))
         {
             return Some(e);
         }
-        e.children.iter().find_map(|c| walk(c, el, start_time, target))
+        e.children.iter().find_map(|c| walk(c, el, start_time, target, exact))
     }
-    roots.iter().find_map(|r| walk(r, el, start_time, target))
+    let first = |exact| roots.iter().find_map(|r| walk(r, el, start_time, target, exact));
+    first(true).or_else(|| first(false))
 }
 
 /// What the backend does through UI Automation for one action.
@@ -230,6 +261,8 @@ pub enum UiaAct {
     Focus,
     /// ValuePattern.SetValue with the whole new value.
     SetValue(String),
+    /// Window messages that add the text at the end of a classic edit.
+    EditText(String),
 }
 
 impl UiaAct {
@@ -239,6 +272,7 @@ impl UiaAct {
             UiaAct::Invoke | UiaAct::Toggle | UiaAct::Select | UiaAct::Expand | UiaAct::DefaultAction => "ax-press",
             UiaAct::Focus => "ax-focus",
             UiaAct::SetValue(_) => "ax-value",
+            UiaAct::EditText(_) => "edit-message",
         }
     }
 }
@@ -350,6 +384,34 @@ pub fn look(small: usize, left: &mut usize, above: Above, combo_box: bool, insid
     }
 }
 
+/// Whether a text field, or a text, can be seen, as far as UI Automation
+/// tells. A field that cannot is neither read nor typed into, and beside a
+/// password field the name of such a text is dropped. It may hold what the screen does
+/// not show: a login window's second text box, for "show password", has the
+/// password in it while it is hidden.
+///
+/// A field without a size is nowhere. With a size it can be hidden too
+/// (`offscreen`: UI Automation's IsOffscreen), or lie outside its window,
+/// which a classic control does not call off-screen. Both are also true of
+/// fields that are only scrolled away, so they count in a window that holds
+/// a password field only (`login`: the rectangle of the nearest top-level
+/// window around it: a dialog is also listed under the window that owns it).
+/// Not known here: a field that is transparent, behind something, a pixel in
+/// size, or cut off by a part of its window.
+pub fn can_be_seen(rect: [i64; 4], offscreen: bool, login: Option<[i64; 4]>) -> bool {
+    let apart = |w: [i64; 4]| (0..2).any(|i| rect[i] >= w[i] + w[i + 2] || rect[i] + rect[i + 2] <= w[i]);
+    rect[2] > 0 && rect[3] > 0 && !login.is_some_and(|window| offscreen || apart(window))
+}
+
+/// The window rectangle an element is measured against ([`can_be_seen`]):
+/// `around`, that of the element it is in, unless the element is a top-level
+/// window itself, as a dialog in the tree of its owner. `handle`: its own
+/// window, 0 when it has none (all that an app draws itself), `root`: the
+/// top-level window that one is in.
+pub fn nearest_window(around: Option<[i64; 4]>, handle: isize, root: isize, rect: [i64; 4]) -> Option<[i64; 4]> {
+    if handle != 0 && handle == root { around.map(|_| rect) } else { around }
+}
+
 /// Whether the element picked from the table is a password field now: it was
 /// when the tree was read (`cached`), or its IsPassword, read just before it
 /// is acted on (`live`), says so. A field can turn into one after the read
@@ -368,6 +430,18 @@ pub fn checked_value(cached: bool, live: Option<bool>, value: impl FnOnce() -> O
     (false, value().map(|v| clip_value(&v)))
 }
 
+/// What is kept of a value that was just asked for, as [`checked_value`] gave
+/// it: nothing once the field is a password field `after` the read, or cannot
+/// say. UI Automation has no call that checks and reads at once, so a field
+/// can turn into one between the two. Asked without an answer too: a field
+/// that became one may refuse its value, and must not look like an empty one.
+pub fn kept_value(read: (bool, Option<String>), after: impl FnOnce() -> Option<bool>) -> (bool, Option<String>) {
+    if !read.0 && password_now(false, after()) {
+        return (true, None);
+    }
+    read
+}
+
 /// Pick the pattern for an action, without the pointer. `current` is the
 /// field's ValuePattern.Value read just before (never for a password field);
 /// typed text is appended to it. `background` is the session mode: in
@@ -375,11 +449,11 @@ pub fn checked_value(cached: bool, live: Option<bool>, value: impl FnOnce() -> O
 /// actions whose whole point is focusing are refused with a recoverable
 /// `background_focus` error the planner can work around (invoke by
 /// coordinate, or switch modes). Invoke/SetValue still run: refusing
-/// them would break background element work entirely. A known limit:
-/// UI Automation's SetValue (`type #N`) on a classic edit brings the
-/// target window to the foreground (seen in every run of the real-desktop
-/// test, e2e_background.rs), so in Background a `type #N` may take the
-/// front from the person's window.
+/// them would break background element work entirely. But SetValue on a
+/// classic edit brings the target window to the foreground (seen in every
+/// run of the real-desktop test), so in Background such a field gets its
+/// text by window messages instead ([`UiaAct::EditText`]); its own text is
+/// not read for that.
 /// A password field is never acted on by element, confirmed or not
 /// ([`SECURE_FIELD_ELEMENT`]).
 pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, background: bool) -> Result<UiaAct, String> {
@@ -410,6 +484,7 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
         // Only when no modern pattern is there: one action, chosen here, never a try-and-fall-through.
         AxAction::Press if p.default_action => UiaAct::DefaultAction,
         AxAction::Press => return Err("bad_command: element has no press action".into()),
+        AxAction::Insert(text) if background && e.classic_edit => UiaAct::EditText(text.clone()),
         AxAction::Insert(text) if p.value => {
             let current = current.ok_or("bad_command: could not read the current field value")?;
             UiaAct::SetValue(format!("{current}{text}"))
@@ -418,10 +493,76 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
     })
 }
 
+/// `text` as a classic edit takes it in a message: a line break is CR LF
+/// there. A one-line field has none, and a zero would end the text early.
+/// (The error is one the brain has a hint for: click the field and type there.)
+pub fn edit_text(text: &str, multiline: bool) -> Result<String, String> {
+    if text.contains('\0') || (!multiline && text.contains(['\r', '\n'])) {
+        return Err("bad_command: element takes no text".into());
+    }
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n"))
+}
+
+/// A classic edit around a text it was sent, by its own counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditCounts {
+    pub before: usize,
+    pub after: usize,
+    /// EM_GETLIMITTEXT.
+    pub limit: usize,
+    /// It counts UTF-16 units, and CR LF as two: user32's own edit, in a
+    /// Unicode window. A rich edit may count CR LF as one, an ANSI one bytes.
+    pub plain: bool,
+}
+
+/// Whether the field took all of `text` ([`edit_text`]). The app may change
+/// what its field gets (upper case, a mask), so how much was taken is told
+/// only where nothing else explains the counts: it is full to its limit.
+pub fn all_taken(text: &str, counts: EditCounts) -> Result<(), String> {
+    let EditCounts { before, after, limit, plain } = counts;
+    let units = text.encode_utf16().count();
+    let grown = after.saturating_sub(before);
+    // Where the control may count otherwise, near its limit a count that fits
+    // could also be one that was cut. (`text.len()`: the most bytes it can be.)
+    let roomy = limit == 0 || before + text.len() <= limit;
+    let taken = if plain {
+        grown >= units
+    } else {
+        (grown >= units && (roomy || text.is_ascii())) || (roomy && grown >= units - text.matches("\r\n").count())
+    };
+    if taken {
+        return Ok(());
+    }
+    // Characters and units are the same number only without these.
+    let countable = plain && units == text.chars().count() && !text.contains('\r');
+    if countable && limit > 0 && before + units > limit && after == before.max(limit) {
+        return Err(format!("uia: act: the field took only {grown} of {units} characters: it is full"));
+    }
+    Err("uia: act: the field did not take all of the text (it may be full), or the app changed it".into())
+}
+
+/// The windows a list was made of, after a read that got `read` and no answer
+/// from `silent`, and whether the new list lacks one of them. Such a window
+/// is remembered until it answers.
+pub fn listed_windows(before: &[isize], read: Vec<isize>, silent: &[isize]) -> (Vec<isize>, bool) {
+    let lost: Vec<isize> = silent.iter().copied().filter(|h| before.contains(h)).collect();
+    let lacks = !lost.is_empty();
+    (read.into_iter().chain(lost).collect(), lacks)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_window_that_was_listed_is_missed() {
+        assert_eq!(super::listed_windows(&[], vec![1, 2], &[]), (vec![1, 2], false));
+        assert_eq!(super::listed_windows(&[1], vec![1], &[3]), (vec![1], false), "never read: nothing is lost");
+        assert_eq!(super::listed_windows(&[1, 2], vec![1], &[2]), (vec![1, 2], true));
+        assert_eq!(super::listed_windows(&[1, 2], vec![1, 2], &[]), (vec![1, 2], false), "it answers again");
+        assert_eq!(super::listed_windows(&[1, 2], vec![1], &[]), (vec![1], false), "closed");
+    }
+
     use super::*;
-    use skynet_client_core::privacy::element_table;
+    use skynet_client_core::privacy::{self, element_table};
 
     #[test]
     fn a_document_is_not_a_text_field() {
@@ -589,6 +730,80 @@ mod tests {
         );
     }
 
+    /// A window of the app with an "OK" at `y`.
+    fn window_with_ok(window: isize, handle: usize, y: i64) -> UiaElement {
+        let part = |control_type, name: &str, rect| UiaElement {
+            control_type,
+            name: name.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect,
+            ..Default::default()
+        };
+        UiaElement {
+            window,
+            children: vec![UiaElement { handle, ..part(control::BUTTON, "OK", [10, y, 40, 20]) }],
+            ..part(control::WINDOW, "Orders", [0, 0, 400, 300])
+        }
+    }
+
+    const ME: TargetBinding = TargetBinding { pid: 10, start_time: 99 };
+
+    /// The table of these windows as the session has it, and where each is.
+    fn placed(roots: &[UiaElement]) -> Vec<(AxElement, privacy::Place)> {
+        let nodes: Vec<AxNode> = roots.iter().map(|r| to_ax(r, &|_| Some(99))).collect();
+        let (table, places, _) = privacy::placed_table(&nodes, ME, [400, 300]);
+        table.into_iter().zip(places).collect()
+    }
+
+    /// The session has looked which window its element is in: that one is
+    /// acted on, not the one in the window in front, a pixel off.
+    #[test]
+    fn an_element_at_exactly_the_place_is_found_before_one_a_pixel_off() {
+        let start = |_: u32| Some(99);
+        let ok = |y| placed(&[window_with_ok(1, 7, y)])[0].0.clone();
+        for (front, behind) in [(11, 10), (10, 11), (10, 10)] {
+            let windows = [window_with_ok(1, 7, front), window_with_ok(2, 8, behind)];
+            let found = |y| locate(&windows, &ok(y), &start, ME).map(|e| e.handle);
+            assert_eq!(found(front), Some(7), "the first of those at the place");
+            assert_eq!(found(behind), Some(if front == behind { 7 } else { 8 }));
+        }
+        // None is exactly there: the first within a pixel, as an app that moved a little.
+        let windows = [window_with_ok(1, 7, 11), window_with_ok(2, 8, 9)];
+        assert_eq!(locate(&windows, &ok(10), &start, ME).map(|e| e.handle), Some(7));
+        assert!(locate(&windows, &ok(13), &start, ME).is_none());
+        // A password field, or another process, that is exactly there is none.
+        for hide in [|e: &mut UiaElement| e.is_password = true, |e: &mut UiaElement| e.process_id = 11] {
+            let mut windows = [window_with_ok(1, 7, 10), window_with_ok(2, 8, 11)];
+            hide(&mut windows[0].children[0]);
+            assert_eq!(locate(&windows, &ok(10), &start, ME).map(|e| e.handle), Some(8));
+            hide(&mut windows[1].children[0]);
+            assert!(locate(&windows, &ok(10), &start, ME).is_none());
+        }
+    }
+
+    /// The session's table lists what is enabled first.
+    #[test]
+    fn of_two_at_the_same_place_the_one_that_is_enabled_as_in_the_table_is_found() {
+        let mut windows = [window_with_ok(1, 7, 10), window_with_ok(2, 8, 10)];
+        windows[0].children[0].is_enabled = false;
+        let table = placed(&windows);
+        let found = |i: usize| locate(&windows, &table[i].0, &|_| Some(99), ME).map(|e| e.handle);
+        assert_eq!((table[0].0.enabled, found(0)), (None, Some(8)));
+        assert_eq!((table[1].0.enabled, found(1)), (Some(false), Some(7)));
+    }
+
+    #[test]
+    fn a_number_is_good_in_the_window_it_was_read_in_only() {
+        let place = |own, listed| placed(&[window_with_ok(read_from(own, listed), 7, 10)])[0].1.clone();
+        // A Store app: its CoreWindow is no top-level window, the frame is.
+        assert_eq!(place(0, 501), place(0, 501), "the same window, read again");
+        assert!(!place(0, 501).holds(&place(0, 502), "OK"), "its second window, maximized as well");
+        // An ordinary window is the listed one itself.
+        assert_eq!(read_from(501, 501), 501);
+        assert!(place(501, 501).holds(&place(501, 501), "OK") && !place(501, 501).holds(&place(502, 502), "OK"));
+    }
+
     #[test]
     fn actions_pick_a_pattern_without_the_pointer() {
         let (window, _) = fixture();
@@ -747,6 +962,53 @@ mod tests {
     }
 
     #[test]
+    fn a_field_that_cannot_be_seen_is_known_by_its_size_and_beside_a_password_field_by_its_place() {
+        let window = [100, 100, 400, 300];
+        let (inside, partly) = ([110, 110, 50, 20], [480, 390, 50, 20]);
+        for rect in [[0, 0, 0, 0], [110, 110, 0, 20], [110, 110, 20, 0], [110, 110, -5, 20]] {
+            assert!(!can_be_seen(rect, false, None) && !can_be_seen(rect, false, Some(window)));
+        }
+        for rect in [inside, partly] {
+            assert!(can_be_seen(rect, false, Some(window)));
+            assert!(!can_be_seen(rect, true, Some(window)), "hidden, and keeps its size");
+            assert!(can_be_seen(rect, true, None), "scrolled away in a window without a password field");
+        }
+        for rect in [[-9999, 110, 50, 20], [500, 110, 50, 20], [110, 80, 50, 20], [110, 400, 50, 20]] {
+            assert!(!can_be_seen(rect, false, Some(window)), "outside: {rect:?}");
+            assert!(can_be_seen(rect, false, None));
+        }
+    }
+
+    #[test]
+    fn an_element_is_measured_against_the_top_level_window_around_it() {
+        let (window, own) = ([0, 0, 400, 300], [500, 10, 50, 20]);
+        assert_eq!(nearest_window(Some(window), 7, 7, own), Some(own), "a dialog");
+        assert_eq!(nearest_window(Some(window), 8, 7, own), Some(window), "a control in it");
+        assert_eq!(nearest_window(Some(window), 0, 0, own), Some(window), "no window of its own");
+        assert!(!can_be_seen(own, false, nearest_window(Some(window), 0, 0, own)), "so it lies outside");
+        assert_eq!(nearest_window(None, 7, 7, own), None, "no password field there");
+    }
+
+    #[test]
+    fn a_value_read_from_a_field_that_is_a_password_field_afterwards_is_dropped() {
+        let read = || (false, Some("text".to_string()));
+        assert_eq!(kept_value(read(), || Some(true)), (true, None));
+        assert_eq!(kept_value(read(), || Some(false)), read());
+    }
+
+    #[test]
+    fn a_second_check_that_fails_drops_the_value() {
+        assert_eq!(kept_value((false, Some("text".into())), || None), (true, None));
+    }
+
+    #[test]
+    fn a_field_that_refused_its_value_is_checked_again_and_a_password_field_is_not() {
+        assert_eq!(kept_value((false, None), || Some(true)), (true, None));
+        assert_eq!(kept_value((false, None), || Some(false)), (false, None), "no value pattern");
+        assert_eq!(kept_value((true, None), || panic!("asked again")), (true, None));
+    }
+
+    #[test]
     fn default_action_is_the_last_press_fallback_and_never_for_passwords() {
         // A classic Win32 control with only LegacyIAccessible: pressable without the pointer.
         let mut legacy = UiaElement {
@@ -796,6 +1058,80 @@ mod tests {
             !property::CACHED.contains(&30045),
             "the value is never in the cache request"
         );
+    }
+
+    fn edit(classic_edit: bool) -> UiaElement {
+        UiaElement {
+            control_type: control::EDIT,
+            patterns: Patterns { value: true, ..Default::default() },
+            classic_edit,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn background_types_into_a_classic_edit_by_message() {
+        let insert = AxAction::Insert("lo".into());
+        let act = plan_act(&edit(true), &insert, None, true).unwrap();
+        assert_eq!((act.via(), act), ("edit-message", UiaAct::EditText("lo".into())), "without its text");
+    }
+
+    #[test]
+    fn drive_and_other_controls_still_set_the_value() {
+        let insert = AxAction::Insert("lo".into());
+        for (classic, background) in [(true, false), (false, true), (false, false)] {
+            let act = plan_act(&edit(classic), &insert, Some("hel"), background).unwrap();
+            assert_eq!(act, UiaAct::SetValue("hello".into()));
+        }
+    }
+
+    #[test]
+    fn a_password_field_is_refused_before_any_message() {
+        let field = UiaElement { is_password: true, ..edit(true) };
+        assert_eq!(plan_act(&field, &AxAction::Insert("x".into()), None, true), Err(SECURE_FIELD_ELEMENT.into()));
+    }
+
+    #[test]
+    fn a_classic_edit_gets_its_line_breaks_as_it_keeps_them() {
+        assert_eq!(edit_text("a\nb\r\nc\rd", true).unwrap(), "a\r\nb\r\nc\r\nd");
+        assert_eq!(edit_text("a\tb", false).unwrap(), "a\tb");
+        for (text, multiline) in [("a\n", false), ("a\rb", false), ("a\0b", true)] {
+            assert_eq!(edit_text(text, multiline), Err("bad_command: element takes no text".into()));
+        }
+    }
+
+    #[test]
+    fn how_much_a_field_took_is_told_only_when_it_is_certain() {
+        let counts = |before, after, limit| EditCounts { before, after, limit, plain: true };
+        let unsure =
+            Err("uia: act: the field did not take all of the text (it may be full), or the app changed it".to_string());
+        let only = |n, of| Err(format!("uia: act: the field took only {n} of {of} characters: it is full"));
+        assert_eq!(all_taken("abcdefgh", counts(0, 8, 30_000)), Ok(()));
+        assert_eq!(all_taken("abcdefgh", counts(0, 10, 30_000)), Ok(()), "a mask added two");
+        assert_eq!(all_taken("abcdefgh", counts(0, 5, 5)), only(5, 8));
+        assert_eq!(all_taken("abcdefgh", counts(3, 5, 5)), only(2, 8));
+        assert_eq!(all_taken("abcdefgh", counts(5, 5, 5)), only(0, 8));
+        assert_eq!(all_taken("abcdefgh", counts(9, 9, 5)), only(0, 8), "longer than its limit already");
+        // Shorter for another reason: the app changed it.
+        assert_eq!(all_taken("abcdefgh", counts(0, 5, 30_000)), unsure);
+        assert_eq!(all_taken("abcdefgh", counts(0, 4, 5)), unsure);
+        assert_eq!(all_taken("abcdefgh", counts(6, 0, 30_000)), unsure, "it was emptied");
+        assert_eq!(all_taken("abcdefgh", counts(0, 5, 0)), unsure);
+        // UTF-16: two units for one character; a line break is two.
+        let face = "a\u{1F600}b";
+        assert_eq!(all_taken(face, counts(0, 4, 30_000)), Ok(()));
+        assert_eq!(all_taken(face, counts(0, 3, 3)), unsure);
+        assert_eq!(all_taken("a\r\nb", counts(0, 4, 30_000)), Ok(()));
+        assert_eq!(all_taken("a\r\nb", counts(0, 3, 3)), unsure);
+        // A rich edit may count a line break as one, and its limit otherwise.
+        let rich = |after, limit| EditCounts { before: 0, after, limit, plain: false };
+        assert_eq!(all_taken("a\r\nb", rich(3, 30_000)), Ok(()));
+        assert_eq!(all_taken("a\r\nb", rich(2, 30_000)), unsure);
+        assert_eq!(all_taken("abcdefgh", rich(5, 5)), unsure);
+        assert_eq!(all_taken("a\r\nb", rich(3, 3)), unsure, "it may count the break as two and be full");
+        assert_eq!(all_taken("abc", rich(3, 3)), Ok(()));
+        // An ANSI edit counts bytes: three of the four of two characters.
+        assert_eq!(all_taken("\u{4e2d}\u{6587}", rich(3, 3)), unsure);
     }
 
     #[test]

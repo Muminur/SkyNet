@@ -380,6 +380,51 @@ mod tests {
         assert!(real_backends(Mode::DryRun, None).err().unwrap().contains("Linux only"));
     }
 
+    /// A press of the stop shortcut that cannot be read ends a question that
+    /// waits, and what the person typed then is no yes any more.
+    #[test]
+    fn an_unreadable_stop_key_ends_a_waiting_question() {
+        use crate::portal::{SessionEvent, shortcut_signal};
+        use skynet_client_core::safety::ConfirmPolicy;
+        use skynet_client_core::transport::{Incoming, Transport, mem_pair};
+        use skynet_client_core::{Client, ClientConfig};
+        use std::time::{Duration, Instant};
+
+        let (client_end, mut brain) = mem_pair();
+        for event in [
+            r#"{"type":"session.created","id":"a","session":"s_1","ts":1.0,"data":{"session":"s_1","brain":"skynet/0.2"}}"#,
+            r#"{"type":"confirm.request","id":"b","session":"s_1","ts":1.0,"data":{"confirm_id":"k","cmd_id":"c_1","summary":"press #1","countdown_s":60}}"#,
+        ] {
+            brain.send_text(event.into()).unwrap();
+        }
+        let mut cfg = ClientConfig::new(CLIENT_NAME);
+        cfg.confirm = ConfirmPolicy::Ask;
+        let mut c = Client::new(cfg, client_end, fakes::backends(None).0);
+        let (m, keys) = ChannelMonitor::new();
+        c.set_user_monitor(user_monitor(m, StopFlag::default()));
+        let mut keys = Some(keys);
+        c.set_confirmer(Box::new(move |_, stopped| {
+            assert!(!stopped(), "the question waits");
+            let press = shortcut_signal(SessionEvent::UnreadKeys, "ours").expect("a stop");
+            keys.as_ref().unwrap().send(press).unwrap();
+            let began = Instant::now();
+            while !stopped() {
+                assert!(began.elapsed() < Duration::from_secs(5), "the question goes on");
+            }
+            std::mem::forget(keys.take()); // its end would be a stop of its own
+            true
+        }));
+        c.start(Duration::from_secs(1)).unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert!(c.stopped());
+        let mut said = Vec::new();
+        while let Ok(Some(Incoming::Text(t))) = brain.recv(Duration::from_millis(50)) {
+            said.push(t);
+        }
+        let reply = said.iter().find(|t| t.contains("confirm.reply")).expect("an answer");
+        assert!(reply.contains(r#""approved":false"#), "{reply}");
+    }
+
     #[test]
     fn a_dry_run_without_a_stop_monitor_keeps_running() {
         use skynet_client_core::safety::Decision;

@@ -47,6 +47,7 @@ features = [
     "Win32_Devices_Display",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
@@ -60,12 +61,14 @@ features = [
     "Win32_Media_Audio",
     "Win32_Media_Speech",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Performance",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Ole",
@@ -82,3 +85,9 @@ features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# Only the tests: the job that ends an app a test started with all its
+# processes, which it joins before it runs (tests/real_apps).
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "=0.62.2"
+features = ["Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects"]

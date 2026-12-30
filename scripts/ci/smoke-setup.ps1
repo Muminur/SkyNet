@@ -9,7 +9,7 @@
     a window and without the speech model.
 
       1. The app's MSI removes an older SkyNet inside its own transaction.
-      2. A first install: the files, the shortcut, one entry in Apps & features,
+      2. A first install: the files, all of them signed or none, the shortcut, one entry in Apps & features,
          both programs, a dry run, and nothing of the program left at the end.
       3. An upgrade of the previous release that fails after its files were
          copied: the previous release is back, unchanged.
@@ -33,6 +33,10 @@ param(
     [Parameter(Mandatory)][string]$Version,
     # The app's MSI that is inside $Setup (a copy of it is made to fail).
     [Parameter(Mandatory)][string]$Msi,
+    # The speech model's MSI, which $Setup downloads files for.
+    [Parameter(Mandatory)][string]$ModelMsi,
+    # How they were signed (packaging\windows\sign.ps1): all of them, or none.
+    [Parameter(Mandatory)][ValidateSet('none', 'test')][string]$Signing,
     # The setup of the newest release before $Version, and its version.
     [Parameter(Mandatory)][string]$PreviousSetup,
     [Parameter(Mandatory)][string]$PreviousVersion
@@ -48,6 +52,8 @@ if ($env:GITHUB_ACTIONS -ne 'true') { throw 'this installs and removes SkyNet: i
 
 $Setup = (Resolve-Path $Setup).Path
 $Msi = (Resolve-Path $Msi).Path
+$ModelMsi = (Resolve-Path $ModelMsi).Path
+$sign = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'packaging\windows\sign.ps1'
 $PreviousSetup = (Resolve-Path $PreviousSetup).Path
 $installed = Join-Path $env:LOCALAPPDATA 'Programs\SkyNet'
 $app = Join-Path $installed 'skynet.exe'
@@ -129,6 +135,27 @@ function Assert-Installed {
     if ($LASTEXITCODE -ne 0) { throw "skynet-brain.exe --version failed (exit $LASTEXITCODE)" }
     if ($said.Trim() -cne "skynet-brain $Want") { throw "skynet-brain.exe says '$($said.Trim())', not $Want" }
     Write-Host "SkyNet $Want is installed: $($said.Trim())"
+}
+
+# What was built and what is on this PC now is signed, or none of it is: also the
+# setup's engine and the MSI that Windows keeps for the uninstall, which show
+# that the parts inside the setup were signed before it was put together.
+function Assert-SignedAlike {
+    $kept = (@(Get-AppEntry)[0]).BundleCachePath
+    $cache = Join-Path $env:LOCALAPPDATA 'Package Cache'
+    $keptMsi = @(Get-ChildItem -Recurse -File $cache -Filter "SkyNet-$Version-x64.msi")
+    if ($keptMsi.Count -ne 1) { throw "$cache has $($keptMsi.Count) copies of SkyNet's MSI, not one" }
+    & $sign -Mode $Signing -Check -Files $Setup, $Msi, $ModelMsi, $app, $brain, $kept, $keptMsi[0].FullName
+}
+
+# release.py refuses to publish a setup in which it finds the name of the test
+# certificate. So that name must be readable in a setup that has the signature.
+function Assert-NameInSetup {
+    $name = [regex]::Match([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'release.py')), '(?m)^TEST_SIGNER = b"(.+)"').Groups[1].Value
+    if (-not $name) { throw 'release.py has no TEST_SIGNER' }
+    $there = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($Setup)).Contains($name)
+    if ($there -ne ($Signing -eq 'test')) { throw "signing mode '$Signing', and '$name' in the setup: $there" }
+    Write-Host "release.py would $(if ($there) { 'refuse to publish this setup: it names the test certificate' } else { 'not see a test certificate' })"
 }
 
 function Uninstall-Setup {
@@ -230,12 +257,15 @@ function Invoke-DryRun {
 
 if ((Test-Path $installed) -or @(Get-AppEntry).Count -ne 0) { throw 'SkyNet is already installed here' }
 
+Assert-NameInSetup
+
 Write-Host '== 1. The MSI removes an older SkyNet inside its transaction'
 Assert-RemovalInTransaction $Msi
 
 Write-Host '== 2. A first install'
 Install-Setup 'Installing' $Setup 'install' @('InstallSpeechModel=0')
 Assert-Installed $Version
+Assert-SignedAlike
 
 # Again without a word about the speech model: leaving it out is remembered.
 Install-Setup 'Installing again' $Setup 'again'
@@ -279,6 +309,7 @@ Install-Setup 'Upgrading' $Setup 'upgrade'
 $left = @(Get-Process -Id $old -ErrorAction SilentlyContinue)
 if ($left.Count -ne 0) { throw "still running after the upgrade: $($left | Out-String)" }
 Assert-Installed $Version
+Assert-SignedAlike
 if (Test-Path $models) { throw 'the upgrade installed the speech model that was left out' }
 # Only the lines that installer/README.md calls harmless.
 $log = Get-Content (Join-Path $work 'upgrade.log')

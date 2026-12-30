@@ -16,6 +16,10 @@
 //! - `--close-on-tab`: a Tab that its own window gets closes it.
 //! - `--multiline`: the Name field is a multi-line edit (Return and Tab type
 //!   a line break and a tab).
+//! - `--read-only`: the Name field is read-only.
+//! - `--limit=N`: the Name field holds at most N characters.
+//! - `--focus-on-change`: the button takes the focus whenever the Name field's
+//!   text changes, as a form does that goes on to the next field by itself.
 //! - `--group`: a group box with two radio buttons inside it, the group box
 //!   above them in the z-order (as a dialog lists it first).
 //! - `--maximized`: shown maximized (so minimizing it later keeps
@@ -35,6 +39,14 @@
 //! - `--hang-uia`: the window does not answer an accessibility client (its
 //!   thread sleeps 20 s in WM_GETOBJECT): an app that is hung as far as UI
 //!   Automation can tell. Nothing else of it is changed.
+//! - `--clock=MS`: a strip at the bottom of the window (client y 160 to 200)
+//!   is painted every 15 ms or so for MS ms, in the gray that tells the time:
+//!   the performance counter in units of 8 ms, modulo 256. After that it is
+//!   painted green once, and `settled` is printed.
+//! - `--unpainted=MS`: a second window, owned by the first, over its lower
+//!   right corner (200 x 200 at 500, 200). It is on screen as far as every
+//!   call can tell, but Windows has no picture of it: a layered window that
+//!   never said how it looks. After MS ms it does (white); 0: never.
 //! - `--focus=ID`: the control with this id takes the keyboard focus of the
 //!   fixture's thread (1 the Name field, 2 the Password field, 3 the button).
 //! - `--list`: a list box with two items (id 7), the first one selected.
@@ -67,14 +79,18 @@ mod app {
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        COLOR_WINDOW, CreateSolidBrush, DeleteObject, FillRect, GdiFlush, GetDC, HBRUSH, InvalidateRect, ReleaseDC,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_AUTORADIOBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow,
-        DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetDlgItem,
+        DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, ES_WANTRETURN, GetDlgItem,
         GetForegroundWindow, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, KillTimer, LoadCursorW, MSG,
+        GetClientRect, LWA_ALPHA, SetLayeredWindowAttributes, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWMAXIMIZED, SetForegroundWindow, SetTimer, ShowWindow,
         TranslateMessage, WINDOW_EX_STYLE, WM_APP, LB_ADDSTRING, LB_SETCURSEL, SendMessageW,
         WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -94,18 +110,52 @@ mod app {
     pub const LIST_ID: i32 = 7;
     /// EN_CHANGE (CommCtrl.h): an edit control's text changed.
     const EN_CHANGE: u32 = 0x0300;
+    const EM_LIMITTEXT: u32 = 0x00C5;
     const MK_LBUTTON: usize = 0x0001;
     /// `--report`: say what changed and which mouse messages arrived.
     static REPORT: AtomicBool = AtomicBool::new(false);
     /// `--report-input` and `--close-on-tab`.
     static REPORT_INPUT: AtomicBool = AtomicBool::new(false);
     static CLOSE_ON_TAB: AtomicBool = AtomicBool::new(false);
+    static FOCUS_ON_CHANGE: AtomicBool = AtomicBool::new(false);
     /// `--hang-uia`: an accessibility client waits for the answer, in vain.
     static HANG_UIA: AtomicBool = AtomicBool::new(false);
     const HANG_UIA_MS: u64 = 20_000;
     /// The fixture's secret: the test checks it never leaves the client.
     pub const SECRET: &str = "fixture-secret-7f3a";
     const LIFETIME_MS: u32 = 120_000;
+    /// The timers: the end of the fixture, a step of `--clock`, the end of
+    /// `--clock`, and `--unpainted` getting its picture (its own window's).
+    const END: usize = 1;
+    const TICK: usize = 2;
+    const SETTLE: usize = 3;
+    const SHOW: usize = 4;
+
+    /// `--clock`: paints the strip in `color`.
+    fn strip(hwnd: HWND, color: u32) {
+        // SAFETY: painting in our own window; every object is released.
+        unsafe {
+            let mut r = RECT::default();
+            let _ = GetClientRect(hwnd, &mut r);
+            let dc = GetDC(Some(hwnd));
+            let brush = CreateSolidBrush(COLORREF(color));
+            FillRect(dc, &RECT { top: 160, bottom: 200, ..r }, brush);
+            let _ = DeleteObject(brush.into());
+            ReleaseDC(Some(hwnd), dc);
+            let _ = GdiFlush();
+        }
+    }
+
+    /// The performance counter in ms: one clock for every process.
+    fn now_ms() -> i64 {
+        let (mut count, mut per_s) = (0i64, 1i64);
+        // SAFETY: valid out pointers.
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut count);
+            let _ = QueryPerformanceFrequency(&mut per_s);
+        }
+        (count as i128 * 1000 / per_s as i128) as i64
+    }
 
     fn text(hwnd: HWND, id: i32) -> String {
         // SAFETY: a child of our own window; the buffer outlives the call.
@@ -143,6 +193,12 @@ mod app {
             }
             WM_COMMAND if report && id == NAME_ID && code == EN_CHANGE => {
                 say(&format!("changed name={}", escaped(&text(hwnd, NAME_ID))));
+                if FOCUS_ON_CHANGE.load(Ordering::Relaxed) {
+                    // SAFETY: a control of our own window.
+                    unsafe {
+                        let _ = GetDlgItem(Some(hwnd), BUTTON_ID).and_then(|h| SetFocus(Some(h)));
+                    }
+                }
                 LRESULT(0)
             }
             WM_COMMAND if report && id == PASSWORD_ID && code == EN_CHANGE => {
@@ -205,10 +261,30 @@ mod app {
                 LRESULT(0)
             }
             WM_TIMER => {
-                // SAFETY: our own window and timer.
+                // SAFETY: our own windows and timers.
                 unsafe {
-                    let _ = KillTimer(Some(hwnd), 1);
-                    PostQuitMessage(0);
+                    match wparam.0 {
+                        TICK => {
+                            let gray = (now_ms() / 8).rem_euclid(256) as u32;
+                            strip(hwnd, gray * 0x01_01_01);
+                        }
+                        SETTLE => {
+                            let _ = KillTimer(Some(hwnd), TICK);
+                            let _ = KillTimer(Some(hwnd), SETTLE);
+                            strip(hwnd, 0x00_FF_00);
+                            say("settled");
+                        }
+                        SHOW => {
+                            let _ = KillTimer(Some(hwnd), SHOW);
+                            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                            let _ = InvalidateRect(Some(hwnd), None, true);
+                            say("painted");
+                        }
+                        _ => {
+                            let _ = KillTimer(Some(hwnd), END);
+                            PostQuitMessage(0);
+                        }
+                    }
                 }
                 LRESULT(0)
             }
@@ -287,6 +363,7 @@ mod app {
         } else {
             0
         };
+        let read_only = if flag("--read-only") { ES_READONLY as u32 } else { 0 };
         let inactive = flag("--inactive");
         let maximized = if flag("--maximized") { WS_MAXIMIZE } else { WINDOW_STYLE(0) };
         // SAFETY: a plain Win32 window on this thread with its message loop.
@@ -322,7 +399,7 @@ mod app {
                 hwnd,
                 w!("EDIT"),
                 w!(""),
-                (WS_BORDER | WS_TABSTOP).0 | ES_AUTOHSCROLL as u32 | multiline,
+                (WS_BORDER | WS_TABSTOP).0 | ES_AUTOHSCROLL as u32 | multiline | read_only,
                 NAME_ID,
                 [100, 12, 300, 26],
             )?;
@@ -377,6 +454,9 @@ mod app {
             let number = |flag: &str| -> Option<i32> {
                 std::env::args().skip(1).find_map(|a| a.strip_prefix(flag).and_then(|n| n.parse().ok()))
             };
+            if let Some(most) = number("--limit=") {
+                SendMessageW(GetDlgItem(Some(hwnd), NAME_ID)?, EM_LIMITTEXT, Some(WPARAM(most as usize)), None);
+            }
             for i in 0..number("--controls=").unwrap_or(0).clamp(0, 5000) {
                 child(hwnd, w!("STATIC"), w!("x"), 0, 1000 + i, [0, 400, 10, 10])?;
             }
@@ -385,6 +465,7 @@ mod app {
             REPORT_INPUT.store(flag("--report-input"), Ordering::Relaxed);
             CLOSE_ON_TAB.store(flag("--close-on-tab"), Ordering::Relaxed);
             HANG_UIA.store(flag("--hang-uia"), Ordering::Relaxed);
+            FOCUS_ON_CHANGE.store(flag("--focus-on-change"), Ordering::Relaxed);
             let front = GetForegroundWindow();
             let shown = if maximized.0 != 0 { SW_SHOWMAXIMIZED } else { SW_SHOW };
             let _ = ShowWindow(hwnd, shown);
@@ -396,7 +477,32 @@ mod app {
             if let Some(id) = number("--focus=") {
                 let _ = SetFocus(Some(GetDlgItem(Some(hwnd), id)?));
             }
-            SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
+            SetTimer(Some(hwnd), END, LIFETIME_MS, None);
+            if let Some(ms) = number("--clock=") {
+                SetTimer(Some(hwnd), TICK, 10, None);
+                SetTimer(Some(hwnd), SETTLE, ms.max(0) as u32, None);
+            }
+            if let Some(ms) = number("--unpainted=") {
+                let class = w!("SkyNetFixtureUnpainted");
+                RegisterClassW(&WNDCLASSW { lpszClassName: class, ..wc });
+                let second = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_NOACTIVATE,
+                    class,
+                    w!("SkyNet Fixture"),
+                    WS_POPUP | WS_VISIBLE,
+                    500,
+                    200,
+                    200,
+                    200,
+                    Some(hwnd),
+                    None,
+                    Some(instance.into()),
+                    None,
+                )?;
+                if ms > 0 {
+                    SetTimer(Some(second), SHOW, ms as u32, None);
+                }
+            }
             println!("ready pid={}", std::process::id());
             let _ = std::io::stdout().flush();
             let dialog_keys = flag("--dialog-keys");

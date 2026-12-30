@@ -67,6 +67,10 @@ in `WINDOWS_KNOWN_FAILURES` there may have one. On Windows,
 `SKYNET_REQUIRE_E2E=1` makes a gated Rust test fail instead of skipping, and
 `scripts/ci/rust_skips.py` lists every `#[ignore]`d test the same way.
 
+`clients/scripts/desktop-checks.ps1` runs the gated Rust tests on your own
+Windows desktop. It moves the real mouse and presses real keys, and asks before
+it starts; CI only checks that it parses.
+
 No CI job covers these; run them by hand when you change what they test:
 
 - the Swift tests behind `SKYNET_KEYCHAIN_TESTS=1` (the login Keychain),
@@ -96,8 +100,13 @@ its reason and issue, never the whole job.
 A release: write `docs/release-notes/vX.Y.Z.md`, set the version in every file
 that `python3 scripts/ci/versions.py` lists (it fails while one is behind;
 `cargo update --workspace --offline --manifest-path clients/Cargo.toml`
-updates the lock), merge, wait until CI is green on `main`, and push the tag
-`vX.Y.Z`. The tag must name a commit of `main` itself (a merge commit, not a
+updates the lock), merge, wait until CI is green on `main`, try the release
+once by hand, and push the tag `vX.Y.Z`. To try it: Actions > release > Run
+workflow, branch `main`, "dry run" on (the default). It publishes nothing. Do
+not leave this out: a pull request tries the Windows build only with the test
+certificate (`-Signing test`), and a release is built without one. If only its
+macOS job was cancelled before its first step, because no Mac was free, run the
+failed jobs again. The tag must name a commit of `main` itself (a merge commit, not a
 commit of the merged branch) whose own CI run succeeded:
 while one of its jobs still runs, or if one failed or was cancelled, the
 release stops before it builds anything. Once CI is green, run the failed job
@@ -110,8 +119,9 @@ again.
   WiX comes from packages with a pinned SHA-256
   (`scripts/ci/install-wix.ps1`);
 - `SkyNet-macOS.dmg` for Apple silicon, mounted and its app's self-test run.
-  It is unsigned: an ad-hoc signature, no Apple developer identity, not
-  notarized. macOS blocks a copy downloaded with a browser until the user
+  It is unsigned while the owner has no Apple certificate
+  ([below](#signing-the-macos-app)): an ad-hoc signature, no Apple developer
+  identity, not notarized. macOS blocks a copy downloaded with a browser until the user
   allows it. `docs/install.sh` says that the app is unsigned and removes the
   quarantine flag itself, after the checksum matched, so its copy opens;
 - `SkyNet-linux-x86_64.AppImage`, started and used for two dry runs, one of
@@ -143,6 +153,106 @@ The owner signs it afterwards, on their own PC, with
 ([the update key](clients/app/installer/README.md#the-update-key)). That one
 later file, `skynet-update.json.sig`, does not stop a second run of the
 workflow; any other file that the workflow did not upload does.
+
+### Signing the macOS app
+
+This is ready but has never run with a real certificate, because there is none
+yet: the first signed release is its first real test. `release.yml` makes the
+macOS download in three jobs, each on a machine of its own, with or without a
+certificate:
+
+1. **Build the macOS app**: the compiler and the brain's packages run here. No
+   secrets.
+2. **Sign and pack the macOS DMG**: takes the app as data, checked by its
+   SHA-256 and unpacked by `scripts/ci/macos_app.py`, which refuses anything that
+   could land outside its folder. It builds nothing and starts nothing of the
+   app. Only this job enters the environment `release`, and only in a run that
+   publishes a tag.
+3. **Check the macOS DMG**: mounts it, checks every signature in it and runs the
+   app's self-test. No secrets. What is released is the file of job 2.
+
+The owner sets it up once, in this order:
+
+1. Join the Apple Developer Program. Make a "Developer ID Application"
+   certificate and export it with its key as a `.p12`, with a password of
+   letters and digits. Make an App Store Connect API key (`.p8`).
+2. The repository must stay public: on GitHub's free plans a private one has no
+   required reviewers. **Before any secret is there:** Settings > Environments > `release` (make it,
+   or open it if a release has made it already):
+   - Required reviewers: the owner. "Prevent self-review" off, or nobody can
+     approve.
+   - "Allow administrators to bypass configured protection rules" off.
+   - Deployment branches and tags: "Selected", with one **tag** rule `v*` and no
+     branch.
+3. Settings > Rules > Rulesets. The repository has the ruleset "release tags: no
+   delete, no move" for `v*`: it restricts updates and deletions, with nobody on
+   its bypass list. Leave it like that. Add a second one for `v*` that restricts
+   **creations**, with only the owner on its bypass list. (Not in the first one:
+   whoever may bypass a ruleset may bypass all of it.)
+4. Add these six as secrets **of that environment** only. Never as repository
+   secrets: every workflow on every branch could read those.
+
+   | Secret | What it is |
+   |---|---|
+   | `MACOS_CERT_P12_BASE64` | the `.p12`: `base64 -i certificate.p12` |
+   | `MACOS_CERT_PASSWORD` | its password |
+   | `MACOS_SIGN_ID` | `Developer ID Application: Name (TEAMID1234)`, as `security find-identity` shows it |
+   | `MACOS_NOTARY_KEY_P8_BASE64` | the `.p8`: `base64 -i AuthKey_XXXX.p8` |
+   | `MACOS_NOTARY_KEY_ID` | its key id |
+   | `MACOS_NOTARY_ISSUER_ID` | its issuer id |
+
+5. Put the team id into `packaging/macos/team-id` in a pull request. A test then
+   names the texts for users that still say "unsigned"; `docs/install.sh` must
+   also stop removing the quarantine flag.
+
+**At each release** GitHub asks the owner to approve job 2. The request comes
+only after job 1 has built the app, so some time after the tag. Look first at the
+tag, at the commit it names, and at what changed under `.github`, `scripts`,
+`app/Resources` (what the app may do) and `packaging/macos` since the last
+release. Approve only what you released yourself.
+
+All six secrets: signed and notarized, and the check fails unless every program
+and library in the app is signed by that team. None: unsigned. Some: the job
+fails and names the missing ones. In a release the signature must also be what
+`packaging/macos/team-id` says. So once a team is in that file, a release cannot
+go back to unsigned because a secret is gone: that takes a pull request. It
+would also leave people behind, because a signed app installs only updates that
+the same team signed.
+
+`scripts/ci/macos_signing.py` puts the certificate into a keychain that exists
+only while the DMG is signed and packed. The secrets are never printed and never
+on a command line, with one exception: Apple's `notarytool` takes the key id and
+the issuer id as arguments. They only name the key and are of no use without it.
+
+**What this does not prevent.** The signature says who signed the app, not that
+the app is good: code that went bad in this repository or in one of the brain's
+packages is signed like the rest. Whoever can change the scripts of job 2 in a
+commit that the owner then tags and approves gets the certificate; so can one of
+the GitHub actions that job uses, which are pinned by commit, the Python it
+runs (Python 3.13.17 from GitHub's builds, by its exact version but without a
+checksum), and GitHub itself. The check does not look for programs inside
+archives; it lists the archives that the app has.
+If the account is taken over, or the certificate may have been taken: revoke the
+certificate and the notary key at Apple, not only on GitHub.
+
+## What only the owner can set up
+
+Three things need the owner's own accounts and keys. No key, certificate or
+password goes into the repository, an issue or a chat.
+
+- **The update key,** so that SkyNet can install updates by itself: `python
+  scripts/update_key.py new`, a copy of the key file in an offline place, and a
+  pull request with the public key. Then one command after each release. Every
+  step: [the update key](clients/app/installer/README.md#the-update-key).
+- **A certificate for the Windows files.** The build has the places where it
+  signs, tried with a test certificate. What a real one needs, and the job that
+  has to be split off first: [code signing](clients/app/installer/README.md#code-signing).
+- **An Apple certificate and its secrets** for the macOS app. Prepared, never
+  run with a real certificate. The order matters, the protection first and the
+  secrets last: [signing the macOS app](#signing-the-macos-app).
+
+Checks that need a person, but none of these keys, are in
+[`docs/owner-checks.md`](docs/owner-checks.md).
 
 ## Rules
 

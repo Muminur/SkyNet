@@ -117,6 +117,9 @@ const SKIP_READS_MOST: u32 = 8;
 pub const NOT_CREATED: &str = "no session.created from the brain";
 /// How the session's log says that a read failed (the reason follows).
 pub const ELEMENTS_NOT_READ: &str = "the app's elements were not read";
+/// How a line of the session's log about the capture itself begins: how long
+/// it takes, a window that cannot be captured (`Capture::notes`).
+pub const CAPTURE_NOTE: &str = "capture: ";
 /// How long an element table can be acted on (s), and how many elements all
 /// kept tables hold at most (the newest table stays in any case).
 const KEEP_TABLES_S: f64 = 120.0;
@@ -155,6 +158,8 @@ struct SentFrame {
 struct SentTable {
     id: String,
     elements: Vec<AxElement>,
+    /// The window or dialog each of them was in.
+    places: Vec<privacy::Place>,
     /// When it last was the app's (session clock).
     at: f64,
 }
@@ -194,6 +199,9 @@ pub struct Client<T: Transport> {
     /// without another try (`send_table`).
     failed_reads: u32,
     skip_reads: u32,
+    /// Reads of the elements since the last line about the capture's times:
+    /// how many, how long together, and the longest.
+    read_times: (u32, Duration, Duration),
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -232,7 +240,8 @@ pub struct Client<T: Transport> {
     forgot: Option<Instant>,
     /// The person asked for something since the last stop.
     requested: bool,
-    /// When the person last sent a request or answered a question.
+    /// When the person last sent a request, answered a question or talked to
+    /// Live.
     asked: Option<Instant>,
     /// When their input was last read: what is read next came after that.
     polled: Option<Instant>,
@@ -318,6 +327,7 @@ impl<T: Transport> Client<T> {
             last_truncated: false,
             failed_reads: 0,
             skip_reads: 0,
+            read_times: Default::default(),
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
@@ -844,9 +854,17 @@ impl<T: Transport> Client<T> {
         self.no_frame = None;
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
-        let captured = self.now();
-        let frame = self.b.capture.grab(display, &plan)?;
+        let called = self.now();
+        let looked = self.b.capture.look(display, &plan);
+        self.note_capture();
+        let seen = looked?;
         self.capture_failed = false;
+        // Never later than the pixels: a picture the OS made before the last
+        // command must not count as what came of it.
+        let captured = seen
+            .taken
+            .map_or(called, |t| called.min(t.saturating_duration_since(self.started).as_secs_f64()));
+        let frame = seen.frame;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.note(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
@@ -860,7 +878,12 @@ impl<T: Transport> Client<T> {
                     self.gate.reset();
                     self.gate_view = Some(view);
                 }
-                match self.gate.feed(grid, frame.width, frame.height) {
+                let blind = FrameGate::cells_in(plan.region, &seen.blind);
+                if !blind.is_empty() {
+                    // No change is told, but nobody can say it is the same.
+                    self.same.clear();
+                }
+                match self.gate.feed_at(grid, frame.width, frame.height, called, &blind) {
                     Some(rect) => Some(rect.to_vec()),
                     // A heartbeat: the same picture, nothing to check again.
                     None if self.last_sent.is_none_or(|t| captured - t >= self.cfg.heartbeat_s) => Some(Vec::new()),
@@ -869,6 +892,17 @@ impl<T: Transport> Client<T> {
                         return Ok(false);
                     }
                 }
+            }
+        };
+        // Only a frame that goes out is encoded.
+        let frame = match self.b.capture.encode(frame) {
+            Ok(f) => f,
+            Err(why) => {
+                if changed_rect.as_ref().is_none_or(|r| !r.is_empty()) {
+                    self.gate_view = None; // the change is still to be sent
+                }
+                self.capture_failed = true;
+                return Err(why);
             }
         };
         self.look = match &changed_rect {
@@ -915,6 +949,26 @@ impl<T: Transport> Client<T> {
         Ok(true)
     }
 
+    /// What the capture has to say, and with its times those of the reads of
+    /// the elements, in the local log.
+    fn note_capture(&mut self) {
+        let notes = self.b.capture.notes();
+        if notes.is_empty() {
+            return;
+        }
+        for n in notes {
+            self.note(format!("{CAPTURE_NOTE}{n}"));
+        }
+        let (reads, all, longest) = std::mem::take(&mut self.read_times);
+        if reads > 0 {
+            self.note(format!(
+                "{CAPTURE_NOTE}elements read {reads} times, {} ms each, {} ms at most",
+                all.as_millis() / reads as u128,
+                longest.as_millis()
+            ));
+        }
+    }
+
     /// The element table of the frame `seq`. When the app's elements cannot be
     /// read the session goes on from the picture. The brain asks before a
     /// click on a "Delete" by the name in its last table, so one that lists
@@ -930,7 +984,24 @@ impl<T: Transport> Client<T> {
             self.skip_reads -= 1;
             None
         } else {
-            match self.b.ax.tree(target, region, size) {
+            let began = Instant::now();
+            let read = self.b.ax.tree(target, region, size);
+            let took = began.elapsed();
+            let (reads, all, longest) = self.read_times;
+            self.read_times = (reads + 1, all + took, longest.max(took));
+            match read {
+                // As a failed read, but the third time the windows that do
+                // answer are listed.
+                Ok(tree) if self.b.ax.missed_window() => {
+                    if self.failed_reads + 1 < FAILED_READS_EMPTY
+                        && self.last_table.as_ref().is_some_and(|(listed, _)| !listed.is_empty())
+                    {
+                        self.failed_reads += 1;
+                        self.note(format!("{ELEMENTS_NOT_READ}: a window of the app did not answer"));
+                        return Ok(());
+                    }
+                    Some(tree)
+                }
                 Ok(tree) => {
                     self.failed_reads = 0;
                     Some(tree)
@@ -954,15 +1025,16 @@ impl<T: Transport> Client<T> {
             }
         };
         let cut = read.is_some() && self.b.ax.cut();
-        let (elements, truncated) = match &read {
-            Some(tree) => privacy::element_table(tree, target, size),
-            None => (Vec::new(), true),
+        let (elements, places, truncated) = match &read {
+            Some(tree) => privacy::placed_table(tree, target, size),
+            None => (Vec::new(), Vec::new(), true),
         };
         let truncated = truncated || cut;
         let now = self.now();
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && self.last_truncated == truncated
             && let Some(last) = self.tables.back_mut()
+            && last.places == places // (else another dialog, that looks the same)
         {
             last.at = now;
             let table = last.id.clone();
@@ -987,7 +1059,7 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back(SentTable { id: table.clone(), elements: elements.clone(), at: now });
+        self.tables.push_back(SentTable { id: table.clone(), elements: elements.clone(), places, at: now });
         let mut held: usize = self.tables.iter().map(|t| t.elements.len()).sum();
         while self.tables.len() > 1 && (held > KEEP_ELEMENTS || now - self.tables[0].at > KEEP_TABLES_S) {
             held -= self.tables.pop_front().map_or(0, |t| t.elements.len());
@@ -1066,6 +1138,17 @@ impl<T: Transport> Client<T> {
         Ok(Some(event))
     }
 
+    /// The event that has just come (the newest of `events`) tells of the
+    /// person's speech to Live.
+    fn of_user(&self, kind: &str) -> bool {
+        let who = match kind {
+            ev::LIVE_ACTIVITY => "who",
+            ev::LIVE_TRANSCRIPT => "role",
+            _ => return false,
+        };
+        self.events.back().is_some_and(|(_, data)| data[who] == "user")
+    }
+
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
             BrainEvent::SessionCreated(c) => {
@@ -1116,6 +1199,13 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => {
                 self.said.push(s.text.clone());
                 self.said_dropped += keep_newest(&mut self.said);
+            }
+            // Said to Live: a request, like one that was typed. While something
+            // runs, late words (or its own voice in the microphone) are none.
+            BrainEvent::Other(kind) if self.of_user(kind) => {
+                if !self.planning && !self.acting && self.queue.is_empty() {
+                    self.asked = Some(Instant::now());
+                }
             }
             // The brain writes a line that enters keys masked in its messages
             // (its stop message included), so the message is kept: the
@@ -1782,7 +1872,8 @@ impl<T: Transport> Client<T> {
         }
         let back = self.tables.iter().rev().position(|t| t.id == r.table).ok_or("stale_target")?;
         let table = &self.tables[self.tables.len() - 1 - back];
-        let el = table.elements.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
+        let i = table.elements.iter().position(|e| e.n == Some(n)).ok_or("stale_target")?;
+        let (el, place) = (table.elements[i].clone(), table.places[i].clone());
         let named = |e: &AxElement| {
             e.role == el.role
                 && (
@@ -1799,7 +1890,9 @@ impl<T: Transport> Client<T> {
         };
         let several = |list: &[AxElement]| list.iter().filter(|e| named(e)).count() > 1;
         let repeated = several(&table.elements);
-        // Re-read: the element must still be there with the same role, name and frame.
+        // Re-read: the element must still be there with the same role, name and
+        // frame, in the same window or dialog: the brain's gate judged an "OK"
+        // by what its dialog said.
         let m = self.newest_mapping().ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame).map_err(|why| {
             if why == safety::STOPPED_BY_USER {
@@ -1810,7 +1903,7 @@ impl<T: Transport> Client<T> {
             self.note(format!("{ELEMENTS_NOT_READ}: {why}"));
             "stale_target".into()
         })?;
-        let (now, _) = privacy::element_table(&tree, target, m.frame);
+        let (now, places, _) = privacy::placed_table(&tree, target, m.frame);
         if back >= ONE_OF_ITS_NAME_AFTER && (repeated || several(&now)) {
             return Err("stale_target".into());
         }
@@ -1821,7 +1914,14 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let current = now.into_iter().find(same).ok_or("stale_target")?;
+        let name = el.title.as_deref().unwrap_or("");
+        // Of several, as in two maximized windows, the backend takes the first
+        // too (that of the window in front), so that is the one to look at.
+        let (current, here) = now.iter().zip(&places).find(|(e, _)| same(e)).ok_or("stale_target")?;
+        if !place.holds(here, name) {
+            return Err("stale_target".into());
+        }
+        let current = current.clone();
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,

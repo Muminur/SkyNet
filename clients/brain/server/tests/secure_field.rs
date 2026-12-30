@@ -894,6 +894,19 @@ fn keys_into_a_focus_the_client_could_not_check_ask_first_and_no_model_hears_of_
     }
 }
 
+/// Nothing of this line is text, so it is shown; but not what the model wrote
+/// after it, as if SkyNet had found that.
+#[test]
+fn a_key_into_a_focus_the_client_could_not_check_is_asked_about_without_the_models_note() {
+    let m = serve(vec![chat("press enter (button \"Cancel\")\n"), chat("done \"ok\"\n")]);
+    let b = brain(&m);
+    let mut c = Client::connect_with(&b, "background", false, Some("unknown"));
+    c.send("input.text.append", json!({"text": "close the question"}));
+    c.run(ended).unwrap_or_else(|| panic!("{:?}", c.seen));
+    let asked = c.asked();
+    assert!(!asked.is_empty() && asked.iter().all(|(line, _)| line == "press enter"), "{asked:?}");
+}
+
 /// Typed with a yes to "could not check": what is learned holds for this
 /// task only. The next task in the same session is told as it came.
 #[test]

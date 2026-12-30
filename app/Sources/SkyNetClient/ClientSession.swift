@@ -943,7 +943,8 @@ public final class ClientSession {
             if let l = try? env.payload(LiveState.self) {
                 live = l.on ? l : nil
                 if !l.on { voice.flush() }
-                overlay?.model.set(state: l.on ? .listening : .idle)
+                // A plain "off" only confirms: why Live ended stays its few seconds.
+                if l.on || overlay?.model.state != .error { overlay?.model.set(state: l.on ? .listening : .idle) }
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
             }

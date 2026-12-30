@@ -79,6 +79,25 @@ public struct CompanionNotice: Equatable, Sendable {
         return CompanionNotice(short: short, full: msg.isEmpty ? short : msg)
     }
 
+    // MARK: - Turned off by itself
+
+    /// The brain ended Live, or could not start it, and said why.
+    public static func liveOff(reason: String) -> CompanionNotice {
+        let full = "Live is off: " + reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return CompanionNotice(short: full, full: full)
+    }
+
+    /// Nobody may be at the Mac: Live ended, or else a push to talk was cut
+    /// off. That stops a running task too: the brain can only drop both.
+    public static func away(live: Bool) -> CompanionNotice {
+        let why = "because this Mac was locked, went to sleep, turned its screens off or switched to another user."
+        return live
+            ? CompanionNotice(short: "Live is off: screen off or locked", full: "Live was turned off " + why)
+            : CompanionNotice(short: "Talk cut off: screen off or locked",
+                              full: "Your push to talk was cut off, and a task that was running was stopped, " + why
+                                  + " Hold the talk keys and say it again.")
+    }
+
     // MARK: - The connection to the brain
 
     /// Lost the connection; SkyNet is trying again by itself.

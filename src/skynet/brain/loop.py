@@ -205,11 +205,21 @@ def sends_keys(cmd: Command) -> bool:
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
 
 
+def images_that_fit(limit: int | None, frames: int, zooms: int) -> tuple[int, int]:
+    """How many of the screenshots (the newest) and of the zooms (the first) go
+    to a model that takes at most `limit` images. The newest screenshot always
+    goes: coordinates are read from it."""
+    if limit is None:
+        return frames, zooms
+    kept = min(zooms, limit - 1)
+    return min(frames, limit - kept), kept
+
+
 @dataclass
 class BrainConfig:
     max_turns: int = 6
     max_seconds: float = 120.0
-    max_tokens: int = 600
+    max_tokens: int = 4000  # room to think and still answer
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     dry_run: bool = True
@@ -1673,15 +1683,19 @@ class Brain:
             ):
                 t.feedback_t = request_t
         feedback = list(self.feedback)
+        limit = getattr(self.provider, "max_images", None)
+        shots, kept = images_that_fit(limit, len(frames), len(self.extra_images))
+        frames, zooms, left_out = frames[-shots:], self.extra_images[:kept], self.extra_images[kept:]
         if self.extra_images:
             # The number of full screenshots is only known on this turn.
-            zooms = ". ".join(
-                f"Image {i} shows {crop.label}" for i, crop in enumerate(self.extra_images, len(frames) + 1)
-            )
-            self.feedback.append(
-                f"Use image {len(frames)} for screen coordinates. "
-                f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
-            )
+            shown = [f"Use image {len(frames)} for screen coordinates."]
+            if zooms:
+                shown.append("Zooms from the previous turn use pixel bounds (left, top, right, bottom).")
+            shown += [f"Image {i} shows {crop.label}." for i, crop in enumerate(zooms, len(frames) + 1)]
+            if left_out:
+                labels = ", ".join(crop.label for crop in left_out)
+                shown.append(f"Left out, since this model takes at most {limit} images: {labels}.")
+            self.feedback.append(" ".join(shown))
         self._moved()  # a change that came after the last turn's check: no warning
         self._planned_with = (feedback, self.extra_images, self._repeat_warning)
         if self._repeat_warning:
@@ -1715,7 +1729,7 @@ class Brain:
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
-        images = list(frames) + self.extra_images
+        images = list(frames) + zooms
         self.extra_images = []
         prompt = system_prompt(
             self.space,

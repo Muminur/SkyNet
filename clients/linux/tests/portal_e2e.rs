@@ -122,6 +122,13 @@ fn the_stop_shortcut_stops_and_so_does_the_end_of_its_session() {
     assert!(raised(&stop, Duration::from_secs(5)), "the stop shortcut was not heard");
     assert!(!stopped.drain().is_empty());
 
+    // Keys were pressed, and the signal cannot be read: better a stop too many.
+    let (unread, _idle) = monitor();
+    let stop = unread.stop_flag();
+    assert!(!raised(&stop, Duration::from_millis(500)));
+    block_on(portal.emit_signal(None::<&str>, OBJECT, SHORTCUTS, "Activated", &(7u32,))).unwrap();
+    assert!(raised(&stop, Duration::from_secs(5)), "an unreadable press was dropped");
+
     // The portal quits: the shortcut would be dead, so that is a stop too.
     let (orphan, _idle) = monitor();
     let stop = orphan.stop_flag();

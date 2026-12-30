@@ -2410,9 +2410,37 @@ fn the_brain_keeps_a_good_list_until_the_third_failed_read_in_a_row() {
     assert_eq!(ax.reads.get(), before, "the back-off began");
 }
 
+#[test]
+fn a_table_without_a_window_that_did_not_answer_waits_until_the_third_time() {
+    let ax = Unreadable::default();
+    let theirs = ax.clone();
+    let (mut c, mut brain, _) = session_on(Mode::Background, true, |b| b.ax = Box::new(theirs));
+    c.capture_for_request().unwrap();
+    frame_table(&mut brain);
+    ax.missed.set(true);
+    for _ in 0..2 {
+        c.capture_once().unwrap();
+        frame_meta(&mut brain);
+        assert!(brain.idle(), "the brain keeps the list with that window");
+    }
+    c.capture_once().unwrap();
+    assert_eq!(frame_table(&mut brain)["unchanged"], json!(true));
+    c.capture_once().unwrap();
+    frame_table(&mut brain);
+    // It answers again: from then on a new silence counts from the start.
+    ax.missed.set(false);
+    c.capture_once().unwrap();
+    frame_table(&mut brain);
+    ax.missed.set(true);
+    c.capture_once().unwrap();
+    frame_meta(&mut brain);
+    assert!(brain.idle());
+}
+
 /// Counts the reads of its elements; each fails with `fails` while that is set.
 #[derive(Clone, Default)]
 struct Unreadable {
+    missed: std::rc::Rc<std::cell::Cell<bool>>,
     reads: std::rc::Rc<std::cell::Cell<u32>>,
     fails: std::rc::Rc<std::cell::Cell<Option<&'static str>>>,
 }
@@ -2424,6 +2452,9 @@ impl Accessibility for Unreadable {
             Some(why) => Err(why.into()),
             None => Ok(vec![button("OK", [10, 10, 80, 24], true)]),
         }
+    }
+    fn missed_window(&self) -> bool {
+        self.missed.get()
     }
     fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
         panic!("nothing is pressed that could not be read again");
@@ -2716,6 +2747,56 @@ fn the_mouse_coming_to_rest_after_the_request_is_no_takeover() {
     assert_eq!(brain.expect(ev::INPUT_NACK)["cmd_ids"], json!(["c1"]), "a line was about to run");
 }
 
+/// Between two of Live's steps in Drive the brain says Thinking: the mouse is
+/// the person's as during a task.
+#[test]
+fn in_drive_a_move_between_two_live_steps_takes_over() {
+    let (mut c, mut brain, _) = drive_session();
+    let user = person(&mut c);
+    for said in ["Working", "Listening", "Thinking"] {
+        label(&mut brain, &mut c, said);
+    }
+    user.borrow_mut().extend(moves_at(1.0));
+    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
+    assert_eq!(brain.expect(ev::INPUT_NACK), json!({"scope": "user-input", "cmd_ids": [], "released": []}));
+    assert!(brain.idle(), "told once");
+}
+
+fn moves_at(t: f64) -> impl Iterator<Item = UserEvent> {
+    (0..5).map(move |i| UserEvent { kind: UserEventKind::MouseMove, tag: 0, t: t + 0.01 * f64::from(i) })
+}
+
+/// Words said to Live are a request too: the hand may leave the mouse, and a
+/// click or key still counts at once. Not words that come while SkyNet works
+/// (those of the request, late, or its own voice): they excuse no motion.
+#[test]
+fn the_mouse_coming_to_rest_after_words_to_live_is_no_takeover() {
+    let speech = ("live.activity", json!({"who": "user", "active": false}));
+    let words = ("live.transcript", json!({"role": "user", "text": "open the menu", "final": true}));
+    let its_own = ("live.transcript", json!({"role": "agent", "text": "Sure", "final": true}));
+    for ((kind, data), early, rests) in
+        [(&speech, true, true), (&words, true, true), (&its_own, true, false), (&words, false, false), (&speech, false, false)]
+    {
+        let (mut c, mut brain, _) = drive_session();
+        let user = person(&mut c);
+        if !early {
+            label(&mut brain, &mut c, "Working");
+        }
+        brain.say(kind, data.clone());
+        c.pump(T).unwrap();
+        if early {
+            label(&mut brain, &mut c, "Working");
+        }
+        user.borrow_mut().extend(moves_at(1.0));
+        let moved = c.poll_user().unwrap();
+        assert_eq!(moved, if rests { Decision::Ignore } else { Decision::Interrupt }, "{kind} {data} early {early}");
+        if rests {
+            user.borrow_mut().push(CLICK);
+            assert_eq!(c.poll_user().unwrap(), Decision::Interrupt, "a click counts at once");
+        }
+    }
+}
+
 /// A key and a button the agent holds between two lines, while the model
 /// thinks, come up on the takeover, and the nack names them.
 #[test]
@@ -2932,6 +3013,63 @@ fn element_numbers_outlive_a_ticking_value() {
     *h.tree.borrow_mut() = tree(60, [10, 200, 80, 24]);
     assert_eq!(command(&mut brain, &mut c, press)[0]["error"], json!("stale_target"));
     assert_eq!(h.acted.borrow().len(), 1);
+}
+
+/// A line opened another dialog with the same "OK" in the same place: the
+/// gate judged the number by what the first one said.
+#[test]
+fn a_number_in_a_dialog_is_not_the_next_dialogs() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let dialog = |window: Option<u64>, said: &str| AxNode {
+        role: "window".into(),
+        title: Some("Confirm".into()),
+        owner: Some(APP),
+        rect: [0, 0, 300, 200],
+        window,
+        dialog: true,
+        children: vec![
+            AxNode { role: "text".into(), title: Some(said.into()), owner: Some(APP), rect: [10, 40, 200, 20], ..Default::default() },
+            button("OK", [10, 150, 80, 24], true),
+            AxNode { role: "field".into(), ..button("Name", [10, 100, 80, 24], true) },
+        ],
+        ..Default::default()
+    };
+    let lines = ["press #2", "type #1 \"x\"", "focus #1"];
+    let line = |line: &str, table: &str| {
+        let n = if line == lines[0] { 2 } else { 1 };
+        json!([{"cmd_id": "a", "line": line, "frame_seq": 1, "mode": "background", "element": {"table": table, "n": n}}])
+    };
+    *h.tree.borrow_mut() = vec![dialog(Some(1), "Save the copy? 9 s left")];
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    for other in [
+        vec![dialog(Some(2), "Erase the disk?")],
+        vec![dialog(Some(1), "Erase the disk?")], // the same window, used again
+        vec![dialog(Some(2), "Save the copy? 9 s left")], // it asks once more
+        vec![dialog(Some(2), "Erase the disk?"), dialog(Some(1), "Save the copy? 9 s left")], // over the first one
+        vec![dialog(Some(1), "Erase the disk?"), dialog(Some(1), "Save the copy? 9 s left")], // in one page
+    ] {
+        *h.tree.borrow_mut() = other;
+        for l in lines {
+            assert_eq!(command(&mut brain, &mut c, line(l, "t1"))[0]["error"], json!("stale_target"), "{l}");
+        }
+    }
+    assert!(h.acted.borrow().is_empty() && h.posted.borrow().is_empty());
+    // It only counts down. (And its owner lists it once more, a text less.)
+    *h.tree.borrow_mut() = vec![dialog(Some(1), "Save the copy? 8 s left"), dialog(Some(1), "")];
+    assert_eq!(command(&mut brain, &mut c, line(lines[0], "t1"))[0]["ok"], json!(true));
+    assert_eq!(h.acted.borrow().len(), 1);
+    // The same button of another window of the app, behind it.
+    *h.tree.borrow_mut() = vec![dialog(Some(1), "Save the copy? 8 s left"), dialog(Some(3), "Erase the disk?")];
+    assert_eq!(command(&mut brain, &mut c, line(lines[0], "t1"))[0]["ok"], json!(true));
+    // The next dialog looks the same: its numbers are new ones, and good.
+    *h.tree.borrow_mut() = vec![dialog(Some(1), "Again?")];
+    c.capture_once().unwrap();
+    *h.tree.borrow_mut() = vec![dialog(Some(2), "Again?")];
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    assert_eq!(command(&mut brain, &mut c, line(lines[0], "t2"))[0]["error"], json!("stale_target"));
+    assert_eq!(command(&mut brain, &mut c, line(lines[0], "t3"))[0]["ok"], json!(true));
 }
 
 /// Each row of a list has a "Delete": after a while the number of one may

@@ -1,0 +1,4 @@
+# The Apple team that signs SkyNet.app, on a line of its own, like TEAMID1234.
+# None yet: releases are unsigned. Once a team is here, a release that it did
+# not sign fails, so no release goes back to unsigned without a pull request
+# that says so (CONTRIBUTING.md, "Signing the macOS app").

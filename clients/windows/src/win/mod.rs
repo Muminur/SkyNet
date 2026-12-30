@@ -7,6 +7,7 @@ pub mod capture;
 pub mod clipboard;
 pub mod console;
 pub mod desktop;
+mod edit;
 pub mod focus;
 pub mod front;
 pub mod input;
