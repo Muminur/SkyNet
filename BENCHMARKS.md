@@ -291,3 +291,21 @@ Model requests sent too early, on a picture that was not finished yet, on simula
 | two halves, 150 ms apart, after typing | 4 of 40 | 0 of 40 |
 | two halves, 250 ms apart, after a click or key | 26 of 60 | 0 of 60 |
 | two halves, 250 ms apart, after typing | 16 of 40 | 0 of 40 |
+
+### From 0.3.1 to 0.4.0
+
+The same recorded tasks through the code of two releases: the tag of 0.3.1, and 0.4.0 before its version number was raised. The safety check is the one on the PC, as in a new install. `background-type-1turn` is one model call in 0.3.1, which took a `done` written together with an action at its word, and two in 0.4.0.
+
+5 runs each, in turn, each case replayed 5 times per run. Intel Core i5-10500, Windows 11, 1920x1080, 2026-12-30. Commits 7083558 and c92ffe6. Raw: [`windows/since-0.3.1.json`](benchmarks/windows/since-0.3.1.json).
+
+| case | 0.3.1 (ms) | 0.4.0 (ms) | change (ms) |
+|---|---:|---:|---:|
+| `background-type-1turn` | 293 | 541 | +247 |
+| `background-type-3turns` | 558 | 969 | +411 |
+| `background-type-3turns-slowtree` | 1194 | 1150 | -44 |
+| `drive-notepad-3turns` | 375 | 885 | +509 |
+| `dryrun-notepad` | 27 | 26 | -1 |
+| `guide-format-menu` | 20 | 19 | +0 |
+| **mean of the cases** | 411 | 598 | +187 |
+
+`background-type-3turns` and `drive-notepad-3turns` act twice each, so a step that acts costs about 205 ms more in Background and about 255 ms more in Drive: after such a step SkyNet now waits until the picture has rested before it asks the model again. Dry-run and Guide, which do not act, are unchanged, and the app whose elements are slow to read is no slower. With a model as the safety check, 0.3.1 already waited for the picture while that model answered; that was not measured.

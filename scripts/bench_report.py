@@ -283,6 +283,7 @@ def windows_section(runs_dir: Path) -> list[str]:
         f"({call['model']}), roughly {call['share']} of a step. With three such calls, `{three}` goes from about "
         f"{old / 1000:.1f} s to {new / 1000:.1f} s, {(old - new) / old * 100:.0f}% less.",
         *step_wait(runs_dir),
+        *since_release(runs_dir),
     ]
 
 
@@ -323,6 +324,41 @@ def step_wait(runs_dir: Path) -> list[str]:
         "| screen | before | after |",
         "|---|---:|---:|",
         *("| {} | {} of {} | {} of {} |".format(s, *before["too_early"][s], *after["too_early"][s]) for s in early),
+    ]
+
+
+def since_release(runs_dir: Path) -> list[str]:
+    """The same tasks through the code of two releases: what a step that acts costs since."""
+    name = "windows/since-0.3.1"
+    data = load(name, runs_dir)
+    before, after = data["before"], data["after"]
+    old, new = before["version"], after["version"]
+    rows = [(f"`{c}`", _mean(before["cases"][c]), _mean(after["cases"][c])) for c in WINDOWS_CASES]
+    rows.append(("**mean of the cases**", _mean(before["mean"]), _mean(after["mean"])))
+    # A task of three model calls acts twice: its third reply is `done` alone.
+    twice = ("background-type-3turns", "drive-notepad-3turns")
+    background, drive = ((_mean(after["cases"][c]) - _mean(before["cases"][c])) / 2 for c in twice)
+    return [
+        "",
+        f"### From {old} to {new}",
+        "",
+        f"The same recorded tasks through the code of two releases: the tag of {old}, and {new} before its version "
+        "number was raised. The safety check is the one on the PC, as in a new install. `background-type-1turn` is "
+        f"one model call in {old}, which took a `done` written together with an action at its word, and two in {new}.",
+        "",
+        f"{len(before['mean'])} runs each, in turn, each case replayed {data['rounds']} times per run. "
+        f"{data['machine']}, {data['date']}. Commits {before['commit']} and {after['commit']}. "
+        f"Raw: [`{name}.json`](benchmarks/{name}.json).",
+        "",
+        f"| case | {old} (ms) | {new} (ms) | change (ms) |",
+        "|---|---:|---:|---:|",
+        *(f"| {label} | {b:.0f} | {a:.0f} | {round(a - b):+d} |" for label, b, a in rows),
+        "",
+        f"`{twice[0]}` and `{twice[1]}` act twice each, so a step that acts costs about {background:.0f} ms more in "
+        f"Background and about {drive:.0f} ms more in Drive: after such a step SkyNet now waits until the picture "
+        "has rested before it asks the model again. Dry-run and Guide, which do not act, are unchanged, and the "
+        f"app whose elements are slow to read is no slower. With a model as the safety check, {old} already waited "
+        "for the picture while that model answered; that was not measured.",
     ]
 
 

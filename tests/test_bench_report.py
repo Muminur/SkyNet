@@ -55,14 +55,35 @@ def test_the_prose_carries_no_number_of_its_own(report):
             assert not re.search(r"\d", step.title + step.what), step.title
 
 
+WINDOWS_RUNS = ("local-overhead", "since-0.3.1", "step-wait")
+
+
 def test_the_windows_runs_are_complete_and_shown(report):
-    assert sorted(p.name for p in (report.RUNS / "windows").iterdir()) == ["local-overhead.json", "step-wait.json"]
-    both = [report.load(f"windows/{name}", report.RUNS) for name in ("local-overhead", "step-wait")]
-    for side in (data[k] for data in both for k in ("before", "after")):
+    assert sorted(p.name for p in (report.RUNS / "windows").iterdir()) == [f"{name}.json" for name in WINDOWS_RUNS]
+    runs = [report.load(f"windows/{name}", report.RUNS) for name in WINDOWS_RUNS]
+    for side in (data[k] for data in runs for k in ("before", "after")):
         assert side["cases"].keys() == report.WINDOWS_CASES.keys()
         for i, mean in enumerate(side["mean"]):  # each run's number is the mean of its cases
             assert mean == pytest.approx(sum(c[i] for c in side["cases"].values()) / len(side["cases"]), abs=0.1)
         assert all(len(c) == len(side["mean"]) for c in side["cases"].values())
+    page = report.render()
+    for name in WINDOWS_RUNS:
+        assert f"(benchmarks/windows/{name}.json)" in page, name
+
+
+def test_what_a_step_costs_since_a_release_comes_from_its_run_file(report, tmp_path):
+    shutil.copytree(report.RUNS, tmp_path, dirs_exist_ok=True)
+    path = tmp_path / "windows" / "since-0.3.1.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["before"]["version"], data["after"]["version"] = "1.2.3", "1.2.4"
+    runs = len(data["before"]["mean"])
+    data["before"]["cases"]["drive-notepad-3turns"] = [100.0] * runs
+    data["after"]["cases"]["drive-notepad-3turns"] = [700.0] * runs
+    path.write_text(json.dumps(data), encoding="utf-8")
+    page = report.render(tmp_path)
+    assert "### From 1.2.3 to 1.2.4" in page and "| case | 1.2.3 (ms) | 1.2.4 (ms) | change (ms) |" in page
+    assert "| `drive-notepad-3turns` | 100 | 700 | +600 |" in page
+    assert "about 300 ms more in Drive" in page  # the task acts twice
 
 
 def test_a_run_file_change_shows_on_the_page(report, tmp_path):
