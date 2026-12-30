@@ -9,8 +9,9 @@ pixels. The client re-reads the element before acting and refuses with
 
 Privacy: tables are accepted only from a client that limits capture and input
 to one target app; the client reads only that app's process. Elements whose
-centre is outside the frame are dropped here as well, so nothing the
-screenshot does not show reaches a model through the table.
+centre is outside the frame are dropped here as well. Text the screenshot does
+not show (a field that is scrolled away or covered, or a hidden copy of a
+password) can still be in the table: SECURITY.md.
 """
 
 from __future__ import annotations

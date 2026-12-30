@@ -7,8 +7,9 @@
 //! The store's waits (`next_table`, `wait_for`) are async session plumbing
 //! and come with the session (phase 6).
 //!
-//! Privacy: elements whose centre is outside the frame are dropped, so
-//! nothing the screenshot does not show reaches a model through the table.
+//! Privacy: elements whose centre is outside the frame are dropped. Text the
+//! screenshot does not show (a field that is scrolled away or covered, or a
+//! hidden copy of a password) can still be in the table: SECURITY.md.
 
 use serde_json::{Map, Value};
 
