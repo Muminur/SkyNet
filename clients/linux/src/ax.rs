@@ -19,6 +19,8 @@ pub struct AtspiAx<S: Source> {
     last_target: Option<TargetBinding>,
     /// The last read left elements out (`Accessibility::cut`).
     cut: bool,
+    /// It lacks a window (`Accessibility::missed_window`).
+    missed_window: bool,
     /// The user's stop, raised by the monitor's thread while a read runs.
     stop: StopFlag,
 }
@@ -31,6 +33,7 @@ impl<S: Source> AtspiAx<S> {
             listed: Vec::new(),
             last_target: None,
             cut: false,
+            missed_window: false,
             stop: StopFlag::default(),
         }
     }
@@ -47,12 +50,17 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         let read = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame, &until)?;
         self.listed = read.listed;
         self.cut = read.cut;
+        self.missed_window = read.missed_window;
         self.last_target = Some(target);
         Ok(read.roots)
     }
 
     fn cut(&self) -> bool {
         self.cut
+    }
+
+    fn missed_window(&self) -> bool {
+        self.missed_window
     }
 
     fn watch_stop(&mut self, stop: StopFlag) {
@@ -66,17 +74,7 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         if self.last_target != Some(target) || self.probe.start_time(target.pid) != Some(target.start_time) {
             return Err("stale_target".into());
         }
-        let rect = [element.x, element.y, element.w, element.h];
-        let found = atspi::find(
-            &self.listed,
-            &element.role,
-            element.title.as_ref(),
-            element.label.as_ref(),
-            rect,
-        )
-        .ok_or("stale_target")?
-        .obj
-        .clone();
+        let found = atspi::find(&self.listed, element).ok_or("stale_target")?.obj.clone();
         match action {
             AxAction::Press => atspi::press(&mut self.src, &found, &PRESS_ACTIONS, &self.stop).map(|_| "ax-press"),
             AxAction::Focus => self.src.grab_focus(&found).map(|_| "ax-focus"),
@@ -91,6 +89,29 @@ mod tests {
     use crate::atspi::tests::{Alive, FakeBus, obj};
     use skynet_client_core::privacy::element_table;
     use std::collections::HashMap;
+
+    /// A window behind a dialog has the same button at the same place, disabled.
+    #[test]
+    fn acts_on_the_button_that_is_enabled_as_the_table_says() {
+        use crate::atspi::state;
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let mut bus = FakeBus::fixture();
+        // First in the tree: the disabled one.
+        let (mut behind, kids, text) = bus.nodes[&obj(":1.5", "/go")].clone();
+        behind.states = vec![(1 << state::SHOWING) | (1 << state::VISIBLE), 0];
+        bus.nodes.insert(obj(":1.5", "/behind"), (behind, kids, text));
+        bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1.insert(0, obj(":1.5", "/behind"));
+        let mut ax = AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)]))));
+        let roots = ax.tree(target, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+        let (table, _) = element_table(&roots, target, [400, 300]);
+        let go: Vec<_> = table.iter().filter(|e| e.title.as_deref() == Some("Go")).collect();
+        assert_eq!(go.len(), 2, "both are in the table, at one place");
+        for el in go {
+            let meant = if el.enabled == Some(false) { "/behind" } else { "/go" };
+            ax.act(target, el, &AxAction::Focus).unwrap();
+            assert_eq!(ax.src.acted.pop(), Some(("focus".into(), obj(":1.5", meant))));
+        }
+    }
 
     #[test]
     fn acts_on_the_listed_object_and_refuses_stale_ones() {

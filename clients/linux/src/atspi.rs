@@ -18,8 +18,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use skynet_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
-use skynet_client_core::protocol::SECURE_FIELD_ELEMENT;
+use skynet_client_core::privacy::{AxNode, ProcessProbe, TargetBinding, listed_role};
+use skynet_client_core::protocol::{AxElement, SECURE_FIELD_ELEMENT};
 use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
 
 /// AT-SPI role name (Accessible.GetRoleName) to a normalized role. The second
@@ -143,6 +143,10 @@ pub struct NodeInfo {
     pub role_name: String,
     pub name: String,
     pub description: String,
+    /// Why its name could not be read. Every object has one, if an empty one.
+    pub name_lost: Option<String>,
+    /// Why its description could not be read; None also when it has none.
+    pub description_lost: Option<String>,
     pub states: Vec<u32>,
     pub interfaces: Vec<String>,
     /// Component.GetExtents in screen coordinates, when it has Component.
@@ -167,6 +171,11 @@ pub const NO_ANSWER: &str = "at-spi: the app did not answer in time";
 /// The error of a call whose answer the bus passed on and zbus finds invalid.
 /// The object may well have what was asked for.
 pub const UNREADABLE: &str = "at-spi: the app's answer could not be read";
+/// How the error of a call begins when the object does not have what was asked
+/// for, so nothing was done either. Any other "no" of the app proves neither.
+pub const LACKS: &str = "at-spi: not there: ";
+/// The error of a call to an object, or an app, that is gone: the brain looks again.
+pub const GONE: &str = "stale_target";
 /// The error of a read that got nothing out of the app.
 pub const NO_TREE: &str = "at-spi: the app did not answer in time, so its elements could not be read";
 /// "uia: act:" is what the brain knows as an action that may have happened,
@@ -174,9 +183,10 @@ pub const NO_TREE: &str = "at-spi: the app did not answer in time, so its elemen
 pub const MAYBE_ACTED: &str = "uia: act: the app did not answer in time; the action may or may not have taken effect";
 pub const TEXT_CUT: &str = "uia: act: the field did not take all of the text";
 
-/// The error of an action whose call failed with `why`.
+/// The error of an action whose call failed with `why`. An app that answers
+/// with an error of its own may have acted before it failed.
 pub fn act_error(why: String) -> String {
-    if why == NO_ANSWER || why == UNREADABLE { MAYBE_ACTED.into() } else { why }
+    if why.starts_with("at-spi: ") && !why.starts_with(LACKS) { MAYBE_ACTED.into() } else { why }
 }
 
 /// How a toolkit counts the length of the text in EditableText.InsertText.
@@ -224,7 +234,9 @@ pub fn took_all(text: &str, wanted: i32, back: &str, grew: i32) -> bool {
 
 /// What reading the text back says about an insert: Ok(true) when the field
 /// took it all, or does not tell its text; Ok(false) when some is missing (it
-/// may still come). `count`: the field's length now, `before` it was.
+/// may still come). An answer that did not come tells neither, and one that
+/// cannot be read ([`UNREADABLE`]) only when the length does not tell it.
+/// `count`: the field's length now, `before` it was.
 pub fn read_back(
     text: &str,
     wanted: i32,
@@ -237,8 +249,16 @@ pub fn read_back(
             return Err(MAYBE_ACTED.into());
         }
     }
-    let Ok(count) = count else { return Ok(true) };
-    Ok(took_all(text, wanted, &back.unwrap_or_default(), count - before))
+    let unread = |why: &String| why == UNREADABLE;
+    let grew = match count {
+        Ok(count) => count - before,
+        Err(why) if unread(&why) => return Err(why),
+        Err(_) => return Ok(true),
+    };
+    match back {
+        Err(why) if unread(&why) && grew < wanted => Err(why),
+        back => Ok(took_all(text, wanted, &back.unwrap_or_default(), grew)),
+    }
 }
 
 /// The default for what the object does not have; an app that does not answer
@@ -250,12 +270,34 @@ pub fn optional<T: Default>(r: Result<T, String>) -> Result<T, String> {
     }
 }
 
-/// [`optional`] for what decides where a text goes and how long it is: an
-/// answer that cannot be read is no sign that the object lacks it.
-fn known<T: Default>(r: Result<T, String>) -> Result<T, String> {
+/// The toolkit's name, which only says how it counts a text: an app that
+/// refuses it, in whatever words, counts as AT-SPI has it.
+fn toolkit_name(r: Result<String, String>) -> Result<String, String> {
     match r {
         Err(why) if why == UNREADABLE => Err(why),
         r => optional(r),
+    }
+}
+
+/// [`optional`] for where a text goes: the default only when the object says
+/// that it lacks it. GTK 4 and Qt then say UnknownProperty, UnknownInterface or
+/// InvalidArgs; so does ATK's bridge (GTK 3, Firefox, Chromium, Java), except
+/// for an object without any text interface, where it says Failed. A caret
+/// that merely failed to come may be anywhere, so nothing is typed then.
+fn known<T: Default>(r: Result<T, String>) -> Result<T, String> {
+    match r {
+        Err(why) if why.starts_with(LACKS) => Ok(T::default()),
+        r => r,
+    }
+}
+
+/// A word of an object, and why it is lost when it is. An app that does not
+/// answer in time stays an error.
+pub fn word(r: Result<String, String>) -> Result<(String, Option<String>), String> {
+    match r {
+        Ok(word) => Ok((word, None)),
+        Err(why) if why == NO_ANSWER => Err(why),
+        Err(why) => Ok((String::new(), Some(why))),
     }
 }
 
@@ -288,7 +330,8 @@ pub fn press(src: &mut dyn Source, o: &ObjRef, preferred: &[&str], stop: &StopFl
     }
 }
 
-/// Insert `text` at the caret (the end when there is none) and read it back:
+/// Insert `text` at the caret (the end when there is none, the start of a field
+/// that tells neither the caret nor its length) and read it back:
 /// an error when the field did not take all of it.
 pub fn insert(src: &mut dyn Source, o: &ObjRef, text: &str, stop: &StopFlag) -> Result<(), String> {
     // An app that does not answer now gets nothing: a default in place of its
@@ -296,7 +339,7 @@ pub fn insert(src: &mut dyn Source, o: &ObjRef, text: &str, stop: &StopFlag) -> 
     let caret = unless_stopped(stop, known(src.caret(o).map(Some)))?;
     let before = unless_stopped(stop, known(src.text_length(o).map(Some)))?;
     let position = caret.filter(|c| *c >= 0).or(before).unwrap_or(0);
-    let units = TextUnits::of(&unless_stopped(stop, known(src.toolkit(o)))?);
+    let units = TextUnits::of(&unless_stopped(stop, toolkit_name(src.toolkit(o)))?);
     // The field may have become a password field since the tree was read:
     // nothing goes into one, and its text is never read back.
     let now = NodeInfo {
@@ -307,21 +350,29 @@ pub fn insert(src: &mut dyn Source, o: &ObjRef, text: &str, stop: &StopFlag) -> 
     if now.secure() {
         return Err(SECURE_FIELD_ELEMENT.into());
     }
-    if !src.insert_text(o, position, text, units.length(text)).map_err(act_error)? {
+    let taken = src.insert_text(o, position, text, units.length(text)).map_err(|why| {
+        // (The brain knows this one, and tries another way.)
+        if why.starts_with(LACKS) { "bad_command: element takes no text".into() } else { act_error(why) }
+    });
+    if !taken? {
         return Err("bad_command: the field refused the text".into());
     }
     // A field that does not tell its text can not be checked.
     let Some(before) = before else { return Ok(()) };
     let wanted = units.offsets(text);
+    let mut unread = false;
     for _ in 0..READ_BACK.0 {
         let back = src.text_between(o, position, position.saturating_add(wanted));
         let count = src.text_length(o);
-        if read_back(text, wanted, back, before, count)? {
-            return Ok(());
+        match read_back(text, wanted, back, before, count) {
+            Ok(true) => return Ok(()),
+            Ok(false) => unread = false,
+            Err(why) if why == UNREADABLE => unread = true, // the next answer may be fine
+            Err(why) => return Err(why),
         }
         std::thread::sleep(READ_BACK.1);
     }
-    Err(TEXT_CUT.into())
+    Err(if unread { MAYBE_ACTED } else { TEXT_CUT }.into())
 }
 
 /// The D-Bus side of AT-SPI. The walk calls `text` only for nodes that are
@@ -377,6 +428,7 @@ pub struct Listed {
     pub title: Option<String>,
     pub label: Option<String>,
     pub rect: [i64; 4],
+    pub enabled: bool,
     pub obj: ObjRef,
 }
 
@@ -423,8 +475,10 @@ pub struct Read {
     /// The objects behind every listable node.
     pub listed: Vec<Listed>,
     /// Elements were left out: past [`MAX_NODES`] or [`MAX_DEPTH`], or the app
-    /// did not answer in time (`Accessibility::cut`).
+    /// did not answer in time or not readably (`Accessibility::cut`).
     pub cut: bool,
+    /// A window is not in it (`Accessibility::missed_window`).
+    pub missed_window: bool,
 }
 
 struct Walk<'a> {
@@ -441,6 +495,9 @@ struct Walk<'a> {
     /// Nothing more is asked of the app: it did not answer, or time is up.
     over: bool,
     cut: bool,
+    missed_window: bool,
+    /// How many elements were left out since their words are not known.
+    lost: u32,
 }
 
 impl Walk<'_> {
@@ -480,10 +537,14 @@ impl Walk<'_> {
             return None;
         }
         if self.ends() {
+            self.missed_window |= depth <= 1;
             return None;
         }
         self.nodes += 1;
         let info = self.src.info(obj);
+        if info.as_ref().is_err_and(|why| why != GONE) {
+            self.lost(depth == 1); // it may have been a window with a "Delete" in it
+        }
         let info = self.answer(info)?;
         // The application root has no SHOWING state; below it, hidden
         // subtrees (other tabs, closed menus) are skipped.
@@ -501,6 +562,20 @@ impl Walk<'_> {
             info.role_name.clone()
         };
         let (norm, _) = role(&role_name);
+        // (An "alert" in a page is no window, but a part of what is around it.)
+        let window = norm == "window" || (depth == 1 && is_dialog(&role_name));
+        // The brain checks the words of an element ("Delete") and of the dialog
+        // around it before a press. One whose words are lost is left out with
+        // all that is in it, not listed as if it had none. A mere container
+        // whose app plainly refuses its name counts as nameless. Not the whole
+        // read fails: one bad answer would take every element away.
+        let dialog = is_dialog(&role_name);
+        let judged = window || dialog || listed_role(norm);
+        let mut lost = [&info.name_lost, &info.description_lost].into_iter().flatten();
+        if depth > 0 && !secure && lost.any(|why| judged || why == UNREADABLE) {
+            self.lost(window || dialog || depth == 1);
+            return None;
+        }
         // Password text: no Text call, no children, never listed.
         let has_text = !secure && matches!(norm, "field" | "terminal") && info.has("Text");
         let text = if has_text {
@@ -511,8 +586,7 @@ impl Walk<'_> {
         };
         let enabled = has_state(&info.states, state::ENABLED) || has_state(&info.states, state::SENSITIVE);
         let mut a = Accessible {
-            // (An "alert" in a page is no window, but a part of what is around it.)
-            window: (norm == "window" || (depth == 1 && is_dialog(&role_name))).then(|| window_id(obj)),
+            window: window.then(|| window_id(obj)),
             role_name,
             name: info.name.clone(),
             description: info.description.clone(),
@@ -525,20 +599,27 @@ impl Walk<'_> {
         if secure {
             return Some(a);
         }
+        let before = (self.listed.len(), self.lost);
         self.listed.push(Listed {
             role: norm.to_string(),
             title: some(&a.name),
             label: some(&a.description),
             rect,
+            enabled,
             obj: obj.clone(),
         });
+        // The windows of the application that the walk does not come to.
+        let missed = depth == 0;
         if self.ends() {
+            self.missed_window |= missed;
             return Some(a);
         }
         let children = self.src.children(obj);
         self.cut |= children.is_err();
+        self.missed_window |= missed && children.is_err();
         for child in self.answer(children).unwrap_or_default() {
             if self.ends() {
+                self.missed_window |= missed;
                 break;
             }
             if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
@@ -548,7 +629,20 @@ impl Walk<'_> {
                 a.children.push(c);
             }
         }
+        if dialog && self.lost > before.1 {
+            // What it lost may be the sentence that says what its "OK" does.
+            self.listed.truncate(before.0);
+            self.lost(true);
+            return None;
+        }
         Some(a)
+    }
+
+    /// Something was left out since its words are not known.
+    fn lost(&mut self, window: bool) {
+        self.cut = true;
+        self.lost += 1;
+        self.missed_window |= window;
     }
 }
 
@@ -597,6 +691,8 @@ fn walk(
         until,
         over: false,
         cut: false,
+        missed_window: false,
+        lost: 0,
     };
     let mut roots = Vec::new();
     for app in &apps {
@@ -606,28 +702,29 @@ fn walk(
     }
     // Also when the time ran out before the target's applications were known.
     w.ends();
-    if w.over && w.listed.len() <= roots.len() {
-        return Err(NO_TREE.into());
+    // Nothing but the application itself: that is no app without elements.
+    if w.cut && w.listed.len() <= roots.len() {
+        return Err(if w.over { NO_TREE } else { UNREADABLE }.into());
     }
     Ok(Read {
         roots,
         listed: w.listed,
         cut: w.cut,
+        missed_window: w.missed_window,
     })
 }
 
-/// The listed object an element of the table refers to (same role, title,
-/// label and rect as the last walk saw).
-pub fn find<'a>(
-    listed: &'a [Listed],
-    role: &str,
-    title: Option<&String>,
-    label: Option<&String>,
-    rect: [i64; 4],
-) -> Option<&'a Listed> {
-    listed
-        .iter()
-        .find(|l| l.role == role && l.title.as_ref() == title && l.label.as_ref() == label && l.rect == rect)
+/// The listed object an element of the table refers to: same role, title, label
+/// and rect as the last walk saw, and enabled or not as it was. Another window
+/// of the app can have its like at the same place, disabled behind a dialog.
+/// (The table has no id here: AT-SPI's walk reads none.)
+pub fn find<'a>(listed: &'a [Listed], el: &AxElement) -> Option<&'a Listed> {
+    listed.iter().find(|l| {
+        l.role == el.role
+            && (&l.title, &l.label) == (&el.title, &el.label)
+            && l.rect == [el.x, el.y, el.w, el.h]
+            && l.enabled == (el.enabled != Some(false))
+    })
 }
 
 #[cfg(test)]
@@ -761,6 +858,8 @@ pub mod tests {
                 role_name: role_name.into(),
                 name: name.into(),
                 description: String::new(),
+                name_lost: None,
+                description_lost: None,
                 states: if role_name == "application" {
                     vec![0, 0]
                 } else {
@@ -910,11 +1009,11 @@ pub mod tests {
         fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
             self.info_reads.push(o.clone());
             self.call(o)?;
-            self.nodes.get(o).map(|n| n.0.clone()).ok_or("gone".into())
+            self.nodes.get(o).map(|n| n.0.clone()).ok_or(GONE.into())
         }
         fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
             self.call(o)?;
-            self.nodes.get(o).map(|n| n.1.clone()).ok_or("gone".into())
+            self.nodes.get(o).map(|n| n.1.clone()).ok_or(GONE.into())
         }
         fn text(&mut self, o: &ObjRef, _max: i32) -> Result<String, String> {
             self.text_reads.push(o.clone());
@@ -1024,9 +1123,12 @@ pub mod tests {
                 ("button", "Plug".to_string(), None, [20, 220, 160, 60]),
             ]
         );
-        let go = find(&listed, "button", Some(&"Go".to_string()), None, [20, 140, 160, 60]).unwrap();
-        assert_eq!(go.obj, obj(":1.5", "/go"));
-        assert!(find(&listed, "field", Some(&"Password".to_string()), None, [20, 80, 400, 48]).is_none());
+        let go = table.iter().find(|e| e.title.as_deref() == Some("Go")).unwrap();
+        assert_eq!(find(&listed, go).unwrap().obj, obj(":1.5", "/go"));
+        let password = AxElement { role: "field".into(), title: Some("Password".into()), x: 20, y: 80, w: 400, h: 48, ..go.clone() };
+        assert!(find(&listed, &password).is_none());
+        let disabled = AxElement { enabled: Some(false), ..go.clone() };
+        assert!(find(&listed, &disabled).is_none(), "not the one that was meant");
 
         // A reused pid (other start time) reads nothing at all.
         let mut bus = FakeBus::fixture();
@@ -1223,6 +1325,120 @@ pub mod tests {
         assert!(bus.acted.is_empty());
     }
 
+    /// Whichever answer cannot be read, no element is listed without its name,
+    /// and whoever reads the list knows that something is missing in it.
+    #[test]
+    fn an_element_whose_name_cannot_be_read_is_left_out_and_not_nameless() {
+        let alive = Alive(HashMap::from([(10, 7)]));
+        let titles = |garbled_at| {
+            let mut bus = FakeBus::fixture();
+            bus.garbled_at = garbled_at;
+            let read = read(&mut bus, TARGET, &alive, [100.0, 100.0, 400.0, 300.0], [400, 300]);
+            (read.map(|r| (r.listed.iter().map(|l| l.title.clone()).collect::<Vec<_>>(), r.cut)), bus.calls)
+        };
+        let (whole, calls) = titles(None);
+        let (whole, cut) = whole.unwrap();
+        assert!(!cut && whole.contains(&Some("Go".into())), "{whole:?}");
+        let (mut left_out, mut failed) = (0, 0);
+        for at in 1..=calls {
+            match titles(Some(at)).0 {
+                // The application or its only window: nothing is left to list.
+                Err(why) => {
+                    assert_eq!(why, UNREADABLE, "call {at}");
+                    failed += 1;
+                }
+                Ok((some, cut)) => {
+                    assert!(some.iter().all(Option::is_some), "call {at}: {some:?}");
+                    assert!(cut || some == whole, "call {at}: {some:?}");
+                    left_out += usize::from(some.len() < whole.len());
+                }
+            }
+        }
+        assert!(left_out >= 3 && failed >= 2, "{left_out} {failed}");
+        assert_eq!(word(Ok(String::new())), Ok((String::new(), None)));
+        assert_eq!(word(Err("no".into())), Ok((String::new(), Some("no".into()))));
+        assert_eq!(word(Err(NO_ANSWER.into())), Err(NO_ANSWER.into()), "it ends the walk");
+    }
+
+    #[test]
+    fn what_is_in_a_container_without_a_name_stays_and_in_such_a_dialog_goes() {
+        let (no, unread) = ("at-spi: org.freedesktop.DBus.Error.Failed: x", UNREADABLE);
+        // The role of the parent of an OK button beside the window's own
+        // elements, and why its name and its description are lost.
+        for (role_name, name_lost, description_lost, stays, missed) in [
+            ("panel", None, None, true, false),
+            ("panel", Some(no), None, true, false),
+            ("panel", None, Some(no), true, false),
+            ("panel", Some(unread), None, false, false),
+            ("panel", None, Some(unread), false, false),
+            ("push button", Some(no), None, false, false),
+            ("push button", None, Some(no), false, false),
+            ("dialog", None, None, true, false),
+            ("dialog", Some(no), None, false, true),
+            ("dialog", Some(unread), None, false, true),
+            // Inside the window: no window of its own, but the words around OK.
+            ("alert", None, None, true, false),
+            ("alert", Some(no), None, false, true),
+        ] {
+            let mut bus = FakeBus::fixture();
+            bus.add(obj(":1.5", "/ok"), "push button", 43, "OK", [120, 220, 30, 20], vec![], None);
+            bus.add(obj(":1.5", "/around"), role_name, 0, "", [110, 200, 90, 60], vec![obj(":1.5", "/ok")], None);
+            let around = &mut bus.nodes.get_mut(&obj(":1.5", "/around")).unwrap().0;
+            (around.name_lost, around.description_lost) = (name_lost.map(String::from), description_lost.map(String::from));
+            // A dialog is a window of the application, beside the other.
+            let parent = if role_name == "dialog" { obj(":1.5", "/org/a11y/atspi/accessible/root") } else { obj(":1.5", "/w") };
+            bus.nodes.get_mut(&parent).unwrap().1.push(obj(":1.5", "/around"));
+            let alive = Alive(HashMap::from([(10, 7)]));
+            let read = read(&mut bus, TARGET, &alive, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+            let has = |name: &str| read.listed.iter().any(|l| l.title.as_deref() == Some(name));
+            let case = format!("{role_name} {name_lost:?} {description_lost:?}");
+            assert!(has("Go"), "{case}");
+            assert_eq!((has("OK"), read.cut, read.missed_window), (stays, !stays, missed), "{case}");
+        }
+        // Nothing at all came about a window.
+        let mut bus = FakeBus::fixture();
+        bus.garbled_at = Some(3);
+        bus.nodes.get_mut(&obj(":1.5", "/org/a11y/atspi/accessible/root")).unwrap().1.push(obj(":1.5", "/go"));
+        let alive = Alive(HashMap::from([(10, 7)]));
+        let read = read(&mut bus, TARGET, &alive, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+        assert!(read.cut && read.missed_window);
+    }
+
+    /// "Delete all files?" above an OK: a dialog that lost a sentence is left out.
+    #[test]
+    fn a_dialog_goes_with_the_words_that_are_lost_in_it() {
+        for (lost, stays) in [(None, true), (Some("at-spi: org.freedesktop.DBus.Error.Failed: x"), false), (Some(UNREADABLE), false)] {
+            let mut bus = FakeBus::fixture();
+            bus.add(obj(":1.5", "/ok"), "push button", 43, "OK", [120, 220, 30, 20], vec![], None);
+            bus.add(obj(":1.5", "/says"), "label", 29, "Delete all files?", [120, 205, 60, 10], vec![], None);
+            let inside = vec![obj(":1.5", "/ok"), obj(":1.5", "/says")];
+            bus.add(obj(":1.5", "/ask"), "dialog", 16, "Confirm", [110, 200, 90, 60], inside, None);
+            bus.nodes.get_mut(&obj(":1.5", "/org/a11y/atspi/accessible/root")).unwrap().1.push(obj(":1.5", "/ask"));
+            bus.nodes.get_mut(&obj(":1.5", "/says")).unwrap().0.name_lost = lost.map(String::from);
+            let alive = Alive(HashMap::from([(10, 7)]));
+            let read = read(&mut bus, TARGET, &alive, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+            let has = |name: &str| read.listed.iter().any(|l| l.title.as_deref() == Some(name));
+            assert!(has("Go"), "the other window stays");
+            assert_eq!((has("OK"), has("Confirm"), read.missed_window), (stays, stays, !stays), "{lost:?}");
+        }
+    }
+
+    /// The walk ended in the first window: the second was not looked at.
+    #[test]
+    fn a_window_the_walk_did_not_come_to_is_missed() {
+        let mut bus = FakeBus::fixture();
+        bus.add(obj(":1.5", "/ask"), "dialog", 16, "Delete?", [110, 200, 90, 60], vec![], None);
+        bus.nodes.get_mut(&obj(":1.5", "/org/a11y/atspi/accessible/root")).unwrap().1.push(obj(":1.5", "/ask"));
+        let alive = Alive(HashMap::from([(10, 7)]));
+        let mut look = |hung: Vec<ObjRef>| {
+            bus.hung = hung;
+            let read = read(&mut bus, TARGET, &alive, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+            (read.cut, read.missed_window)
+        };
+        assert_eq!(look(vec![]), (false, false));
+        assert_eq!(look(vec![obj(":1.5", "/name")]), (true, true));
+    }
+
     #[test]
     fn text_that_is_missing_from_the_field_is_noticed() {
         assert!(took_all("Ádá €", 5, "Ádá € and more", 5));
@@ -1236,10 +1452,17 @@ pub mod tests {
         let hung = || NO_ANSWER.to_string();
         assert_eq!(read_back("Ádá", 3, Err(hung()), 4, Ok(7)), Err(MAYBE_ACTED.into()));
         assert_eq!(read_back("Ádá", 3, Ok("Ádá".into()), 4, Err(hung())), Err(MAYBE_ACTED.into()));
+        let garbled = || UNREADABLE.to_string();
+        assert_eq!(read_back("Ádá", 3, Err(garbled()), 4, Ok(7)), Ok(true), "the length proves it");
+        assert_eq!(read_back("Ádá", 3, Err(garbled()), 4, Ok(6)), Err(garbled()));
+        assert_eq!(read_back("Ádá", 3, Ok("Ádá".into()), 4, Err(garbled())), Err(garbled()));
         assert!(took_all("ada", 3, "ADA", 3), "a field that writes capitals took it");
         assert!(took_all("12345", 5, "1234 5", 6), "or one that adds spaces");
         assert_eq!(act_error(NO_ANSWER.into()), MAYBE_ACTED);
         assert_eq!(act_error("bad_command: x".into()), "bad_command: x");
+        assert_eq!(act_error("at-spi: org.freedesktop.DBus.Error.Failed: x".into()), MAYBE_ACTED, "it may have begun");
+        assert_eq!(act_error(format!("{LACKS}no such method")), format!("{LACKS}no such method"));
+        assert_eq!(act_error(GONE.into()), GONE);
     }
 
     #[test]
