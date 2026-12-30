@@ -1253,6 +1253,30 @@ mod tests {
         }
     }
 
+    /// The brain tells a done task again when it gets a note, and it may get
+    /// two: what the model said, and that lines written twice ran once.
+    #[test]
+    fn a_done_task_told_again_with_two_notes_is_done_once() {
+        for noted_early in [false, true] {
+            let (mut c, mut brain, _) = flaky(&[]);
+            let label = |brain: &mut MemTransport, l: &str| event(brain, ev::LABEL_UPDATED, json!({"label": l}));
+            let done = |brain: &mut MemTransport, notes: &[&str]| {
+                event(brain, ev::TASK_UPDATED, json!({"task_id": 7, "state": "done", "title": "test", "notes": notes}));
+            };
+            task_of(&mut brain, 7, "active");
+            label(&mut brain, "Working");
+            if noted_early {
+                // The model called it done and went on.
+                done(&mut brain, &[]);
+                event(&mut brain, ev::SAY, json!({"text": "still at it"}));
+            }
+            done(&mut brain, &["Moved twice.", "(the actions it wrote a second time were not run again)"]);
+            label(&mut brain, "Listening");
+            assert_eq!(until_the_end(&mut c, &Asked::default(), 100), Ok(Ended::Done), "{noted_early}");
+            assert_eq!(c.said.len(), usize::from(noted_early), "nothing before the end is lost");
+        }
+    }
+
     /// The task was to close the app. The brain calls it done, but its model
     /// takes longer for its last words than the run waits after the app.
     #[test]
