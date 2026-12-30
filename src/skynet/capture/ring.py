@@ -6,8 +6,58 @@ import asyncio
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
+from typing import Any
 
 from ..types import Frame
+
+
+# A part of the picture that moves by itself (a spinner, a ticker, a small
+# video), as in the Rust brain (frames.rs `Moving`): so many changes since the
+# model was asked, the last at most a second ago, all within one area no bigger
+# than this share of the picture (a ticker as wide as the window and one line
+# high has it, or an animation of 200 x 200). Fewer may be an app that still
+# draws, and a video that fills the window says nothing about the rest.
+MOVING_CHANGES = 3
+MOVING_LATELY_S = 1.0
+MOVING_SHARE = 0.04
+MOVING_MARGIN = 8  # pixels a change may reach past the area
+
+
+@dataclass(frozen=True)
+class Moving:
+    """The area that moves by itself (`FrameRing.moving`), in frame pixels, and
+    the view it was seen in."""
+
+    area: tuple[float, float, float, float]  # left, top, right, bottom
+    # Width and height of its largest single change: a panel that opens in the
+    # area is no change of its own.
+    most: tuple[float, float]
+    view: tuple[Any, ...]
+
+    def holds(self, f: Frame) -> bool:
+        """Everything that changed in `f` lies in the area, and is about as
+        large as what changes there."""
+        rect, m = _rect_of(f), MOVING_MARGIN
+        if not f.changed or rect is None or _view(f) != self.view:
+            return False
+        (left, top, right, bottom), a = rect, self.area
+        within = left >= a[0] - m and top >= a[1] - m and right <= a[2] + m and bottom <= a[3] + m
+        return within and right - left <= self.most[0] + 2 * m and bottom - top <= self.most[1] + 2 * m
+
+
+def _view(f: Frame) -> tuple[Any, ...]:
+    """No window came or went and nothing was resized while this is the same."""
+    return f.width, f.height, f.meta.get("region"), f.meta.get("windows")
+
+
+def _rect_of(f: Frame) -> tuple[float, float, float, float] | None:
+    """Where `f` changed: left, top, right, bottom."""
+    rect = f.meta.get("changed_rect")
+    if not (isinstance(rect, list) and len(rect) == 4 and all(isinstance(v, (int, float)) for v in rect)):
+        return None
+    x, y, w, h = rect
+    return x, y, x + w, y + h
 
 
 # How long a client that says what changed in its frames is waited for: its
@@ -120,6 +170,34 @@ class FrameRing:
         counted as a screen change or not."""
         with self._lock:
             return next((f.t for f in reversed(self._frames) if f.changed or f.seq in self._differ), None)
+
+    def moving(self, since: float, now: float) -> Moving | None:
+        """The part of the picture that has been moving by itself since
+        `since`, when the model was asked: nobody has done anything since."""
+        with self._lock:
+            frames = list(self._frames)
+        changes = [f for f in frames if f.changed and f.t > since]
+        if len(changes) < MOVING_CHANGES or now - changes[-1].t > MOVING_LATELY_S:
+            return None
+        rects = [r for f in changes if _view(f) == _view(frames[-1]) and (r := _rect_of(f)) is not None]
+        if len(rects) < len(changes):
+            return None
+        area = (min(r[0] for r in rects), min(r[1] for r in rects), max(r[2] for r in rects), max(r[3] for r in rects))
+        share = (area[2] - area[0]) * (area[3] - area[1])
+        if share > MOVING_SHARE * frames[-1].width * frames[-1].height:
+            return None
+        most = max(r[2] - r[0] for r in rects), max(r[3] - r[1] for r in rects)
+        return Moving(area, most, _view(frames[-1]))
+
+    def last_outside_t(self, moving: Moving, t: float, client_t: float | None = None) -> float | None:
+        """`last_differing_t` for what changed outside `moving`, once a line had
+        an effect there. None: no such effect was seen (it may lie in that area,
+        or still come), so nothing is left out."""
+        with self._lock:
+            outside = [f for f in self._frames if (f.changed or f.seq in self._differ) and not moving.holds(f)]
+        if not any(f.changed and shows_after(f, t, client_t) for f in outside):
+            return None
+        return outside[-1].t
 
     async def wait_for(self, predicate, timeout: float, poll: float | None = None) -> Frame | None:
         """Wait for a matching frame. Pass poll for predicates that can change without a push."""

@@ -930,7 +930,7 @@ async def _run_async(args, cfg: Config) -> int:
         out(
             f"result: {result.status} after {result.turns} turn(s), {result.commands} command(s)"
             + (f": {result.summary}" if result.summary else "")
-            + (f" [{result.error}]" if result.error else "")
+            + (f" [{result.error or result.notice}]" if result.error or result.notice else "")
         )
     print(
         "\nPer-action clocks (ms): obs=observation net=transport inf=inference line=writing the line "

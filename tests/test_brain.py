@@ -1,5 +1,6 @@
 import asyncio
 import re
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -7,15 +8,29 @@ from skynet.act.ax import AXElement
 from skynet.act.executor import Executor, ExecResult
 from skynet.act.quartz import DryRunBackend
 from skynet.brain import Brain, BrainConfig, timing_table
-from skynet.brain.loop import DONE_TURNS, LOST_STUCK, LOST_TURNS, QUIET_LEAST_S, TALK_STUCK, TALK_TURNS, UNSEEN_DONE
+from skynet.brain.loop import (
+    DONE_TURNS,
+    LOST_STUCK,
+    LOST_TURNS,
+    NOT_RUN_TWICE,
+    QUIET_LEAST_S,
+    TALK_STUCK,
+    TALK_TURNS,
+    UNSEEN_DONE,
+    act_key,
+    not_run_again,
+)
 from skynet.capture.ring import FrameRing
 from skynet.clock import SessionClock
+from skynet.commands import parse_line
 from skynet.decide.fake import FakeDecider
 from skynet.decide.local import LocalDecider
+from skynet.elements import ElementStore, parse_table
 from skynet.providers.fake import FakeProvider
 from skynet.safety.gate import AX_FOCUS_FAILED, SafetyGate
 from skynet.safety.killswitch import KillSwitch
 from skynet.server.dispatch import RECOVERY_HINTS, STALE_HINT
+from skynet.server.session import failure_message
 from skynet.types import DisplayGeometry, Frame
 
 DISPLAY = DisplayGeometry(1, 0, 0, 1512, 982, 2.0)
@@ -816,6 +831,193 @@ def test_a_done_that_always_comes_with_another_action_ends_unverified():
     assert "without seeing the result of its last action (it said so 4 times in a row)" in result.error
 
 
+def test_the_same_lines_written_with_done_again_run_once():
+    again = 'click 10 10\ndone "saved"\n'
+    brain, provider, backend = _local([again] * 8, max_turns=8)
+    result = asyncio.run(brain.run("save it"))
+    assert result.status == "unverified" and len(provider.calls) == DONE_TURNS and len(clicks(backend)) == 1
+    assert UNSEEN_DONE in _context(provider, 1)
+    for i in (2, 3):
+        assert not_run_again(["click 10 10"]) in _context(provider, i)
+
+    # It looks, and says so.
+    brain, provider, backend = _local([again, again, 'done "saved"\n'])
+    result = asyncio.run(brain.run("save it"))
+    assert result.status == "done" and len(provider.calls) == 3 and len(clicks(backend)) == 1
+
+    # Once more on purpose: without `done` it runs, also after it was not run with it.
+    for scripts in ([again, "click 10 10\n"], [again, again, "click 10 10\n"]):
+        brain, provider, backend = _local([*scripts, 'done "saved"\n'])
+        result = asyncio.run(brain.run("save it"))
+        assert result.status == "done" and len(clicks(backend)) == 2, scripts
+
+    # Not when a reply between them has no command, nor beside a line that cannot be read.
+    for scripts in ([again, "Hm.\n", again], ['click 10 10\nClick on the button to finish.\ndone "saved"\n'] * 2):
+        brain, provider, backend = _local([*scripts, 'done "saved"\n'])
+        result = asyncio.run(brain.run("save it"))
+        assert result.status == "done" and len(clicks(backend)) == 1, scripts
+
+    # Lines that differ run, all of them, in order.
+    for reply, n in (
+        ('click 10 10\nclick 30 30\ndone "saved"\n', 3),
+        ('click 10 11\ndone "saved"\n', 2),
+        ('say "Again."\nclick 10 10\ndone "saved"\n', 1),
+    ):
+        brain, provider, backend = _local([again, reply, 'done "saved"\n'])
+        result = asyncio.run(brain.run("save it"))
+        assert result.status == "done" and len(clicks(backend)) == n, reply
+
+
+def test_lines_are_remembered_only_until_something_else_is_done():
+    again = 'click 10 10\ndone "saved"\n'
+    # Another action between them, and another task.
+    brain, _, backend = _local([again, "click 30 30\n", again, 'done "saved"\n'])
+    assert asyncio.run(brain.run("save it")).status == "done" and len(clicks(backend)) == 3
+    brain, _, backend = _local([again, 'done "saved"\n'] * 2)
+    for n in (1, 2):
+        assert asyncio.run(brain.run("save it")).status == "done" and len(clicks(backend)) == n
+
+
+def test_lines_that_did_not_all_run_are_not_held_back():
+    both = 'click 10 10\nclick 30 30\ndone "saved"\n'
+    brain, provider, backend = _local([both, both, 'done "saved"\n'])
+    brain.stops_on_refused_line = False  # as behind a client in Background
+    run, sent = brain.executor.execute, []
+
+    async def fails_once(cmd, frame):
+        res = await run(cmd, frame)
+        sent.append(cmd.as_written)
+        return ExecResult(cmd, error="input: post: denied") if sent == ["click 10 10", "click 30 30"] else res
+
+    brain.executor.execute = fails_once
+    assert asyncio.run(brain.run("save it")).status == "done"
+    assert [line for line in sent if line.startswith("click")] == ["click 10 10", "click 30 30"] * 2
+
+
+def test_a_wait_written_again_is_not_waited_for_again():
+    again = 'click 10 10\nwait 20\nsay "Saved."\ndone "saved"\n'
+    brain, _, backend = _local([again, again, 'done "saved"\n'])
+    assert asyncio.run(brain.run("save it")).status == "done" and len(clicks(backend)) == 1
+    ran = [line.split(" ")[0] for line in brain.confirmed if "skipped" not in line]
+    assert ran.count("wait") == 1 and ran.count("say") == 2, brain.confirmed
+
+
+def test_the_user_hears_of_lines_that_were_not_run_when_no_turn_follows():
+    again = 'click 10 10\ndone "saved"\n'
+    brain, _, backend = _local([again, again], max_turns=2)
+    result = asyncio.run(brain.run("save it"))
+    assert (result.status, len(clicks(backend))) == ("unverified", 1) and NOT_RUN_TWICE in failure_message(result)
+    # A reply that was cut off.
+    brain, provider, backend = _local([again, 'click 10 10\ndone "sa'], max_turns=2)
+    stream = provider.stream
+
+    async def cut_the_second(*a, **k):
+        async for chunk in stream(*a, **k):
+            yield chunk
+        provider.timing.cut = "length" if len(provider.calls) == 2 else None
+
+    provider.stream = cut_the_second
+    result = asyncio.run(brain.run("save it"))
+    assert (result.status, len(clicks(backend))) == ("max_turns", 1)
+    assert failure_message(result) == f"Stopped after 2 turns without finishing: {NOT_RUN_TWICE}"
+    # Nothing to say when all ran.
+    brain, _, _ = _local("click 10 10\n", max_turns=2)
+    assert failure_message(asyncio.run(brain.run("t"))) == "Stopped after 2 turns without finishing"
+
+
+def test_a_wanted_repeat_that_was_left_out_does_not_end_silently():
+    """ "Press Next twice": the second click is not run, and the model calls it done."""
+    again, done = 'click 640 700\ndone "Pressed twice."\n', 'done "Pressed twice."\n'
+    brain, _, backend = _local([again, again, done, done])
+    result = asyncio.run(brain.run("press Next twice"))
+    assert (result.status, result.summary, len(clicks(backend))) == ("done", "Pressed twice.", 1)
+    assert result.notice == NOT_RUN_TWICE and not result.error
+    # The next task starts without it.
+    assert asyncio.run(brain.run("and now?")).notice == ""
+
+    # Run after all: nothing was left out.
+    brain, _, backend = _local([again, again, "click 640 700\n", done])
+    result = asyncio.run(brain.run("press Next twice"))
+    assert (result.status, len(clicks(backend)), result.notice) == ("done", 2, "")
+    # Something else runs, and only one of two lines: it still was.
+    both = 'click 10 10\nclick 30 30\ndone "x"\n'
+    for later in ("click 50 50\n", "click 10 10\n"):
+        brain, _, _ = _local([both, both, later, 'done "x"\n'])
+        assert asyncio.run(brain.run("t")).notice == NOT_RUN_TWICE, later
+    # The first of two was, though the second ran after all.
+    other = 'click 30 30\ndone "x"\n'
+    brain, _, _ = _local([again, again, "click 30 30\n", other, other, "click 30 30\n", done], max_turns=9)
+    assert asyncio.run(brain.run("t")).notice == NOT_RUN_TWICE
+    # Any other end says it once, however long ago it was, and however often.
+    for scripts, turns in (([again, again, "wait 1\n"], 3), ([again] * 4, 9)):
+        brain, _, _ = _local(scripts, max_turns=turns)
+        result = asyncio.run(brain.run("press Next twice"))
+        assert result.status in ("max_turns", "unverified") and result.error.count(NOT_RUN_TWICE) == 1
+        assert result.notice == ""
+
+
+def test_a_repeat_left_out_of_a_reply_that_was_cut_off_is_told_when_done():
+    brain, provider, _ = _local(['click 10 10\ndone "saved"\n', 'click 10 10\ndone "sa', 'done "saved"\n'])
+    stream = provider.stream
+
+    async def cut_the_second(*a, **k):
+        async for chunk in stream(*a, **k):
+            yield chunk
+        provider.timing.cut = "length" if len(provider.calls) == 2 else None
+
+    provider.stream = cut_the_second
+    result = asyncio.run(brain.run("save it"))
+    assert (result.status, result.notice) == ("done", NOT_RUN_TWICE)
+
+
+def test_the_same_lines_in_a_reply_that_was_cut_off_do_not_run_again():
+    """Nobody knows whether `done` was to follow."""
+    brain, provider, backend = _local(['click 10 10\ndone "saved"\n', 'click 10 10\ndone "sa', 'done "saved"\n'])
+    stream = provider.stream
+
+    async def cut_the_second(*a, **k):
+        async for chunk in stream(*a, **k):
+            yield chunk
+        provider.timing.cut = "length" if len(provider.calls) == 2 else None
+
+    provider.stream = cut_the_second
+    result = asyncio.run(brain.run("save it"))
+    assert result.status == "done" and len(clicks(backend)) == 1
+    assert not_run_again(["click 10 10"]) in _context(provider, 2)
+
+
+def test_a_number_that_names_another_element_now_is_pressed():
+    """#3 opened a dialog, whose #3 is another button."""
+
+    def table(name, seq):
+        el = dict(n=3, role="AXButton", title=name, x=10, y=10, w=80, h=20)
+        return parse_table(dict(table=name, frame_seq=seq, frame=[1280, 831], elements=[el]))
+
+    for later, presses in (("Open", 1), ("Save", 2)):
+        brain, _, _ = _local(['press #3\ndone "saved"\n'] * 2 + ['done "saved"\n'])
+        brain.elements, sent = ElementStore(), []
+        brain.elements.put(table("Open", 1))
+
+        async def execute(cmd, frame, brain=brain, sent=sent, later=later):
+            if cmd.verb == "el_press":
+                sent.append(cmd.args["element"]["title"])
+                _show(brain, f"after {len(sent)}", [0, 0, 900, 600])
+                brain.elements.put(table(later, brain.ring.seq))
+            return ExecResult(cmd)
+
+        brain.executor.execute = execute
+        assert asyncio.run(brain.run("save it")).status == "done"
+        assert sent == ["Open", "Save"][:presses]
+
+
+def test_a_number_names_another_element_in_another_table():
+    def press(name, x=10):
+        table = {3: {"role": "AXButton", "title": name, "frame": [x, 10, 80, 20]}}
+        return act_key(parse_line("press #3", elements=table))
+
+    assert press("Open") == press("Open", x=90) != press("Save")
+
+
 def test_a_done_the_check_never_accepts_ends_the_run():
     brain, provider, _, _ = _live('done "booked"\n', max_turns=20)
     result = asyncio.run(brain.run("book it"))
@@ -976,11 +1178,151 @@ def test_the_next_turn_waits_for_new_pixels_to_come_to_rest():
     asyncio.run(go())
 
 
+PAGE, SPIN, TEXT = [0, 0, 1000, 600], [1100, 20, 48, 48], [200, 200, 300, 20]
+
+
+def _show(brain, jpeg, rect, **meta):
+    """A frame as a client sends it: the pixels, then what changed ([]: nothing)."""
+    f = Frame(jpeg.encode(), 1280, 831, brain.clock.now(), changed=brain.ring.newest().jpeg != jpeg.encode())
+    brain.ring.push(f)
+    f.meta.update(changed_rect=rect, **meta)
+    brain.ring.told(f)
+    return f
+
+
+def _quiet_for(before, after):
+    """How long `_quiet` waits (ms) after a line, while the client sends these
+    frames: when (ms after the line), the bytes, and what changed."""
+    brain, _, _, _ = _live("click 10 10\n", decider=LocalDecider())
+    ring = brain.ring
+
+    def show(jpeg, rect):
+        _show(brain, jpeg, rect)
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        ring.push(Frame(b"first", 1280, 831, brain.clock.now(), changed=True))
+        ring.told(ring.newest())
+        asked = brain.clock.now()
+        await asyncio.sleep(0.03)
+        for jpeg, rect in before:
+            show(jpeg, rect)
+            await asyncio.sleep(0.03)
+        brain._moving = ring.moving(asked, brain.clock.now())
+        brain._last_dispatch_t = brain.clock.now()
+        start = loop.time()
+        await asyncio.sleep(0.02)
+        for at, jpeg, rect in after:
+            loop.call_at(start + at / 1000, show, jpeg, rect)
+        await asyncio.sleep(0.05)
+        await brain._quiet(None)
+        return 1000 * (loop.time() - start)
+
+    return asyncio.run(go())
+
+
+def test_what_moves_by_itself_does_not_hold_the_next_turn_up():
+    spun = [("a", SPIN), ("b", SPIN), ("c", SPIN)]
+    spins = [(at, f"spin {at}", SPIN) for at in range(150, 1300, 100)]
+    beside = [(50, "typed", TEXT), *spins]
+    assert 310 < _quiet_for(spun, beside) < 700
+    assert _quiet_for([], beside) > 950, "it only began with the line"
+    assert _quiet_for(spun, spins) > 950, "what the line did may lie in it, or still come"
+    video = [(jpeg, PAGE) for jpeg, _ in spun]
+    assert _quiet_for(video, [(50, "typed", TEXT), *[(at, j, PAGE) for at, j, _ in spins]]) > 950
+
+
+def test_a_dialog_inside_a_moving_area_is_waited_for():
+    # A mark that moves about in 200 x 200, and something drawn over it later.
+    spun = [("a", [400, 300, 40, 40]), ("b", [560, 460, 40, 40]), ("c", [400, 300, 40, 40])]
+    dialog = [(50, "typed", TEXT), (200, "d", [560, 460, 40, 40]), (330, "dialog", [410, 320, 180, 150])]
+    assert _quiet_for(spun, dialog) > 610
+    # A panel of 23 % is no spinner, whatever moved in it.
+    panel = [("a", [300, 200, 500, 500]), ("b", [400, 300, 40, 40]), ("c", [400, 300, 40, 40])]
+    assert _quiet_for(panel, dialog) > 610
+
+
+def test_an_area_that_moves_by_itself_is_known_and_bounded():
+    """At most 4 % of 1280 x 831, and a change in it only when it is about as large as those before."""
+
+    def ring(*rects):
+        brain, _, _, _ = _live("click 10 10\n")
+        brain.ring.told(brain.ring.newest())
+        asked = brain.clock.now()
+        time.sleep(0.02)  # longer than a tick of a coarse clock
+        for i, rect in enumerate(rects):
+            _show(brain, f"{i}", rect)
+        return brain, brain.ring.moving(asked, brain.clock.now())
+
+    # Together 200 x 212 (3.99 %), and one line more.
+    assert ring([100, 100, 40, 40], [260, 272, 40, 40], [100, 100, 40, 40])[1]
+    assert not ring([100, 100, 40, 40], [260, 273, 40, 40], [100, 100, 40, 40])[1]
+    assert not ring(SPIN, SPIN)[1], "two changes may be an app that still draws"
+
+    def outside(rect):
+        """The change after a line, beside a mark that moves in 200 x 200, counts."""
+        brain, moving = ring([100, 100, 40, 40], [260, 260, 40, 40], [100, 100, 40, 40])
+        t = brain.clock.now() - 1
+        _show(brain, "typed", TEXT)
+        f = _show(brain, "next", rect)
+        f.t = t + 5
+        return brain.ring.last_outside_t(moving, t) == f.t
+
+    assert not outside([150, 150, 40, 40]) and not outside([150, 150, 56, 56])
+    assert outside([150, 150, 57, 40]) and outside([150, 150, 40, 57]), "wider, or higher"
+    assert outside([91, 150, 40, 40]) and not outside([92, 150, 40, 40])
+
+
+def test_a_moving_area_ends_with_a_new_window_and_soon_after_it_stops():
+    brain, _, _, _ = _live("click 10 10\n")
+    ring = brain.ring
+    ring.told(ring.newest())
+    asked = brain.clock.now()
+    time.sleep(0.02)
+    for jpeg in "abc":
+        last = _show(brain, jpeg, SPIN, windows=1)
+    assert ring.moving(asked, last.t + 0.99)
+    assert not ring.moving(asked, last.t + 1.01), "it stopped"
+    moving = ring.moving(asked, last.t)
+    t = last.t - 1
+    _show(brain, "typed", TEXT, windows=1).t = t + 5
+    f = _show(brain, "spins", SPIN, windows=1)
+    f.t = t + 6
+    assert ring.last_outside_t(moving, t) == t + 5
+    f.meta["windows"] = 2
+    assert ring.last_outside_t(moving, t) == t + 6, "another picture"
+
+
+def test_beside_a_spinner_the_wait_counts_from_the_action():
+    """The frame that shows it can come before the acknowledgement."""
+    brain, _, _, _ = _live("click 10 10\n", decider=LocalDecider())
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        asked = brain.clock.now()
+        for jpeg in "abc":
+            await asyncio.sleep(0.03)
+            _show(brain, jpeg, SPIN, captured=0.5)
+        brain._moving = brain.ring.moving(asked, brain.clock.now())
+        assert brain._moving
+        _show(brain, "typed", TEXT, captured=2.0)
+        await asyncio.sleep(0.2)
+        brain._last_dispatch_t, brain._last_dispatch_client_t = brain.clock.now(), 1.0
+        start = loop.time()
+        for i in range(12):
+            loop.call_later(0.05 + i / 10, _show, brain, f"spin {i}", SPIN)
+        await brain._quiet(None)
+        return 1000 * (loop.time() - start)
+
+    assert 270 < asyncio.run(go()) < 700
+
+
 def test_the_two_brains_tell_the_model_the_same():
     """planner.rs has no Python to share these words with."""
     source = Path(__file__).parents[1] / "clients/brain/server/src/planner.rs"
     rust = re.sub(r"\\\n\s*", "", source.read_text(encoding="utf-8").replace("\r\n", "\n")).replace('\\"', '"')
-    for words in (UNSEEN_DONE, STALE_HINT, *RECOVERY_HINTS.values()):
+    again = not_run_again(["X"]).removeprefix("X")
+    for words in (again, NOT_RUN_TWICE, UNSEEN_DONE, STALE_HINT, *RECOVERY_HINTS.values()):
         assert words in rust, words
 
 
