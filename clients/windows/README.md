@@ -251,7 +251,9 @@ judged. Any other change of a dialog's text gives `stale_target` too, also a
 harmless one such as the file name in a progress line, except for a "Cancel";
 the line can be written again for the new table. Of several alike, as in two
 maximized windows, the one at exactly that place is acted on (`uia::locate`),
-and the window that was compared is the one it is in. Keys and text need no position, only a frame from the last two
+and the window that was compared is the one it is in. The one in the window
+behind may be refused as `stale_target`: the check before it looks at the first
+that fits, which is the one in front. Keys and text need no position, only a frame from the last two
 minutes (or the newest one sent).
 
 Windows takes a low-level hook away when it once answers too late, and tells
@@ -406,7 +408,7 @@ has the dates, builds and results; in short:
   tasks that it finished (2026-12-22). Which features that used
   was not recorded; the task checks above are from earlier builds, on
   Windows 10.
-- The code that is new in 0.3.0 and 0.3.1 has not been run on a real desktop
+- The code that is new since 0.3.0 has not been run on a person's desktop
   with real apps, a real microphone or real providers.
 
 Not confirmed on a person's PC: Drive beyond its consent dialog (SendInput, takeover by
