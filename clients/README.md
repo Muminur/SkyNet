@@ -94,8 +94,8 @@ waiting question does not use up `--seconds`. On a terminal the run's own output
 (`say:` lines and results) is cleaned the same way; a pipe gets it as it is.
 
 While a task runs the client looks at the screen every 250 ms and right after
-each command: 50 ms after it, then every 80 ms until two looks are the same, for
-0.6 s at most (`core/src/looks.rs`). An unchanged picture is sent again only
+each command: 50 ms after it, then every 80 ms until 290 ms after the last change,
+for about 0.6 s at most (`core/src/looks.rs`). An unchanged picture is sent again only
 once a second, and frames are at most 1920 pixels wide. A capture that fails is skipped and tried
 again; the run ends when at least 5 in a row failed over at least 5 s, or at
 once when the screen is no longer shared (Wayland). When the app of `--private`
