@@ -83,8 +83,12 @@ fn a_hung_accessibility_bus_does_not_hang_the_start() {
 }
 
 /// What a stand-in field answers for the caret, the length and its app's
-/// toolkit: the value, or the name of a D-Bus error (without its prefix).
-type Refusals = [Option<&'static str>; 3];
+/// toolkit, and for its role: the value, or the name of a D-Bus error (without
+/// its prefix), or [`WRONG`].
+type Refusals = [Option<&'static str>; 4];
+
+/// A good reply with something else in it than what was asked for.
+const WRONG: &str = "";
 
 /// The text in the field, and each InsertText that came (position, text, length).
 type Field = Arc<Mutex<(String, Vec<(i32, String, i32)>)>>;
@@ -114,12 +118,14 @@ fn app(refuses: Refusals) -> (Connection, Field) {
                     };
                     match refuses[at] {
                         None => block_on(answering.reply(&header, &value)).unwrap(),
+                        Some(WRONG) => block_on(answering.reply(&header, &Variant::from(1.5f64))).unwrap(),
                         Some(no) => {
                             let no = format!("org.freedesktop.DBus.Error.{no}");
                             block_on(answering.reply_error(&header, no.as_str(), &"not here")).unwrap();
                         }
                     }
                 }
+                "GetRole" if refuses[3] == Some(WRONG) => block_on(answering.reply(&header, &"text")).unwrap(),
                 "GetRole" => block_on(answering.reply(&header, &61u32)).unwrap(),
                 "GetRoleName" => block_on(answering.reply(&header, &"text")).unwrap(),
                 "InsertText" => {
@@ -160,26 +166,32 @@ fn a_field_that_lacks_a_caret_takes_text_and_one_whose_caret_failed_does_not() {
             bus: conn.unique_name().unwrap().to_string(),
             path: "/field".into(),
         };
-        let typed = atspi::insert(&mut source, &object, "Łu", &StopFlag::default());
+        let typed = atspi::insert(&mut source, &object, true, "Łu", &StopFlag::default());
         let state = field.lock().unwrap();
         (typed, state.0.clone(), state.1.clone())
     };
     let at = |position: i32| vec![(position, "Łu".to_string(), 3)]; // three bytes
-    assert_eq!(type_into([None, None, None]), (Ok(()), "AŁuda".into(), at(1)));
+    assert_eq!(type_into([None, None, None, None]), (Ok(()), "AŁuda".into(), at(1)));
     for lacks in ["UnknownProperty", "InvalidArgs", "UnknownInterface"] {
         let no = Some(lacks);
-        assert_eq!(type_into([no, no, no]), (Ok(()), "ŁuAda".into(), at(0)), "{lacks}: nothing told");
-        assert_eq!(type_into([no, None, None]), (Ok(()), "AdaŁu".into(), at(3)), "{lacks}: at the end");
+        assert_eq!(type_into([no, no, no, None]), (Ok(()), "ŁuAda".into(), at(0)), "{lacks}: nothing told");
+        assert_eq!(type_into([no, None, None, None]), (Ok(()), "AdaŁu".into(), at(3)), "{lacks}: at the end");
     }
     let failed = Some("Failed");
-    assert_eq!(type_into([None, None, failed]), (Ok(()), "AŁuda".into(), at(1)), "only the toolkit");
-    for refuses in [[failed, None, None], [None, failed, None]] {
+    assert_eq!(type_into([None, None, failed, None]), (Ok(()), "AŁuda".into(), at(1)), "only the toolkit");
+    for refuses in [[failed, None, None, None], [None, failed, None, None]] {
         let (typed, text, calls) = type_into(refuses);
         assert!(typed.as_ref().unwrap_err().contains("Failed"), "{typed:?}");
         assert_eq!((text.as_str(), calls.len()), ("Ada", 0), "nothing went in");
     }
+    // Each of the four says something else than what was asked.
+    for at in 0..4 {
+        let mut refuses = [None; 4];
+        refuses[at] = Some(WRONG);
+        assert_eq!(type_into(refuses), (Err(atspi::UNREADABLE.into()), "Ada".into(), vec![]), "answer {at}");
+    }
     let gone = Some("UnknownObject");
-    assert_eq!(type_into([gone, gone, gone]).0, Err("stale_target".into()), "the brain looks again");
+    assert_eq!(type_into([gone, gone, gone, None]).0, Err("stale_target".into()), "the brain looks again");
     drop(source);
     assert!(block_on(names_it.release_name("org.a11y.Bus")).unwrap());
 }

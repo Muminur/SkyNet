@@ -280,9 +280,10 @@ fn toolkit_name(r: Result<String, String>) -> Result<String, String> {
 }
 
 /// [`optional`] for where a text goes: the default only when the object says
-/// that it lacks it. GTK 4 and Qt then say UnknownProperty, UnknownInterface or
-/// InvalidArgs; so does ATK's bridge (GTK 3, Firefox, Chromium, Java), except
-/// for an object without any text interface, where it says Failed. A caret
+/// that it lacks it. Qt then says UnknownProperty or UnknownInterface, GTK 4
+/// InvalidArgs or UnknownMethod (the latter also for an object that is gone).
+/// ATK's bridge (GTK 3, Firefox, Java) says UnknownProperty, and Failed only for
+/// an object without the Text interface, which `insert` does not ask. A caret
 /// that merely failed to come may be anywhere, so nothing is typed then.
 fn known<T: Default>(r: Result<T, String>) -> Result<T, String> {
     match r {
@@ -332,12 +333,18 @@ pub fn press(src: &mut dyn Source, o: &ObjRef, preferred: &[&str], stop: &StopFl
 
 /// Insert `text` at the caret (the end when there is none, the start of a field
 /// that tells neither the caret nor its length) and read it back:
-/// an error when the field did not take all of it.
-pub fn insert(src: &mut dyn Source, o: &ObjRef, text: &str, stop: &StopFlag) -> Result<(), String> {
+/// an error when the field did not take all of it. `has_text`: the object has
+/// the Text interface ([`Listed`]). One without it is not asked for what it
+/// lacks: ATK's bridge would answer that with a mere Failed.
+pub fn insert(src: &mut dyn Source, o: &ObjRef, has_text: bool, text: &str, stop: &StopFlag) -> Result<(), String> {
     // An app that does not answer now gets nothing: a default in place of its
     // answer could put the text in the wrong place, or garbage after it.
-    let caret = unless_stopped(stop, known(src.caret(o).map(Some)))?;
-    let before = unless_stopped(stop, known(src.text_length(o).map(Some)))?;
+    let (caret, before) = if has_text {
+        let caret = unless_stopped(stop, known(src.caret(o).map(Some)))?;
+        (caret, unless_stopped(stop, known(src.text_length(o).map(Some)))?)
+    } else {
+        (None, None)
+    };
     let position = caret.filter(|c| *c >= 0).or(before).unwrap_or(0);
     let units = TextUnits::of(&unless_stopped(stop, toolkit_name(src.toolkit(o)))?);
     // The field may have become a password field since the tree was read:
@@ -351,7 +358,8 @@ pub fn insert(src: &mut dyn Source, o: &ObjRef, text: &str, stop: &StopFlag) -> 
         return Err(SECURE_FIELD_ELEMENT.into());
     }
     let taken = src.insert_text(o, position, text, units.length(text)).map_err(|why| {
-        // (The brain knows this one, and tries another way.)
+        // (The Rust brain knows this one, and tries another way; for the Python
+        // brain it ends the task.)
         if why.starts_with(LACKS) { "bad_command: element takes no text".into() } else { act_error(why) }
     });
     if !taken? {
@@ -429,6 +437,8 @@ pub struct Listed {
     pub label: Option<String>,
     pub rect: [i64; 4],
     pub enabled: bool,
+    /// It has the Text interface, so a caret and a length.
+    pub has_text: bool,
     pub obj: ObjRef,
 }
 
@@ -606,6 +616,7 @@ impl Walk<'_> {
             label: some(&a.description),
             rect,
             enabled,
+            has_text: info.has("Text"),
             obj: obj.clone(),
         });
         // The windows of the application that the walk does not come to.
@@ -800,6 +811,10 @@ pub mod tests {
         pub stop_at: Option<(usize, StopFlag)>,
         /// The answer to that call cannot be read.
         pub garbled_at: Option<usize>,
+        /// Nor those from that call on.
+        pub garbled_from: Option<usize>,
+        /// InsertText fails with this.
+        pub takes_no_text: Option<String>,
     }
 
     pub fn obj(bus: &str, path: &str) -> ObjRef {
@@ -828,7 +843,7 @@ pub mod tests {
             let hung = self.hung.contains(o);
             let took = if hung { Duration::from_secs(1) } else { self.slow };
             self.clock.set(self.clock.get() + took);
-            if self.garbled_at == Some(self.calls) {
+            if self.garbled_at == Some(self.calls) || self.garbled_from.is_some_and(|from| self.calls >= from) {
                 return Err(UNREADABLE.into());
             }
             if hung { Err(NO_ANSWER.into()) } else { Ok(()) }
@@ -1053,6 +1068,9 @@ pub mod tests {
         }
         fn insert_text(&mut self, o: &ObjRef, at: i32, text: &str, length: i32) -> Result<bool, String> {
             self.call(o)?;
+            if let Some(why) = &self.takes_no_text {
+                return Err(why.clone());
+            }
             assert_eq!(length as usize, text.len());
             let field = self.nodes.get_mut(o).unwrap().2.as_mut().unwrap();
             assert_eq!(at as usize, field.chars().count(), "at the end: there is no caret");
@@ -1288,7 +1306,7 @@ pub mod tests {
             let mut bus = FakeBus::fixture();
             let stop = StopFlag::default();
             bus.stop_at = Some((at, stop.clone()));
-            let inserted = insert(&mut bus, &name, "Łucja", &stop);
+            let inserted = insert(&mut bus, &name, true, "Łucja", &stop);
             if at <= 5 {
                 assert_eq!(inserted, Err(STOPPED_BY_USER.into()), "stopped during call {at}");
                 assert_eq!((bus.acted.len(), bus.calls), (0, at), "and nothing more is asked");
@@ -1306,21 +1324,55 @@ pub mod tests {
         for at in 1..=5 {
             let mut bus = FakeBus::fixture();
             bus.garbled_at = Some(at);
-            let inserted = insert(&mut bus, &obj(":1.5", "/name"), "x", &StopFlag::default());
+            let inserted = insert(&mut bus, &obj(":1.5", "/name"), true, "x", &StopFlag::default());
             assert_eq!(inserted, Err(UNREADABLE.into()), "call {at}");
             assert!(bus.acted.is_empty(), "call {at}");
         }
         assert_eq!(act_error(UNREADABLE.into()), MAYBE_ACTED, "the action itself may have happened");
     }
 
+    /// The text is in: what cannot be read then is asked for again, and only
+    /// when no answer ever can be is it left open whether it is.
+    #[test]
+    fn an_unreadable_answer_after_the_text_went_in_is_asked_for_again() {
+        let name = obj(":1.5", "/name");
+        let type_x = |change: &dyn Fn(&mut FakeBus)| {
+            let mut bus = FakeBus::fixture();
+            change(&mut bus);
+            let typed = insert(&mut bus, &name, true, "x", &StopFlag::default());
+            assert_eq!(bus.acted.len(), 1, "it goes in once");
+            (typed, bus.calls)
+        };
+        // Five questions, the text itself, then its place and the length.
+        assert_eq!(type_x(&|_| ()), (Ok(()), 8));
+        assert_eq!(type_x(&|b| b.garbled_at = Some(7)), (Ok(()), 8), "the length proves it");
+        assert_eq!(type_x(&|b| b.garbled_at = Some(8)), (Ok(()), 10), "asked for once more");
+        let (typed, calls) = type_x(&|b| b.garbled_from = Some(7));
+        assert_eq!((typed, calls), (Err(MAYBE_ACTED.into()), 6 + 2 * READ_BACK.0 as usize));
+    }
+
+    #[test]
+    fn an_app_that_has_no_way_to_insert_text_says_so_to_the_brain() {
+        for (why, said) in [
+            (format!("{LACKS}org.freedesktop.DBus.Error.UnknownMethod: x"), "bad_command: element takes no text"),
+            ("at-spi: org.freedesktop.DBus.Error.Failed: x".into(), MAYBE_ACTED),
+            (GONE.into(), GONE),
+        ] {
+            let mut bus = FakeBus::fixture();
+            bus.takes_no_text = Some(why);
+            let typed = insert(&mut bus, &obj(":1.5", "/name"), true, "x", &StopFlag::default());
+            assert_eq!(typed, Err(said.into()));
+        }
+    }
+
     #[test]
     fn nothing_is_typed_into_a_password_field_or_an_app_that_hangs() {
         let mut bus = FakeBus::fixture();
         let stop = StopFlag::default();
-        let e = insert(&mut bus, &obj(":1.5", "/pw"), "x", &stop).unwrap_err();
+        let e = insert(&mut bus, &obj(":1.5", "/pw"), true, "x", &stop).unwrap_err();
         assert_eq!(e, SECURE_FIELD_ELEMENT);
         bus.hung = vec![obj(":1.5", "/name")];
-        let e = insert(&mut bus, &obj(":1.5", "/name"), "x", &stop).unwrap_err();
+        let e = insert(&mut bus, &obj(":1.5", "/name"), true, "x", &stop).unwrap_err();
         assert_eq!(e, NO_ANSWER, "not one that may have acted");
         assert!(bus.acted.is_empty());
     }
