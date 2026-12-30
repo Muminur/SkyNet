@@ -29,10 +29,10 @@ before you attach it. A "no" is as useful as a "yes".
 |---|---|---|
 | **Esc twice.** Background, app Notepad. Ask: "Type the word hello 200 times in one line, with spaces". If SkyNet asks first, choose Allow. While it types, press Esc twice quickly. | Text was appearing, and it stops within about a second. No more text appears. SkyNet's window says that it stopped. | |
 | **Talk.** Hold Ctrl+Space, say "open the Start menu and find Notepad", let go. Do it again after that. | Your words appear, then a plan. The first time after the start takes longer, because the speech model loads. | |
-| **Typing by number**. Background, app Notepad, with another window in front. Ask: "Write hello in the text field". | The text is in Notepad. The other window stays in front, and the mouse pointer does not move. If Notepad jumps to the front, write that down. | |
+| **Typing by number.** Background, app Notepad, with another window in front. Ask: "Write hello in the text field". | The text is in Notepad. The other window stays in front, and the mouse pointer does not move. If Notepad jumps to the front, write that down. | |
 | **A button by number.** Background, app Calculator, with another window in front. Ask: "Work out 7 plus 8 with the buttons". If you can, do the same with a page in Edge and with another app of yours. | Calculator shows 15. In our tests Edge and one other kind of app came to the front when a button was pressed this way. Write down for each app whether it came to the front or stayed behind. | |
-| **The same typing in an older app**. Any app with plain grey dialogs and text boxes (many tools for printers, tax or accounts look like that). | The same. | |
-| **Task Manager**. Drive. Open Task Manager and put it in front. Esc twice may not work while it is there: to stop, click another window first. Ask: "Click on Performance in Task Manager". | If Task Manager runs as administrator (it usually does when your account is one), SkyNet clicks nothing and says that Windows does not allow it. | |
+| **The same typing in an older app.** Any app with plain grey dialogs and text boxes (many tools for printers, tax or accounts look like that). | The same. | |
+| **Task Manager.** Drive. Open Task Manager and put it in front. Esc twice may not work while it is there: to stop, click another window first. Ask: "Click on Performance in Task Manager". | If Task Manager runs as administrator (it usually does when your account is one), SkyNet clicks nothing and says that Windows does not allow it. | |
 | **The question before a risky step.** Background, app Notepad with some text. Ask: "Delete all the text". Do nothing and let the time run out. | SkyNet asks in a small window with a countdown. When the time is over nothing has been deleted. | |
 
 ## Windows, with one of your apps (about 10 minutes each)
@@ -59,8 +59,8 @@ Settings > Models, never into this file.
 | **A stop in Live.** Live on, Background, app Notepad. Ask for a long text and press Esc twice while it writes. | It stops, and does nothing more until you speak or type again. | |
 | **A new Gemini key that starts with `AQ.`** Settings > Models > Gemini, paste it, choose **Test key**. | "Tested". | |
 | **Groq.** Save a Groq key, choose Groq in Settings > Models, stay in Dry-run, ask for something on the screen. | A plan that fits what is on the screen. | |
-| **Mistral**. Save a Mistral key. In Settings > Models choose **Custom** as the planner and type `mistral:mistral-small-latest`. Ask the same. | A plan. Write down how good it was: Mistral is offered in the first setup only after this check. | |
-| **Another program uses SkyNet (MCP)**. Set up Claude Code as [the README says](../README.md#-use-any-model) under "Use it from other agents (MCP)". Choose Notepad in SkyNet, Background. Tell Claude Code: "With SkyNet, list what is in the app, then write hello into it and wait until it is done". Then ask it for something risky, such as deleting the text. | It lists Notepad's fields and writes the text. For the risky step the question appears in SkyNet, only you can answer it, and Claude Code says that it is waiting for you. | |
+| **Mistral.** Save a Mistral key. In Settings > Models choose **Custom** as the planner and type `mistral:mistral-small-latest`. Ask the same. | A plan. Write down how good it was: Mistral is offered in the first setup only after this check. | |
+| **Another program uses SkyNet (MCP).** Set up Claude Code as [the README says](../README.md#-use-any-model) under "Use it from other agents (MCP)". Choose Notepad in SkyNet, Background. Tell Claude Code: "With SkyNet, list what is in the app, then write hello into it and wait until it is done". Then ask it for something risky, such as deleting the text. | It lists Notepad's fields and writes the text. For the risky step the question appears in SkyNet, only you can answer it, and Claude Code says that it is waiting for you. | |
 
 ## A Mac (about 30 minutes)
 
