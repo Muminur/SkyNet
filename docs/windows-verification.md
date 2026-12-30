@@ -56,7 +56,7 @@ person's apps, accounts, microphone and hand on the mouse.
 
 The first two checks ran no request.
 
-The code that is new since 0.3.0 has not been run on a person's desktop
+The code that is new since 0.2.0 has not been run on a person's desktop
 with real apps, a real microphone or real providers. Only the automated tests
 and the release workflow have run it, and for 0.3.0 and 0.4.0 also the replay
 benchmark in `BENCHMARKS.md`. It was not run when 0.3.1 came out: 0.3.1 was
