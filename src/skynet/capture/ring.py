@@ -22,9 +22,6 @@ MOVING_CHANGES = 3
 MOVING_LATELY_S = 1.0
 MOVING_SHARE = 0.04
 MOVING_MARGIN = 8  # pixels a change may reach past the area
-# The heartbeat that says that the screen is at rest comes this soon after the
-# frame with the change; a usual one a second after it.
-REST_WITHIN_S = 0.5
 
 
 @dataclass(frozen=True)
@@ -173,31 +170,6 @@ class FrameRing:
         counted as a screen change or not."""
         with self._lock:
             return next((f.t for f in reversed(self._frames) if f.changed or f.seq in self._differ), None)
-
-    def rest_after(self, t: float, client_t: float | None = None) -> bool:
-        """The screen changed after a line and has come to rest: the newest
-        frame is one of which the client says that it shows the same picture (a
-        heartbeat, `changed_rect: []`)."""
-        with self._lock:
-            if not self._frames or self._frames[-1].meta.get("changed_rect") != []:
-                return False
-            return any(f.changed and shows_after(f, t, client_t) for f in self._frames)
-
-    def elements_seq(self, seq: int) -> int:
-        """The seq of the frame whose elements are those of the picture in frame
-        `seq`: the one before it when `seq` only says, with the same bytes, that
-        the screen is at rest since. Any other frame, a usual heartbeat too,
-        needs elements of its own: they may have changed since."""
-        with self._lock:
-            frames = list(self._frames)
-            differ = set(self._differ)
-        for change, rest in zip(frames, frames[1:]):
-            if rest.seq == seq:
-                a, b = change.meta.get("captured"), rest.meta.get("captured")
-                after = rest.t - change.t if a is None or b is None else b - a
-                same = rest.meta.get("changed_rect") == [] and seq not in differ
-                return change.seq if same and change.changed and after < REST_WITHIN_S else seq
-        return seq
 
     def moving(self, since: float, now: float) -> Moving | None:
         """The part of the picture that has been moving by itself since

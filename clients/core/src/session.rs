@@ -692,7 +692,7 @@ impl<T: Transport> Client<T> {
         // The focus is read while the picture is taken.
         self.state.requested();
         self.look(true);
-        let sent = self.capture(false)?;
+        let sent = self.capture()?;
         self.tell_request_state()?;
         Ok(sent)
     }
@@ -809,21 +809,13 @@ impl<T: Transport> Client<T> {
     /// A stop that ends the read of the elements is no failure: the frame went
     /// out, and the stop itself is handled next (`cancel`, `poll_user`).
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        self.capture_after(false)
-    }
-
-    /// `capture_once`, `rests` when the looks before it say that the screen is
-    /// at rest after a command (`Looks::tells_rest`): the same picture again is
-    /// then sent as a heartbeat at once, and the brain, which waits for the
-    /// screen to come to rest, goes on.
-    pub fn capture_after(&mut self, rests: bool) -> Result<bool, String> {
-        match self.capture(rests) {
+        match self.capture() {
             Err(why) if why == safety::STOPPED_BY_USER => Ok(true),
             sent => sent,
         }
     }
 
-    fn capture(&mut self, rests: bool) -> Result<bool, String> {
+    fn capture(&mut self) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
@@ -894,12 +886,7 @@ impl<T: Transport> Client<T> {
                 match self.gate.feed_at(grid, frame.width, frame.height, called, &blind) {
                     Some(rect) => Some(rect.to_vec()),
                     // A heartbeat: the same picture, nothing to check again.
-                    // (Nobody can say that of a picture with parts missing.)
-                    None if rests && blind.is_empty()
-                        || self.last_sent.is_none_or(|t| captured - t >= self.cfg.heartbeat_s) =>
-                    {
-                        Some(Vec::new())
-                    }
+                    None if self.last_sent.is_none_or(|t| captured - t >= self.cfg.heartbeat_s) => Some(Vec::new()),
                     None => {
                         self.look = Look::Same;
                         return Ok(false);

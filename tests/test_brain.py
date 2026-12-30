@@ -1,5 +1,6 @@
 import asyncio
 import re
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,13 +18,11 @@ from skynet.brain.loop import (
     TALK_TURNS,
     UNSEEN_DONE,
     act_key,
-    may_open,
     not_run_again,
 )
 from skynet.capture.ring import FrameRing
 from skynet.clock import SessionClock
 from skynet.commands import parse_line
-from skynet.elements import ElementStore, parse_table
 from skynet.decide.fake import FakeDecider
 from skynet.decide.local import LocalDecider
 from skynet.providers.fake import FakeProvider
@@ -1121,12 +1120,11 @@ def _show(brain, jpeg, rect, **meta):
     return f
 
 
-def _quiet_for(before, after, line='type "hello"'):
+def _quiet_for(before, after):
     """How long `_quiet` waits (ms) after a line, while the client sends these
     frames: when (ms after the line), the bytes, and what changed."""
     brain, _, _, _ = _live("click 10 10\n", decider=LocalDecider())
     ring = brain.ring
-    brain._turn_opens = may_open(parse_line(line, width=1280, height=831))
 
     def show(jpeg, rect):
         _show(brain, jpeg, rect)
@@ -1153,15 +1151,6 @@ def _quiet_for(before, after, line='type "hello"'):
     return asyncio.run(go())
 
 
-def test_the_next_turn_starts_when_the_client_says_the_screen_is_at_rest():
-    assert 180 < _quiet_for([], [(50, "page", PAGE), (210, "page", [])]) < 340
-    # With a caret that blinked meanwhile.
-    assert 180 < _quiet_for([], [(50, "page", PAGE), (210, "caret", [])]) < 340
-    # A client that never says so (an older one, or macOS), and a picture that is only the one from before the line.
-    assert 310 < _quiet_for([], [(50, "page", PAGE)]) < 700
-    assert 350 < _quiet_for([], [(50, "caret", []), (100, "caret", [])]) < 700
-
-
 def test_what_moves_by_itself_does_not_hold_the_next_turn_up():
     spun = [("a", SPIN), ("b", SPIN), ("c", SPIN)]
     spins = [(at, f"spin {at}", SPIN) for at in range(150, 1300, 100)]
@@ -1173,35 +1162,6 @@ def test_what_moves_by_itself_does_not_hold_the_next_turn_up():
     assert _quiet_for(video, [(50, "typed", TEXT), *[(at, j, PAGE) for at, j, _ in spins]]) > 950
 
 
-BUTTON = [600, 300, 80, 24]
-
-
-def test_no_rest_ends_the_wait_after_a_line_that_may_open_something():
-    """The button lights up at once, or half the page is there, and the rest comes 250 ms later."""
-    late = [(50, "lit", BUTTON), (210, "lit", []), (300, "page", PAGE)]
-    half = [(50, "half", PAGE), (210, "half", []), (300, "page", PAGE)]
-    for line in ("click 640 310", "press return", "press ctrl+o", 'type "hello\\n"', 'open "Notepad"'):
-        for page in (late, half):
-            assert _quiet_for([], page, line) > 580, line
-    # What was typed is the effect.
-    for line in ('type "hello"', "scroll 10 10 0 300"):
-        assert 180 < _quiet_for([], late[:2], line) < 340, line
-
-
-def test_one_line_that_may_open_something_is_enough_for_the_careful_wait():
-    scripts = ["click 10 10\n", 'type "a"\n', 'click 10 10\ntype "b"\n', 'type "c\\n"\n', 'type "d"\n', 'done "x"\n']
-    brain, _, _ = _local(scripts, max_turns=9)
-    quiet, opens = brain._quiet, []
-
-    async def noted(early):
-        opens.append(brain._turn_opens)
-        await quiet(early)
-
-    brain._quiet = noted
-    assert asyncio.run(brain.run("fill it in")).status == "done"
-    assert opens == [True, False, True, True, False]
-
-
 def test_a_dialog_inside_a_moving_area_is_waited_for():
     # A mark that moves about in 200 x 200, and something drawn over it later.
     spun = [("a", [400, 300, 40, 40]), ("b", [560, 460, 40, 40]), ("c", [400, 300, 40, 40])]
@@ -1210,6 +1170,37 @@ def test_a_dialog_inside_a_moving_area_is_waited_for():
     # A panel of 23 % is no spinner, whatever moved in it.
     panel = [("a", [300, 200, 500, 500]), ("b", [400, 300, 40, 40]), ("c", [400, 300, 40, 40])]
     assert _quiet_for(panel, dialog) > 610
+
+
+def test_an_area_that_moves_by_itself_is_known_and_bounded():
+    """At most 4 % of 1280 x 831, and a change in it only when it is about as large as those before."""
+
+    def ring(*rects):
+        brain, _, _, _ = _live("click 10 10\n")
+        brain.ring.told(brain.ring.newest())
+        asked = brain.clock.now()
+        time.sleep(0.02)  # longer than a tick of a coarse clock
+        for i, rect in enumerate(rects):
+            _show(brain, f"{i}", rect)
+        return brain, brain.ring.moving(asked, brain.clock.now())
+
+    # Together 200 x 212 (3.99 %), and one line more.
+    assert ring([100, 100, 40, 40], [260, 272, 40, 40], [100, 100, 40, 40])[1]
+    assert not ring([100, 100, 40, 40], [260, 273, 40, 40], [100, 100, 40, 40])[1]
+    assert not ring(SPIN, SPIN)[1], "two changes may be an app that still draws"
+
+    def outside(rect):
+        """The change after a line, beside a mark that moves in 200 x 200, counts."""
+        brain, moving = ring([100, 100, 40, 40], [260, 260, 40, 40], [100, 100, 40, 40])
+        t = brain.clock.now() - 1
+        _show(brain, "typed", TEXT)
+        f = _show(brain, "next", rect)
+        f.t = t + 5
+        return brain.ring.last_outside_t(moving, t) == f.t
+
+    assert not outside([150, 150, 40, 40]) and not outside([150, 150, 56, 56])
+    assert outside([150, 150, 57, 40]) and outside([150, 150, 40, 57]), "wider, or higher"
+    assert outside([91, 150, 40, 40]) and not outside([92, 150, 40, 40])
 
 
 def test_beside_a_spinner_the_wait_counts_from_the_action():
@@ -1234,74 +1225,6 @@ def test_beside_a_spinner_the_wait_counts_from_the_action():
         return 1000 * (loop.time() - start)
 
     assert 270 < asyncio.run(go()) < 700
-
-
-def test_a_frame_without_its_details_says_nothing_of_rest():
-    brain, _, _, _ = _live("click 10 10\n")
-    _show(brain, "page", PAGE)
-    assert not brain.ring.rest_after(-1.0)
-    brain.ring.push(Frame(b"page", 1280, 831, brain.clock.now(), changed=False))
-    assert not brain.ring.rest_after(-1.0)
-    f = brain.ring.newest()
-    f.meta["changed_rect"] = []
-    brain.ring.told(f)
-    assert brain.ring.rest_after(-1.0)
-    brain.ring.push(Frame(b"next", 1280, 831, brain.clock.now(), changed=True))
-    assert not brain.ring.rest_after(-1.0)
-
-
-def _elements(value, seq):
-    el = dict(n=1, role="AXTextField", title="Name", value=value, x=10, y=10, w=80, h=20)
-    return parse_table(dict(table=value, frame_seq=seq, frame=[1280, 831], elements=[el]))
-
-
-def test_what_only_says_rest_goes_out_with_the_elements_of_the_change():
-    async def planned(tables, late=None):
-        """The table a turn takes, how long it waits for it, and what step_done is told."""
-        brain, _, _, _ = _live('done "x"\n')
-        brain.task, brain.elements = "look", ElementStore()
-        change, rest = _show(brain, "page", PAGE), _show(brain, "page", [])
-        for value, frame in tables:
-            brain.elements.put(_elements(value, {"before": 0, "change": change.seq, "rest": rest.seq}[frame]))
-        told = await brain._app_state(rest)
-        loop = asyncio.get_running_loop()
-        if late:
-            loop.call_later(0.1, brain.elements.put, _elements(late, rest.seq))
-        start = loop.time()
-        await brain._turn(1)
-        return brain.table.table, loop.time() - start, told
-
-    table, waited, told = asyncio.run(planned([("old", "before"), ("new", "change")]))
-    assert table == "new" and waited < 0.25 and '"new"' in told
-    # The table of the change never came: the older one is not taken for it.
-    table, waited, told = asyncio.run(planned([("old", "before")], late="newest"))
-    assert table == "newest" and waited >= 0.08 and told == ""
-
-
-def test_step_done_is_told_nothing_older_than_the_picture():
-    brain, _, _, _ = _live('done "x"\n')
-    brain.elements = ElementStore()
-    change = _show(brain, "page", PAGE, captured=1.0)
-    brain.elements.put(_elements("a", change.seq))
-    rest = _show(brain, "page", [], captured=1.2)
-    assert '"a"' in asyncio.run(brain._app_state(rest))
-    # A usual heartbeat: the elements may have changed since.
-    usual = _show(brain, "page", [], captured=2.2)
-    assert asyncio.run(brain._app_state(usual)) == ""
-    brain.elements.put(_elements("b", usual.seq))
-    # Only the change lends its elements, not a heartbeat.
-    assert asyncio.run(brain._app_state(_show(brain, "page", [], captured=2.3))) == ""
-    # One letter more, too few pixels to count as a change, and the same again.
-    for captured in (2.4, 2.6):
-        assert asyncio.run(brain._app_state(_show(brain, "page, one letter", [], captured=captured))) == ""
-    # A usual one right after a change.
-    _show(brain, "next", PAGE, captured=3.0)
-    brain.elements.put(_elements("c", brain.ring.seq))
-    assert asyncio.run(brain._app_state(_show(brain, "next", [], captured=4.0))) == ""
-    # One letter more right after a change.
-    _show(brain, "last", PAGE, captured=5.0)
-    brain.elements.put(_elements("d", brain.ring.seq))
-    assert asyncio.run(brain._app_state(_show(brain, "last, one letter", [], captured=5.2))) == ""
 
 
 def test_the_two_brains_tell_the_model_the_same():

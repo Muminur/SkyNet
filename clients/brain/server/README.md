@@ -996,24 +996,15 @@ All offline; every URL is http://127.0.0.1.
   button is held: the client lets go of it when a line fails. Letting go
   (`release`) is waited for like an action. Then the picture has to rest for
   300 ms (longer than the 250 ms between two pictures of the macOS client), or
-  for 400 ms while the early step_done question is out, 1 s at most. Without
-  that question the wait ends sooner when the client says that the screen is at
-  rest: a heartbeat (`changed_rect: []`) behind the frame with the change. The
-  Windows and Linux clients send it 160 ms or a little more after the change
-  (`looks.rs` of the client core); the elements read for that change are used,
-  not waited for again. After a line that may open something (anything but
-  typing that stays in its field, focusing one, and scrolling; one such line in
-  the turn is enough) it does not end the wait, and the 300 ms hold: a button
-  lights up at once, and the page it opens comes later. An older client and the macOS one do not send it so
-  soon: 300 ms.
+  for 400 ms while the early step_done question is out, 1 s at most.
 - What moves by itself (a spinner, a ticker) does not hold the next turn up:
   the area in which every change since the model was asked lies, three or more
   before the first action, the last within a second, at most a twenty-fifth of
   the picture. A change in it that is larger than those seen before is one of
-  its own (a dialog). That counts only once something changed outside that area after the
-  action; the picture outside then rests for 300 ms, counted from the action at
-  the earliest. Until then, what the action did may lie in that area, and the
-  wait is as long as ever.
+  its own (a dialog). That counts only once something changed outside that area
+  after the action; the picture outside then rests for 300 ms, counted from the
+  action at the earliest. Until then, what the action did may lie in that area,
+  and the wait is as long as ever.
 - `done`: the decider judges it (`step_done`); Nemotron, which gets no
   picture, does so from the text alone. `local` cannot, and gives no
   verdict. A `done` alone, on a picture taken after the last action, is then accepted; one written in the same reply as an action

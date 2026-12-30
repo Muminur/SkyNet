@@ -101,7 +101,7 @@ struct Raw {
     /// After every click a caret at once, and the new picture only a moment
     /// later: after the wait for the screen, in the pause before the next turn.
     clicks_late: bool,
-    /// Every click and text changes a spot as large as a button, and then the client says that the screen is at rest.
+    /// Every click and text changes a spot as large as a button, and a heartbeat follows.
     lights_up: bool,
     /// The same for every `press`: a new picture each time, for a press that is refused.
     presses_blink: bool,
@@ -1051,26 +1051,19 @@ fn which_lines_written_again_with_done_run() {
     assert_eq!((sent("click"), sent("wait"), sent("say")), (1, 1, 2));
 }
 
-/// The button lights up at once and the client says that the screen is at rest: a click, also one with
-/// text after it, is given its 300 ms, and typed text is not.
+/// What an action does at once (a button lights up, a letter appears) may not be all: the next model
+/// request comes 300 ms after it at the soonest, also when a heartbeat says that nothing changed since.
 #[test]
-fn a_click_whose_button_lights_up_is_given_its_time() {
-    let took = |lines: &str| {
-        let replies = vec![chat(lines), chat("done \"ok\"\n")];
+fn the_first_change_after_an_action_is_given_its_time() {
+    for line in ["click 200 300\n", "type \"hello\"\n"] {
+        let replies = vec![chat(line), chat("done \"ok\"\n")];
         let (_m, _b, mut raw) =
             start_on(replies, session_data("background", "windows"), |m| brain_with(m, "{}", "local", "0.5"));
         raw.lights_up = true;
         let start = Instant::now();
         assert_eq!(ask(&mut raw, "fill it in")["data"]["state"], "done", "{:?}", raw.seen);
-        start.elapsed()
-    };
-    // The soonest of three: a busy PC can hold up any one of them.
-    let least = |lines: &str| (0..3).map(|_| took(lines)).min().unwrap();
-    let typed = least("type \"hello\"\n");
-    for lines in ["click 200 300\n", "click 200 300\ntype \"hello\"\n", "type \"hello\\n\"\n"] {
-        let t = least(lines);
-        println!("{lines:?}: {t:?}, typed text: {typed:?}");
-        assert!(t > typed + Duration::from_millis(150), "{lines}: {t:?} {typed:?}");
+        // A busy PC only makes it longer.
+        assert!(start.elapsed() >= Duration::from_millis(300), "{line}: {:?}", start.elapsed());
     }
 }
 

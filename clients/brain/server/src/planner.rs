@@ -111,10 +111,7 @@ fn not_run_again(lines: &[String]) -> String {
 /// the early step_done question is out there is time for more: no change for
 /// `QUIET`. `QUIET_MOST` at most (a page that never rests). `QUIET_LEAST` is
 /// longer than the 250 ms between two pictures of a client that sends four a second.
-/// A client that looks more often says itself when the screen is at rest
-/// (`FrameRing::rest_after`), which ends the wait except after a line that may open
-/// something (`may_open`), and what keeps moving by itself is not waited for
-/// (`FrameRing::moving`).
+/// What keeps moving by itself is not waited for (`FrameRing::moving`).
 const QUIET_LEAST: Duration = Duration::from_millis(300);
 const QUIET: Duration = Duration::from_millis(400);
 const QUIET_MOST: Duration = Duration::from_millis(1000);
@@ -543,8 +540,6 @@ pub struct Brain {
     turn_posted: bool,
     /// The part of the picture that was moving by itself before this turn's first action.
     moving: Option<crate::frames::Moving>,
-    /// A line of this turn that was sent may open something (`may_open`).
-    turn_opens: bool,
     /// This turn's action lines, and whether each ran.
     turn_acts: Vec<(String, bool)>,
     /// Those of a turn whose `done` was not taken because nobody had seen what
@@ -777,7 +772,6 @@ impl Brain {
             line_ack_s: 0.0,
             turn_posted: false,
             moving: None,
-            turn_opens: false,
             turn_acts: vec![],
             unseen_acts: vec![],
             held_back: vec![],
@@ -1962,7 +1956,6 @@ impl Brain {
                 (self.last_dispatch_t, self.settled_t) = (Some(s.now()), None);
                 self.last_dispatch_client_t = client_t;
                 self.turn_posted = true;
-                self.turn_opens |= may_open(cmd);
             }
             if shows && error.is_none() {
                 self.last_mutating = Some(cmd.clone());
@@ -1973,7 +1966,7 @@ impl Brain {
             // A drag ends here: what it did is waited for like any action.
             (self.last_dispatch_t, self.settled_t) = (Some(s.now()), None);
             self.last_dispatch_client_t = client_t;
-            (self.turn_posted, self.turn_opens) = (true, true);
+            self.turn_posted = true;
         }
         let mut status = match &error {
             None => "ok".to_string(),
@@ -2412,9 +2405,7 @@ impl Brain {
         if !self.elements_on {
             return Ok(None);
         }
-        // What only says that the screen is at rest has the elements of the frame before it.
-        let seq = self.s.lock().ring.elements_seq(frame.seq);
-        self.s.element_table(&Frame { seq, ..frame.clone() }, self.cancel())
+        self.s.element_table(frame, self.cancel())
     }
 
     /// Start this turn's needs_replan watch (live modes, not Guide).
@@ -2990,13 +2981,13 @@ impl Brain {
 
     /// The decider's step_done probability on the newest frame, or None.
     /// Element names and values for a step_done question, from a table read
-    /// for this picture or later (never waited for) (`_app_state`).
+    /// for this frame or later (never waited for) (`_app_state`).
     fn app_state(&self, frame: &Frame) -> String {
         let st = self.s.lock();
         let state = st
             .elements
             .for_frame(frame.width as i64, frame.height as i64)
-            .filter(|t| t.frame_seq >= st.ring.elements_seq(frame.seq) as i64)
+            .filter(|t| t.frame_seq >= frame.seq as i64)
             .map(|t| t.state_text(40))
             .unwrap_or_default();
         if state.is_empty() {
@@ -3072,8 +3063,7 @@ impl Brain {
 
     /// The model plans from the newest picture: let the app finish drawing
     /// first (`QUIET_LEAST`, `QUIET`). Ends at once when the early step_done
-    /// answer ends the task, and, without that question, when the client says
-    /// that the screen is at rest (never after a line that may open something).
+    /// answer ends the task.
     fn quiet(&mut self) -> Result<(), Cancelled> {
         let step = Duration::from_millis(20);
         let start = Instant::now();
@@ -3088,8 +3078,7 @@ impl Brain {
                 // Beside a spinner: what the action did elsewhere, and not sooner after it than on a still screen.
                 let beside = self.moving.as_ref().and_then(|m| st.ring.last_outside_t(m, acted, client_t));
                 let last = beside.map(|t| t.max(acted)).or_else(|| st.ring.last_differing_t());
-                // (A button lights up at once, and what it opens comes later.)
-                (!self.turn_opens && st.ring.rest_after(acted, client_t)) || last.is_none_or(|t| now - t >= QUIET_LEAST.as_secs_f64())
+                last.is_none_or(|t| now - t >= QUIET_LEAST.as_secs_f64())
             };
             if rests {
                 break;
@@ -3240,7 +3229,7 @@ impl Brain {
                 }
             }
             (self.turn_mutated, self.turn_posted) = (false, false);
-            (self.moving, self.turn_opens, self.differs) = (None, false, false);
+            (self.moving, self.differs) = (None, false);
             self.turn_acts.clear();
             self.held_back.clear();
             self.not_run.clear();
@@ -3655,17 +3644,6 @@ fn acts(cmd: &Command) -> bool {
 /// they are then no second time.
 fn all_that_ran(acts: &[(String, bool)]) -> Vec<String> {
     if acts.iter().all(|(_, ran)| *ran) { acts.iter().map(|(line, _)| line.clone()).collect() } else { vec![] }
-}
-
-/// A line that may open something, so that the first change after it may not be
-/// all that it does (`loop.may_open`): any but typing that stays in its field,
-/// focusing one, and scrolling.
-fn may_open(cmd: &Command) -> bool {
-    let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or_default();
-    match cmd.verb.as_str() {
-        "type" | "el_type" => skynet_gate::rules::has_line_break(text) || crate::gate::leaves_field_at(text).is_some(),
-        verb => !matches!(verb, "scroll" | "el_focus"),
-    }
 }
 
 /// What tells an action line from another (`loop.act_key`): as written, and with
@@ -5054,15 +5032,11 @@ mod tests {
     /// How long `quiet` waits (ms) after a line, while the client sends these
     /// frames: when (ms after the line), the bytes, and what changed.
     fn quiet_for(before: &'static [(u64, &str, &[i64])], after: &'static [(u64, &str, &[i64])]) -> u128 {
-        quiet_after("type \"hello\"", before, after)
-    }
-
-    fn quiet_after(line: &str, before: &'static [(u64, &str, &[i64])], after: &'static [(u64, &str, &[i64])]) -> u128 {
         let (s, _rx) = client_in("background");
         let decider = crate::decider::get_decider("local", &s.cfg).unwrap();
         let mut b = Brain::new(s.clone(), None, decider, Arc::default());
         s.lock().ring.told(1, None);
-        (b.request_t, b.turn_opens) = (s.now(), may_open(&parsed(line)));
+        b.request_t = s.now();
         let send = |s: &Arc<Session>, first: u64, frames: &[(u64, &str, &[i64])]| {
             let start = Instant::now();
             for (i, (at, jpeg, rect)) in frames.iter().enumerate() {
@@ -5110,46 +5084,8 @@ mod tests {
         assert_ne!(press("Open", 10), press("Save", 10));
     }
 
-    const PAGE: &[i64] = &[0, 0, 1000, 600];
     const SPIN: &[i64] = &[1100, 20, 48, 48];
     const TEXT: &[i64] = &[200, 200, 300, 20];
-
-    /// The client says that the screen is at rest: the model is asked at once.
-    #[test]
-    fn the_next_turn_starts_when_the_client_says_the_screen_is_at_rest() {
-        let t = quiet_for(&[], &[(50, "page", PAGE), (210, "page", &[])]);
-        assert!((210..340).contains(&t), "{t}");
-        // With a caret that blinked meanwhile.
-        let t = quiet_for(&[], &[(50, "page", PAGE), (210, "caret", &[])]);
-        assert!((210..340).contains(&t), "{t}");
-        // A client that never says so (an older one, or macOS): 300 ms.
-        let t = quiet_for(&[], &[(50, "page", PAGE)]);
-        assert!((350..700).contains(&t), "{t}");
-        // The same picture as before the line is no rest after it.
-        let t = quiet_for(&[], &[(50, "caret", &[]), (100, "caret", &[])]);
-        assert!((350..700).contains(&t), "{t}");
-    }
-
-    const BUTTON: &[i64] = &[600, 300, 80, 24];
-
-    /// The button lights up at once, and the page it opens comes 250 ms later.
-    #[test]
-    fn no_rest_ends_the_wait_after_a_line_that_may_open_something() {
-        const LATE: &[(u64, &str, &[i64])] = &[(50, "lit", BUTTON), (210, "lit", &[]), (300, "page", PAGE)];
-        const HALF: &[(u64, &str, &[i64])] = &[(50, "half", PAGE), (210, "half", &[]), (300, "page", PAGE)];
-        const LIT: &[(u64, &str, &[i64])] = &[(50, "lit", BUTTON), (210, "lit", &[])];
-        for line in ["click 640 310", "press return", "press ctrl+o", "type \"hello\\n\"", "open \"Notepad\""] {
-            for page in [LATE, HALF] {
-                let t = quiet_after(line, &[], page);
-                assert!(t > 580, "{line}: {t}");
-            }
-        }
-        // What was typed is the effect.
-        for line in ["type \"hello\"", "scroll 10 10 0 300"] {
-            let t = quiet_after(line, &[], LIT);
-            assert!((210..340).contains(&t), "{line}: {t}");
-        }
-    }
 
     /// A mark that moves about in 200 x 200, and a dialog drawn over it later.
     #[test]
@@ -5199,50 +5135,6 @@ mod tests {
         let t = start.elapsed().as_millis();
         app.join().unwrap();
         assert!((300..700).contains(&t), "{t}");
-    }
-
-    /// The elements that go out with a frame that only says that the screen is
-    /// at rest: those read for the change. When these never came, the planner
-    /// waits for the ones of that frame, and step_done is told none.
-    #[test]
-    fn what_only_says_rest_goes_out_with_the_elements_of_the_change() {
-        let table = |value: &str, seq: u64| {
-            let el = json!({"n": 1, "role": "field", "title": "Name", "value": value, "x": 10, "y": 10, "w": 80, "h": 20});
-            let data = json!({"table": value, "frame_seq": seq, "frame": [1280, 720], "elements": [el]});
-            skynet_lines::elements::parse_table(data.as_object().unwrap()).unwrap()
-        };
-        for came in [true, false] {
-            let (s, _rx) = client_in("background");
-            let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
-            let mut b = Brain::new(s.clone(), None, decider, Arc::default());
-            b.elements_on = true;
-            s.lock().ring.told(1, None);
-            shows(&s, 2, "page", PAGE);
-            s.lock().elements.put(table("old", 1));
-            if came {
-                s.lock().elements.put(table("new", 2));
-            }
-            shows(&s, 3, "page", &[]);
-            let rest = s.lock().ring.newest().cloned().unwrap();
-            let told = b.app_state(&rest);
-            assert_eq!(told.contains("\"new\""), came, "{told}");
-            assert_eq!(told.is_empty(), !came, "{told}");
-            let (client, start) = (s.clone(), Instant::now());
-            let read = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                client.lock().elements.put(table("newest", 3));
-                client.notify();
-            });
-            let planned = b.element_table(&rest).unwrap().unwrap().table;
-            let waited = start.elapsed();
-            read.join().unwrap();
-            assert_eq!(planned, if came { "new" } else { "newest" });
-            assert_eq!(waited >= Duration::from_millis(90), !came, "{waited:?}");
-            // A usual heartbeat: the elements may have changed since the last one.
-            shows(&s, 4, "page", &[]);
-            let usual = s.lock().ring.newest().cloned().unwrap();
-            assert_eq!(b.app_state(&usual), "");
-        }
     }
 
     const SPUN: &[(u64, &str, &[i64])] = &[(20, "a", SPIN), (60, "b", SPIN), (100, "c", SPIN)];

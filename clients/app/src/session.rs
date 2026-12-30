@@ -1399,8 +1399,7 @@ fn session<T: Transport>(
         // person have already sent.
         if (busy || live.on()) && now >= looks.due() && !(looks.extra(now) && (told || more)) {
             let from = c.log_mark();
-            // (Live sends its model frames at a pace of its own: it is told nothing.)
-            let looked = c.capture_after(busy && !live.on() && looks.tells_rest(now));
+            let looked = c.capture_once();
             let for_file = |l: &&String| l.starts_with(ELEMENTS_NOT_READ) || l.starts_with(CAPTURE_NOTE);
             for line in c.log_since(from).iter().filter(for_file) {
                 crate::applog::line(line);
@@ -5452,80 +5451,6 @@ mod tests {
         println!("from a command's result to the next frame: {waits:?}");
         // The soonest: a busy PC can hold up any one of them.
         assert!(waits.iter().min().unwrap() < &Duration::from_millis(180), "{waits:?}");
-    }
-
-    /// A screen that each click changes, and that can be compared.
-    struct Page(fakes::FakeCapture, Arc<AtomicU64>);
-    impl skynet_client_core::backend::Capture for Page {
-        fn displays(&self) -> Vec<skynet_client_core::protocol::DisplayInfo> {
-            self.0.displays()
-        }
-        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
-            self.0.display_bounds(display)
-        }
-        fn windows(&self) -> Vec<skynet_client_core::privacy::WindowInfo> {
-            self.0.windows()
-        }
-        fn grab(
-            &mut self,
-            display: u32,
-            plan: &skynet_client_core::privacy::CapturePlan,
-        ) -> Result<skynet_client_core::backend::Frame, String> {
-            use skynet_client_core::frame_gate::{COLS, ROWS};
-            let mut frame = self.0.grab(display, plan)?;
-            frame.grid = Some(vec![40 * self.1.load(Ordering::SeqCst) as u8; COLS * ROWS]);
-            Ok(frame)
-        }
-    }
-
-    /// The brain is told that the screen is at rest soon after a command, not a
-    /// second later, and nothing of the kind while nothing was done or Live is on.
-    #[test]
-    fn the_brain_hears_that_the_screen_is_at_rest() {
-        let (transport, mut brain) = mem_pair();
-        let (mut transport, page) = (Some(transport), Arc::new(AtomicU64::new(0)));
-        let (shown, (seen, notify)) = (page.clone(), seeing());
-        let (tx, rx) = channel();
-        let session = std::thread::spawn(move || {
-            run(rx, notify, Pill::default(), move |_t| {
-                let transport = transport.take().ok_or("one connection in this test")?;
-                let mut backends = fakes::backends(None).0;
-                backends.capture = Box::new(Page(fakes::FakeCapture::new(), shown.clone()));
-                Ok(Parts { transport, backends, monitor: None, binding: None, overlay: None, clipboard: None })
-            })
-        });
-        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
-        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
-        tx.send(Cmd::Connect(target())).unwrap();
-        recv(&mut brain, "session.create");
-        tx.send(Cmd::Ask("click around".into())).unwrap();
-        recv(&mut brain, "input.text.append");
-        // From the frame that shows a click to the heartbeat after it.
-        let rest_after = |brain: &mut MemTransport, i: u64| {
-            page.fetch_add(1, Ordering::SeqCst);
-            let batch = json!({"cmds": [{"cmd_id": format!("c_{i}"), "line": "click 10 20", "frame_seq": 1}]});
-            brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 10 + i, &batch)).unwrap();
-            while recv(brain, ev::FRAME_META)["data"]["changed_rect"] == json!([]) {}
-            let changed = Instant::now();
-            assert_eq!(recv(brain, ev::FRAME_META)["data"]["changed_rect"], json!([]));
-            changed.elapsed()
-        };
-        let told_after: Vec<Duration> = (0..4).map(|i| rest_after(&mut brain, i)).collect();
-        // The soonest: a busy PC can hold up any one of them.
-        let least = *told_after.iter().min().unwrap();
-        assert!((Duration::from_millis(120)..Duration::from_millis(600)).contains(&least), "{told_after:?}");
-        // Then nothing until the usual heartbeat.
-        let quiet = Instant::now();
-        recv(&mut brain, ev::FRAME_META);
-        assert!(quiet.elapsed() > Duration::from_millis(700), "{:?}", quiet.elapsed());
-        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
-        recv(&mut brain, "live.start");
-        live_state(&mut brain, json!({"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000}));
-        assert!(told(&seen, &Event::Live { on: true, error: None }));
-        let live = rest_after(&mut brain, 9);
-        assert!(live > Duration::from_millis(700), "{live:?}");
-        tx.send(Cmd::Quit).unwrap();
-        session.join().unwrap();
     }
 
     /// Words that were cut off while a task ran, then a talk without a sound:

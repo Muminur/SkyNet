@@ -142,16 +142,6 @@ def acts(cmd: Command) -> bool:
     return cmd.verb in MUTATING or cmd.verb in ("move", "release")
 
 
-def may_open(cmd: Command) -> bool:
-    """A line that may open something, so that the first change after it may not
-    be all that it does: any but typing that stays in its field, focusing one,
-    and scrolling."""
-    if cmd.verb in ("type", "el_type"):
-        text = cmd.args["text"]
-        return leaves_field_at(text) >= 0 or bool(LINE_BREAKS & set(text))
-    return cmd.verb not in ("scroll", "el_focus")
-
-
 def act_key(cmd: Command) -> str:
     """What tells an action line from another: as written, and with `#N` which
     element that is, since each turn numbers them anew."""
@@ -165,10 +155,7 @@ def act_key(cmd: Command) -> str:
 # QUIET_LEAST, QUIET, QUIET_MOST): no new pixels for QUIET_LEAST_S; while the
 # early step_done question is out, no change for QUIET_S; QUIET_MOST_S at most.
 # Longer than the 250 ms between two pictures of a client that sends four a second.
-# A client that looks more often says itself when the screen is at rest
-# (FrameRing.rest_after), which ends the wait except after a line that may open
-# something (may_open), and what keeps moving by itself is not waited for
-# (FrameRing.moving).
+# What keeps moving by itself is not waited for (FrameRing.moving).
 QUIET_LEAST_S = 0.3
 QUIET_S = 0.4
 QUIET_MOST_S = 1.0
@@ -583,8 +570,6 @@ class Brain:
         self._turn_actions: list[str] = []
         # The part of the picture that was moving by itself before this turn's first action.
         self._moving: Moving | None = None
-        # A line of this turn that was sent may open something (may_open).
-        self._turn_opens = False
         # This turn's action lines, and whether each ran.
         self._turn_acts: list[tuple[str, bool]] = []
         # Those of a turn whose `done` was not taken because nobody had seen
@@ -1524,7 +1509,6 @@ class Brain:
                 self._last_dispatch_t, self._settled_t = timing.dispatched_t, None
                 self._last_dispatch_client_t = res.posted_client_t
                 self._turn_posted = True
-                self._turn_opens = self._turn_opens or may_open(cmd)
             if cmd.verb != "copy" and res.error is None:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
@@ -1533,7 +1517,7 @@ class Brain:
             # A drag ends here: what it did is waited for like any action.
             self._last_dispatch_t, self._settled_t = timing.dispatched_t, None
             self._last_dispatch_client_t = res.posted_client_t
-            self._turn_posted = self._turn_opens = True
+            self._turn_posted = True
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1723,9 +1707,7 @@ class Brain:
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
-        # What only says that the screen is at rest has the elements of the frame before it.
-        seq = getattr(self.ring, "elements_seq", int)(frame.seq)
-        self.table = await self.elements.wait_for(seq, frame.width, frame.height) if self.elements else None
+        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
@@ -2319,27 +2301,22 @@ class Brain:
     async def _quiet(self, early: asyncio.Task | None) -> None:
         """The model plans from the newest picture: let the app finish drawing
         first (QUIET_LEAST_S and the lines below it). `early`: the step_done
-        question on its way, if one is. Without it, it ends at once when the
-        client says that the screen is at rest (never after a line that may
-        open something)."""
+        question on its way, if one is."""
         start = since = time.monotonic()
         changes = getattr(self.ring, "changes", None)
         last_t = getattr(self.ring, "last_differing_t", lambda: None)
         acted = self.clock.now() if self._last_dispatch_t is None else self._last_dispatch_t
         client_t = self._last_dispatch_client_t
-        rest_after = getattr(self.ring, "rest_after", lambda *_: False)
         while not self._says_done(early) and not self._stopping():
             now, last = time.monotonic(), last_t()
             if early is not None and not early.done():
                 rests = now - since >= QUIET_S
             else:
-                # (A button lights up at once, and what it opens comes later.)
-                at_rest = not self._turn_opens and rest_after(acted, client_t)
                 # Beside a spinner: what the action did elsewhere, and not
                 # sooner after it than on a still screen.
                 beside = self.ring.last_outside_t(self._moving, acted, client_t) if self._moving else None
                 last = last if beside is None else max(beside, acted)
-                rests = at_rest or last is None or self.clock.now() - last >= QUIET_LEAST_S
+                rests = last is None or self.clock.now() - last >= QUIET_LEAST_S
             if rests or now - start >= QUIET_MOST_S:
                 break
             await asyncio.sleep(0.02)
@@ -2380,9 +2357,7 @@ class Brain:
         # Never wait here (a decision is on the critical path) and never use a
         # table read before this frame: its values could contradict the image.
         table = self.elements.for_frame(frame.width, frame.height)
-        # (What only says that the screen is at rest has those of the frame before it.)
-        seq = getattr(self.ring, "elements_seq", int)(frame.seq)
-        state = table.state_text() if table and table.frame_seq >= seq else ""
+        state = table.state_text() if table and table.frame_seq >= frame.seq else ""
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
     def frontmost_app(self) -> str | None:
@@ -2588,7 +2563,7 @@ class Brain:
                     turn -= 1
                     continue
             self._turn_mutated = self._turn_posted = False
-            self._moving, self._turn_opens, self._turn_acts, self._again = None, False, [], []
+            self._moving, self._turn_acts, self._again = None, [], []
             self._inspected = self._showed = self._refused_turn = False
             self._turn_dropped = self._turn_halted = self._turn_question = False
             self._turn_cut = None

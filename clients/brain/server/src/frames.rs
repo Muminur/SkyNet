@@ -26,10 +26,6 @@ pub struct Frame {
     pub windows: Option<u32>,
 }
 
-/// The heartbeat that says that the screen is at rest comes this soon (seconds)
-/// after the frame with the change; a usual one a second after it.
-const REST_WITHIN_S: f64 = 0.5;
-
 /// How long (seconds) a client that says what changed in its frames is waited
 /// for: its word (`media.frame.meta`) comes right behind the pixels.
 pub const META_WAIT_S: f64 = 0.25;
@@ -202,29 +198,6 @@ impl FrameRing {
         pairs.find(|(a, b)| a.jpeg != b.jpeg).map(|(_, b)| b.t)
     }
 
-    /// The screen changed after a line (`changed_after`) and has come to rest:
-    /// the newest frame is one of which the client says that it shows the same
-    /// picture (a heartbeat; `Looks::tells_rest`).
-    pub fn rest_after(&self, t: f64, client_t: Option<f64>) -> bool {
-        self.newest().is_some_and(|f| f.changed_rect.as_ref().is_some_and(Vec::is_empty))
-            && self.changed_after(t, client_t).is_some()
-    }
-
-    /// The seq of the frame whose elements are those of the picture in frame
-    /// `seq`: the one before it when `seq` only says, with the same bytes, that
-    /// the screen is at rest since. Any other frame, a usual heartbeat too,
-    /// needs elements of its own: they may have changed since.
-    pub fn elements_seq(&self, seq: u64) -> u64 {
-        let pair = self.frames.iter().zip(self.frames.iter().skip(1)).find(|(_, b)| b.seq == seq);
-        let Some((change, rest)) = pair else { return seq };
-        let after = match (change.captured, rest.captured) {
-            (Some(a), Some(b)) => b - a,
-            _ => rest.t - change.t,
-        };
-        let same = rest.changed_rect.as_ref().is_some_and(Vec::is_empty) && change.jpeg == rest.jpeg;
-        if same && change.changed && after < REST_WITHIN_S { change.seq } else { seq }
-    }
-
     /// The part of the picture that has been moving by itself since `since`,
     /// when the model was asked: nobody has done anything since.
     pub fn moving(&self, since: f64, now: f64) -> Option<Moving> {
@@ -353,38 +326,6 @@ pub(crate) mod tests {
             r.told(seq, Some(rect));
         }
         r
-    }
-
-    #[test]
-    fn the_client_says_that_the_screen_is_at_rest_after_a_line() {
-        let page: &[i64] = &[0, 0, 900, 600];
-        let r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
-        assert!(r.rest_after(0.5, None));
-        assert!(!r.rest_after(1.1, None), "the change was there before the line");
-        // A caret in it is no change.
-        assert!(told(&[(1.0, "a", page), (1.2, "caret", &[])]).rest_after(0.5, None));
-        // Nothing changed yet, or it changed again since.
-        assert!(!told(&[(1.0, "caret", &[]), (1.2, "caret", &[])]).rest_after(0.5, None));
-        assert!(!told(&[(1.0, "a", page), (1.2, "a", &[]), (1.3, "b", page)]).rest_after(0.5, None));
-        let mut r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
-        r.push(frame(9, 1.3, b"b", true));
-        assert!(!r.rest_after(0.5, None), "nobody has said yet what the newest one shows");
-        r.push(frame(10, 1.4, b"b", false));
-        assert!(!r.rest_after(0.5, None), "nor of this one");
-    }
-
-    #[test]
-    fn only_the_frame_that_says_rest_borrows_the_elements_of_the_one_before() {
-        let page: &[i64] = &[0, 0, 900, 600];
-        let r = told(&[(1.0, "a", page), (1.2, "a", &[]), (2.2, "a", &[])]);
-        assert_eq!([2, 3, 4, 99].map(|s| r.elements_seq(s)), [2, 2, 4, 99], "a usual heartbeat needs its own");
-        assert_eq!(told(&[(1.0, "a", page), (2.0, "a", &[])]).elements_seq(3), 3, "a usual one right after the change");
-        assert_eq!(told(&[(1.0, "a", page), (1.2, "one letter", &[])]).elements_seq(3), 3, "other pixels, too few to count");
-        assert_eq!(told(&[(1.0, "a", page), (1.2, "a", &[]), (1.4, "a", &[])]).elements_seq(4), 4, "only the change lends them");
-        // When it was captured decides, not when it came.
-        let mut r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
-        (r.get_mut(2).unwrap().captured, r.get_mut(3).unwrap().captured) = (Some(5.0), Some(6.0));
-        assert_eq!(r.elements_seq(3), 3);
     }
 
     #[test]
