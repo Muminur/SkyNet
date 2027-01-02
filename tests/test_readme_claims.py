@@ -92,6 +92,8 @@ GONE = {
     "the Mac merges a file another program changed": "each save replaces it, also when another",
     "the Linux client asks": "It cannot ask you anything",
     "a run lasts until its task ends": "A run stops after 30 seconds unless",
+    "0.4.0 has an update key": "because this version has no update key",
+    "a build with a key asks GitHub when it is told to": "like this one, never contacts GitHub",
     "Clear history deletes the renamed copies": "delete History's by hand",
 }
 
