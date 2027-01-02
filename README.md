@@ -403,7 +403,9 @@ claude mcp add skynet -- "$env:LOCALAPPDATA\Programs\SkyNet\skynet-brain.exe" mc
 
 Codex (`~/.codex/config.toml`) or Cursor (`.cursor/mcp.json`): point `command` at the same `skynet-brain.exe` with `args = ["mcp"]`.
 
-HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `skynet-brain mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` on every request to `/mcp`.
+HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `skynet-brain mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` on every request to `/mcp`. A request from a page in a browser, or one sent to another name than `127.0.0.1` or `localhost`, is refused.
+
+Both ways serve a program that starts with MCP's handshake (the revisions up to 2025-11-25) and one that speaks revision 2026-07-28, which has none. Details: [`clients/brain/server/README.md`](clients/brain/server/README.md).
 
 | Tool | What it does |
 |---|---|

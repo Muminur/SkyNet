@@ -2,10 +2,18 @@
 //! brain's tools for MCP clients, over stdio (one JSON-RPC message per
 //! line) or Streamable HTTP on 127.0.0.1 (stateless, POST /mcp, JSON
 //! replies) behind a bearer token from SKYNET_MCP_TOKEN; a request that
-//! names a web page (`Origin`) is refused.
+//! names a web page (`Origin`) or another computer (`Host`) is refused.
 //!
 //! A program that connects is told how to work with SkyNet (`INSTRUCTIONS`)
 //! and, for each tool, a title and whether it only reads (`tools`).
+//!
+//! Two kinds of client are served by the same server, each message by what it
+//! carries (`era`). One shakes hands first (`initialize`: the revisions up to
+//! 2025-11-25, `PROTOCOL_VERSIONS`). The other is of revision 2026-07-28
+//! (`MODERN`), which has no handshake: each request names its revision in
+//! `params._meta` and is answered by itself, `server/discover` tells what the
+//! server speaks, and over HTTP the headers must say what the body says
+//! (`http_refusal`).
 //!
 //! Each tool is one control request to the running brain (`control.rs`):
 //! the one SKYNET_PORT names, else the one `control::discover` finds (the
@@ -29,9 +37,29 @@ use serde_json::{Map, Value, json};
 use crate::Config;
 use crate::session::{Hub, Session, WAIT_MOST_S};
 
-/// The MCP versions this server speaks, the newest first: a client that asks
-/// for another one is answered with the first.
+/// The MCP revisions with a handshake that this server speaks, the newest
+/// first: a client whose `initialize` asks for another one is answered with
+/// the first.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// The revision without a handshake: a request names it in `params._meta`
+/// (`VERSION_KEY`) and is answered by itself, whatever came before it.
+pub const MODERN: &str = "2026-07-28";
+/// In `_meta` of a request of `MODERN`: its revision, and what its sender can
+/// do. Both must be there.
+const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+/// In `_meta` of an answer of `MODERN`: who gives it.
+const SERVER_KEY: &str = "io.modelcontextprotocol/serverInfo";
+/// MCP's own error codes, new in `MODERN`: the headers of an HTTP request and
+/// its body do not say the same; the revision asked for is not spoken here.
+const HEADER_MISMATCH: i64 = -32020;
+const UNSUPPORTED_VERSION: i64 = -32022;
+/// How long a client of `MODERN` may keep the list of tools and the answer to
+/// `server/discover`, in milliseconds (`ttlMs`): both change only with the
+/// program. Only the one who asked may keep them (`cacheScope`): they are
+/// given for a token.
+const KEEP_MS: u64 = 300_000;
+const KEEP_FOR: &str = "private";
 /// What a program that connects is told of SkyNet (`instructions` in the
 /// answer to `initialize`). The Python brain says the same words
 /// (`mcp/__init__.py`); the parity fixture holds the two equal.
@@ -338,8 +366,90 @@ fn return_observe(data: Value, jpeg: Value) -> Value {
     ], "structuredContent": data, "isError": false})
 }
 
+/// The error of a JSON-RPC answer.
+fn error(code: i64, message: &str) -> Value {
+    json!({"code": code, "message": message})
+}
+
+/// The answer that refuses the request `id` with `error`.
+fn refused(id: Value, error: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": error})
+}
+
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+    refused(id, error(code, message))
+}
+
+/// Every revision this server speaks, the newest first: the one without a
+/// handshake, then those with one.
+pub fn supported_versions() -> Vec<&'static str> {
+    std::iter::once(MODERN).chain(PROTOCOL_VERSIONS.iter().copied()).collect()
+}
+
+/// `requested` is not spoken here: the error that names what is (MCP
+/// `UnsupportedProtocolVersionError`), so that the client can ask again.
+fn unsupported(requested: &str) -> Value {
+    json!({"code": UNSUPPORTED_VERSION, "message": "Unsupported protocol version",
+           "data": {"supported": supported_versions(), "requested": requested}})
+}
+
+fn server_info() -> Value {
+    json!({"name": "skynet", "version": env!("CARGO_PKG_VERSION")})
+}
+
+/// How a request is to be read and answered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Era {
+    /// As the revisions with a handshake have it (`PROTOCOL_VERSIONS`).
+    Handshake,
+    /// As `MODERN` has it: by itself, and every result says that it is whole.
+    Modern,
+}
+
+/// The revision a request is of, by what it carries, or the error it is
+/// answered with. A request says that it is of `MODERN` in its `_meta`. One
+/// that names no revision there, or one of the older ones (to which the key
+/// means nothing), is read as before.
+fn era(method: &str, params: &Map<String, Value>) -> Result<Era, Value> {
+    // A handshake is one whatever else it carries: `MODERN` has no such method.
+    if method == "initialize" {
+        return Ok(Era::Handshake);
+    }
+    let meta = params.get("_meta").and_then(Value::as_object);
+    let Some(named) = meta.and_then(|m| m.get(VERSION_KEY)) else {
+        // Only `MODERN` has this method, and there every request names its revision.
+        let discover = method == "server/discover";
+        return if discover { Err(error(-32602, &format!("Invalid params: params._meta needs {VERSION_KEY}"))) } else { Ok(Era::Handshake) };
+    };
+    let Some(version) = named.as_str() else {
+        return Err(error(-32602, &format!("Invalid params: {VERSION_KEY} must be a string")));
+    };
+    if version == MODERN {
+        // What the sender can do: none of it is needed here, but a request without it is not whole.
+        let able = meta.and_then(|m| m.get(CAPABILITIES_KEY)).is_some_and(Value::is_object);
+        return if able { Ok(Era::Modern) } else { Err(error(-32602, &format!("Invalid params: params._meta needs {CAPABILITIES_KEY}"))) };
+    }
+    if PROTOCOL_VERSIONS.contains(&version) { Ok(Era::Handshake) } else { Err(unsupported(version)) }
+}
+
+/// A result in the shape of its revision. `MODERN` wants every result to say
+/// whether it is whole (`resultType`; nothing here asks the caller for more),
+/// and asks the server to say who it is.
+fn dressed(era: Era, mut result: Value) -> Value {
+    if let (Era::Modern, Some(r)) = (era, result.as_object_mut()) {
+        r.insert("resultType".into(), json!("complete"));
+        r.insert("_meta".into(), json!({SERVER_KEY: server_info()}));
+    }
+    result
+}
+
+/// The answer to a tool call that was not made, in the shape of its revision.
+fn not_made(msg: &Value, why: &str) -> Value {
+    let params = msg["params"].as_object().cloned().unwrap_or_default();
+    match era(msg["method"].as_str().unwrap_or_default(), &params) {
+        Ok(era) => json!({"jsonrpc": "2.0", "id": msg["id"], "result": dressed(era, tool_error(why))}),
+        Err(error) => refused(msg["id"].clone(), error),
+    }
 }
 
 /// One JSON-RPC message; None for a notification (no reply).
@@ -351,26 +461,39 @@ pub fn handle(bridge: &Bridge, msg: &Value) -> Option<Value> {
         return None; // a notification, or a response to us: nothing to say
     };
     let params = obj.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
-    let result = match method {
-        "initialize" => {
+    let era = match era(method, &params) {
+        Ok(era) => era,
+        Err(error) => return Some(refused(id, error)),
+    };
+    let capabilities = json!({"tools": {"listChanged": false}});
+    let result = match (era, method) {
+        (Era::Handshake, "initialize") => {
             let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
             let version = if PROTOCOL_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSIONS[0] };
-            json!({"protocolVersion": version, "capabilities": {"tools": {"listChanged": false}},
-                   "serverInfo": {"name": "skynet", "version": env!("CARGO_PKG_VERSION")},
+            json!({"protocolVersion": version, "capabilities": capabilities, "serverInfo": server_info(),
                    "instructions": INSTRUCTIONS})
         }
-        "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools() }),
-        "tools/call" => {
+        (Era::Handshake, "ping") => json!({}),
+        // What a handshake tells, for a client that has none.
+        (Era::Modern, "server/discover") => json!({"supportedVersions": supported_versions(), "capabilities": capabilities,
+            "instructions": INSTRUCTIONS, "ttlMs": KEEP_MS, "cacheScope": KEEP_FOR}),
+        (Era::Handshake, "tools/list") => json!({ "tools": tools() }),
+        (Era::Modern, "tools/list") => json!({"tools": tools(), "ttlMs": KEEP_MS, "cacheScope": KEEP_FOR}),
+        (_, "tools/call") => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(rpc_error(id, -32602, "Invalid params: name"));
             };
+            // In `MODERN` a tool that is not there is an error of the request: a client that kept an
+            // old list asks for the list again. Before, it is a call that failed, as in the Python brain.
+            if era == Era::Modern && !tools().iter().any(|t| t["name"] == name) {
+                return Some(rpc_error(id, -32602, &format!("Unknown tool: {name}")));
+            }
             let args = params.get("arguments").and_then(Value::as_object).cloned().unwrap_or_default();
             call_tool(bridge, name, &args)
         }
         _ => return Some(rpc_error(id, -32601, &format!("Method not found: {method}"))),
     };
-    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": dressed(era, result)}))
 }
 
 /// A message or a batch; None when nothing needs a reply.
@@ -452,8 +575,7 @@ impl Line {
         let reply = if self.stops.load(Ordering::SeqCst) == stops {
             handle(&self.bridge, msg)
         } else {
-            let result = tool_error(&format!("Error executing tool {}: stopped before it began", tool_called(msg)));
-            Some(json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}))
+            Some(not_made(msg, &format!("Error executing tool {}: stopped before it began", tool_called(msg))))
         };
         self.acting.store(false, Ordering::SeqCst);
         reply
@@ -481,8 +603,7 @@ impl Line {
         if !ends(250) {
             reply = handle(&self.bridge, msg);
             if !ends(1000) {
-                let result = tool_error("The stop was sent, but the call before it has not ended yet: send skynet_stop again");
-                return Some(json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}));
+                return Some(not_made(msg, "The stop was sent, but the call before it has not ended yet: send skynet_stop again"));
             }
         }
         reply
@@ -629,6 +750,11 @@ fn http_request(mut stream: TcpStream, bridge: &Bridge, expected: &str) {
     if !values("origin").is_empty() {
         return respond(&mut stream, "403 Forbidden", &[], "");
     }
+    // Nor does a request that was sent to another name than this computer's:
+    // a page whose name was pointed at 127.0.0.1 (DNS rebinding) sends its own.
+    if !matches!(values("host").as_slice(), [host] if host_is_ours(host)) {
+        return respond(&mut stream, "421 Misdirected Request", &[], "");
+    }
     let auth = values("authorization");
     if auth.len() != 1 || !crate::control::same(auth[0].as_bytes(), expected.as_bytes()) {
         return respond(&mut stream, "401 Unauthorized", &[("WWW-Authenticate", "Bearer")], "");
@@ -649,12 +775,139 @@ fn http_request(mut stream: TcpStream, bridge: &Bridge, expected: &str) {
         return;
     }
     let body = String::from_utf8_lossy(&body);
+    let json = [("Content-Type", "application/json")];
+    // What the headers say of the request, and what the request says of itself, before anything runs.
+    let message = serde_json::from_str::<Value>(&body).unwrap_or_default();
+    if let Some(refusal) = http_refusal(&values, &message) {
+        return respond(&mut stream, "400 Bad Request", &json, &refusal.to_string());
+    }
     let answer = || handle_text(bridge, &body);
     // A wait is for its caller alone: it ends with them.
     match if body.contains("skynet_wait") { crate::cancel::while_there(&stream, answer) } else { answer() } {
-        Some(reply) => respond(&mut stream, "200 OK", &[("Content-Type", "application/json")], &reply.to_string()),
+        // `MODERN` has a status for a method the server does not have. Every other answer to a
+        // request that was taken is 200, also when it is an error of JSON-RPC.
+        Some(reply) if names_modern(&message) && reply["error"]["code"] == -32601 => {
+            respond(&mut stream, "404 Not Found", &json, &reply.to_string())
+        }
+        Some(reply) => respond(&mut stream, "200 OK", &json, &reply.to_string()),
         None => respond(&mut stream, "202 Accepted", &[], ""),
     }
+}
+
+/// Whether a request's `Host` names this computer: `127.0.0.1`, `localhost`
+/// or `[::1]`, with a port or without one. The one place that says under
+/// which names this server may be reached.
+fn host_is_ours(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let name = match host.rsplit_once(':') {
+        // `[::1]` has colons of its own: a port comes after the bracket.
+        Some((name, port)) if !port.contains(']') => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+                return false;
+            }
+            name
+        }
+        _ => host.as_str(),
+    };
+    ["127.0.0.1", "localhost", "[::1]"].contains(&name)
+}
+
+/// Whether a message says that it is of `MODERN`.
+fn names_modern(message: &Value) -> bool {
+    message["params"]["_meta"][VERSION_KEY] == MODERN
+}
+
+/// The value of an `Mcp-Name` header: as it stands, or, between `=?base64?`
+/// and `?=`, what the base64 there spells. None when that is no base64, as an
+/// encoder writes it, of text.
+fn header_text(value: &str) -> Option<String> {
+    let Some(coded) = value.strip_prefix("=?base64?").and_then(|v| v.strip_suffix("?=")) else {
+        return Some(value.to_string());
+    };
+    let bytes = crate::live_backends::b64decode(coded).filter(|b| crate::http::base64(b) == coded)?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Streamable HTTP's rules for one POST, before anything runs (`header`: the
+/// values of a header, by its name in small letters): the answer that refuses
+/// it, sent with 400, or None. Something between the caller and this server
+/// (a tunnel, a gateway) may decide by the headers what it lets through, so
+/// what they say and what the body says must be the same:
+///
+/// - `MCP-Protocol-Version` names a revision this server speaks (a rule since
+///   2025-06-18), and the one the body names, when it names one;
+/// - a request of `MODERN` has that header, names its method in `Mcp-Method`
+///   and, for a tool call, the tool in `Mcp-Name`, and is the only message of
+///   its POST;
+/// - an `Mcp-Method` or `Mcp-Name` that is there is true, whatever the revision.
+///
+/// A request of `MODERN` that is not whole is refused here too (`era`): over
+/// HTTP that is a 400.
+fn http_refusal<'h>(header: &dyn Fn(&str) -> Vec<&'h str>, message: &Value) -> Option<Value> {
+    let id = message.get("id").cloned().unwrap_or(Value::Null);
+    let refuse = |error: Value| Some(refused(id.clone(), error));
+    let differ = |why: String| refuse(error(HEADER_MISMATCH, &format!("Header mismatch: {why}")));
+    // Said twice, the one who reads the first and the one who reads the last would not agree.
+    let mut once: [Option<&str>; 3] = [None; 3];
+    for (value, name) in once.iter_mut().zip(["MCP-Protocol-Version", "Mcp-Method", "Mcp-Name"]) {
+        match header(&name.to_ascii_lowercase()).as_slice() {
+            [] => {}
+            [one] => *value = Some(*one),
+            _ => return differ(format!("the {name} header is there more than once")),
+        }
+    }
+    let [version, method_said, name_said] = once;
+    // A revision nobody speaks here, whatever comes under it (told once the header and the body agree).
+    let unspoken = version.filter(|v| *v != MODERN && !PROTOCOL_VERSIONS.contains(v));
+    let Some(request) = message.as_object() else {
+        if let Some(said) = unspoken {
+            return refuse(unsupported(said));
+        }
+        // Several messages in one POST are of the oldest revisions alone.
+        let alone = version == Some(MODERN) || method_said.is_some() || name_said.is_some();
+        let several = message.as_array().is_some_and(|all| alone || all.iter().any(names_modern));
+        let why = "Invalid Request: a request of 2026-07-28, or one with Mcp-Method or Mcp-Name, is the only message of its POST";
+        return several.then(|| refused(Value::Null, error(-32600, why)));
+    };
+    let method = request.get("method").and_then(Value::as_str);
+    let params = request.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
+    let named = params.get("_meta").and_then(|m| m.get(VERSION_KEY));
+    let handshake = method == Some("initialize");
+    if let (Some(said), Some(named), false) = (version, named, handshake)
+        && named.as_str() != Some(said)
+    {
+        return differ(format!("MCP-Protocol-Version header value '{said}' does not match body value {named}"));
+    }
+    if named.and_then(Value::as_str) == Some(MODERN) && version.is_none() && !handshake {
+        return differ("the MCP-Protocol-Version header is missing".into());
+    }
+    if let Some(said) = unspoken {
+        return refuse(unsupported(said));
+    }
+    if let (Some(method), true) = (method, request.contains_key("id")) {
+        match era(method, &params) {
+            Err(error) => return refuse(error),
+            // The header says that the request is of `MODERN`, and the request does not.
+            Ok(Era::Handshake) if version == Some(MODERN) && !handshake => {
+                return refuse(error(-32602, &format!("Invalid params: params._meta needs {VERSION_KEY}")));
+            }
+            Ok(Era::Modern) if method_said.is_none() => return differ("the Mcp-Method header is missing".into()),
+            Ok(Era::Modern) if method == "tools/call" && name_said.is_none() => {
+                return differ("the Mcp-Name header is missing".into());
+            }
+            Ok(_) => {}
+        }
+    }
+    if let Some(said) = method_said.filter(|said| Some(*said) != method) {
+        return differ(format!("Mcp-Method header value '{said}' does not match body value '{}'", method.unwrap_or_default()));
+    }
+    if let (Some("tools/call"), Some(said)) = (method, name_said) {
+        let tool = params.get("name").and_then(Value::as_str);
+        if header_text(said).as_deref() != tool || tool.is_none() {
+            return differ(format!("Mcp-Name header value '{said}' does not match body value '{}'", tool.unwrap_or_default()));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -881,5 +1134,252 @@ mod tests {
     fn http_only_on_loopback_with_a_real_token() {
         assert!(bind_http("0.0.0.0:8766").unwrap_err().contains("127.0.0.1"));
         assert!(bind_http("localhost:8766").is_err());
+    }
+
+    /// A request of revision 2026-07-28: it says by itself which revision it
+    /// is of and what its sender can do, in `_meta`.
+    fn modern(id: u64, method: &str, mut params: Value) -> Value {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "0"},
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
+    const EVERY_VERSION: [&str; 5] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+    fn this_server() -> Value {
+        json!({"io.modelcontextprotocol/serverInfo": {"name": "skynet", "version": env!("CARGO_PKG_VERSION")}})
+    }
+
+    /// Revision 2026-07-28 has no handshake: the first thing a client says may
+    /// be `server/discover`, or any other request.
+    #[test]
+    fn discover_answers_without_a_handshake() {
+        let b = bridge();
+        let said = handle(&b, &modern(1, "server/discover", json!({}))).unwrap();
+        assert_eq!(said["id"], 1);
+        let found = &said["result"];
+        assert_eq!(found["resultType"], "complete", "{said}");
+        // The newest first; the older ones are spoken with their handshake.
+        assert_eq!(found["supportedVersions"], json!(EVERY_VERSION));
+        assert_eq!(found["capabilities"], json!({"tools": {"listChanged": false}}));
+        assert_eq!(found["instructions"], INSTRUCTIONS);
+        // How long the answer may be kept, and that only the one who asked may keep it.
+        assert_eq!((&found["ttlMs"], &found["cacheScope"]), (&json!(300_000), &json!("private")));
+        assert_eq!(found["_meta"], this_server());
+        // No `initialize` came, and none is needed for what follows.
+        let list = handle(&b, &modern(2, "tools/list", json!({}))).unwrap();
+        assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(11), "{list}");
+        let tasks = handle(&b, &modern(3, "tools/call", json!({"name": "skynet_tasks", "arguments": {}}))).unwrap();
+        assert_eq!(tasks["result"]["structuredContent"], json!({"result": []}), "{tasks}");
+    }
+
+    #[test]
+    fn a_modern_tools_call_has_a_result_type() {
+        let b = bridge();
+        let call = |name: &str, args: Value| {
+            handle(&b, &modern(1, "tools/call", json!({"name": name, "arguments": args}))).unwrap()
+        };
+        let tasks = call("skynet_tasks", json!({}))["result"].clone();
+        assert_eq!(tasks["resultType"], "complete", "{tasks}");
+        assert_eq!((&tasks["isError"], &tasks["structuredContent"]), (&json!(false), &json!({"result": []})));
+        assert_eq!(tasks["_meta"], this_server());
+        // A tool that fails is complete too: its failure is in `isError`.
+        let refused = call("skynet_set_mode", json!({"mode": "drive"}))["result"].clone();
+        assert_eq!((&refused["resultType"], &refused["isError"]), (&json!("complete"), &json!(true)), "{refused}");
+        // The list: the same tools in the same order, and how long it may be kept.
+        let list = handle(&b, &modern(2, "tools/list", json!({}))).unwrap()["result"].clone();
+        assert_eq!(list["resultType"], "complete", "{list}");
+        assert_eq!(list["tools"], json!(tools()));
+        assert_eq!((&list["ttlMs"], &list["cacheScope"]), (&json!(300_000), &json!("private")));
+        assert_eq!(list["_meta"], this_server());
+        // A tool this server does not have is an error of the request in that
+        // revision, and `ping` is no longer a method of it.
+        let unknown = call("skynet_nope", json!({}));
+        assert_eq!(unknown["error"], json!({"code": -32602, "message": "Unknown tool: skynet_nope"}), "{unknown}");
+        let ping = handle(&b, &modern(3, "ping", json!({}))).unwrap();
+        assert_eq!(ping["error"]["code"], -32601, "{ping}");
+    }
+
+    /// A client that shakes hands is answered word for word as before, also
+    /// when a client of the new revision has talked to the same server.
+    #[test]
+    fn a_legacy_initialize_still_works_on_the_same_server() {
+        let b = bridge();
+        assert_eq!(handle(&b, &modern(1, "server/discover", json!({}))).unwrap()["result"]["resultType"], "complete");
+        let hello = initialize(&b, "2025-06-18");
+        assert_eq!(hello, json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": false}},
+            "serverInfo": {"name": "skynet", "version": env!("CARGO_PKG_VERSION")}, "instructions": INSTRUCTIONS}));
+        assert!(handle(&b, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+        let ask = |method: &str, params: Value| {
+            handle(&b, &json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params})).unwrap()
+        };
+        // Nothing of the new revision is in its answers.
+        assert_eq!(ask("tools/list", json!({}))["result"], json!({"tools": tools()}));
+        assert_eq!(ask("ping", json!({}))["result"], json!({}));
+        let tasks = ask("tools/call", json!({"name": "skynet_tasks", "arguments": {}}))["result"].clone();
+        let mut keys: Vec<&str> = tasks.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["content", "isError", "structuredContent"]);
+        // A tool this server does not have is a failed call there, as in the Python brain.
+        let unknown = ask("tools/call", json!({"name": "skynet_nope", "arguments": {}}));
+        assert_eq!(unknown["result"]["isError"], true, "{unknown}");
+        // `server/discover` is of the new revision alone.
+        assert!(ask("server/discover", json!({}))["error"].is_object());
+        // A handshake that asks for the new revision is offered the newest one that has a handshake,
+        // and a handshake stays one whatever else it carries.
+        assert_eq!(initialize(&b, "2026-07-28")["protocolVersion"], "2025-11-25");
+        let mut stamped = modern(3, "initialize", json!({"protocolVersion": "2025-03-26", "capabilities": {}}));
+        stamped["params"]["clientInfo"] = json!({"name": "t", "version": "0"});
+        let hello = handle(&b, &stamped).unwrap()["result"].clone();
+        assert_eq!((&hello["protocolVersion"], hello.get("resultType")), (&json!("2025-03-26"), None));
+        // The client of the new revision is served as before.
+        assert_eq!(handle(&b, &modern(4, "tools/list", json!({}))).unwrap()["result"]["resultType"], "complete");
+    }
+
+    #[test]
+    fn a_request_that_names_a_revision_must_be_whole() {
+        let b = bridge();
+        const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+        let with = |method: &str, change: &dyn Fn(&mut Value)| {
+            let mut ask = modern(7, method, json!({}));
+            change(&mut ask["params"]["_meta"]);
+            handle(&b, &ask).unwrap()
+        };
+        // A revision nobody speaks here: the answer names the ones that are spoken.
+        let unknown = with("tools/list", &|meta| meta[VERSION] = json!("1900-01-01"));
+        assert_eq!(unknown["id"], 7);
+        assert_eq!(unknown["error"], json!({"code": -32022, "message": "Unsupported protocol version",
+            "data": {"supported": EVERY_VERSION, "requested": "1900-01-01"}}));
+        // What every request of 2026-07-28 must carry.
+        let bare = with("tools/list", &|meta| drop(meta.as_object_mut().unwrap().remove("io.modelcontextprotocol/clientCapabilities")));
+        assert_eq!(bare["error"]["code"], -32602, "{bare}");
+        assert!(bare["error"]["message"].as_str().unwrap().contains("io.modelcontextprotocol/clientCapabilities"), "{bare}");
+        for wrong in [json!(7), json!(null), json!(["2026-07-28"])] {
+            let said = with("tools/list", &|meta| meta[VERSION] = wrong.clone());
+            assert_eq!(said["error"]["code"], -32602, "{wrong}: {said}");
+        }
+        let plain = handle(&b, &json!({"jsonrpc": "2.0", "id": 8, "method": "server/discover"})).unwrap();
+        assert_eq!(plain["error"]["code"], -32602, "{plain}");
+        assert!(plain["error"]["message"].as_str().unwrap().contains(VERSION), "{plain}");
+        // One that names an older revision is served as that revision was.
+        let older = with("tools/list", &|meta| meta[VERSION] = json!("2025-06-18"));
+        assert_eq!(older["result"], json!({"tools": tools()}));
+    }
+
+    /// A call that a stop overtook is answered in the shape of its revision.
+    #[test]
+    fn a_stopped_modern_call_is_answered_as_a_modern_one() {
+        let line =
+            Line { bridge: bridge(), stops: AtomicU64::new(1), acting: AtomicBool::new(false), waits: Mutex::new(vec![]) };
+        let late = line.work(&modern(1, "tools/call", json!({"name": "skynet_act", "arguments": {"lines": []}})), 0).unwrap();
+        assert!(late.to_string().contains("stopped before it began"), "{late}");
+        assert_eq!((&late["result"]["resultType"], &late["result"]["isError"]), (&json!("complete"), &json!(true)), "{late}");
+        assert_eq!(late["result"]["_meta"], this_server());
+    }
+
+    /// `http_refusal` for a POST with the header lines `lines`.
+    fn refusal(lines: &[(&str, &str)], message: &Value) -> Option<Value> {
+        let header =
+            |name: &str| lines.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| *v).collect::<Vec<_>>();
+        http_refusal(&header, message)
+    }
+
+    #[test]
+    fn the_headers_of_a_post_must_say_what_its_body_says() {
+        let code = |lines: &[(&str, &str)], message: &Value| {
+            refusal(lines, message).map(|r| r["error"]["code"].as_i64().unwrap())
+        };
+        let (v, m, n) = ("MCP-Protocol-Version", "Mcp-Method", "Mcp-Name");
+        let list = modern(1, "tools/list", json!({}));
+        let tool = modern(2, "tools/call", json!({"name": "skynet_stop", "arguments": {}}));
+        let old = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"});
+        let hello = json!({"jsonrpc": "2.0", "id": 4, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}});
+        let taken = [
+            (vec![(v, MODERN), (m, "tools/list")], list.clone()),
+            (vec![(v, MODERN), (m, "tools/call"), (n, "skynet_stop")], tool.clone()),
+            (vec![(v, MODERN), (m, "tools/call"), (n, "=?base64?c2t5bmV0X3N0b3A=?=")], tool.clone()),
+            // The older revisions: with their header, and without one.
+            (vec![], old.clone()),
+            (vec![(v, "2025-03-26")], old.clone()),
+            (vec![], hello.clone()),
+            (vec![(v, "2025-06-18")], hello.clone()),
+            // A handshake is one under the header of any revision that is spoken.
+            (vec![(v, MODERN)], hello.clone()),
+            (vec![], json!([old, hello])),
+            (vec![(v, "2025-03-26")], json!([old])),
+            // The new revision asks nothing of a notification's headers.
+            (vec![(v, MODERN)], note.clone()),
+            // What is no message at all is answered as before: a parse error.
+            (vec![], Value::Null),
+        ];
+        for (lines, message) in &taken {
+            assert_eq!(code(lines, message), None, "{lines:?} {message}");
+        }
+        let refused = [
+            // The body names the new revision: the header must, once, and the same.
+            (vec![(m, "tools/list")], list.clone(), HEADER_MISMATCH),
+            (vec![(v, "2025-11-25"), (m, "tools/list")], list.clone(), HEADER_MISMATCH),
+            (vec![(v, MODERN), (v, MODERN), (m, "tools/list")], list.clone(), HEADER_MISMATCH),
+            // Its method: there, and the body's, letter for letter.
+            (vec![(v, MODERN)], list.clone(), HEADER_MISMATCH),
+            (vec![(v, MODERN), (m, "tools/call")], list.clone(), HEADER_MISMATCH),
+            (vec![(v, MODERN), (m, "TOOLS/LIST")], list.clone(), HEADER_MISMATCH),
+            // The tool of a call: there, once, and the body's.
+            (vec![(v, MODERN), (m, "tools/call")], tool.clone(), HEADER_MISMATCH),
+            (vec![(v, MODERN), (m, "tools/call"), (n, "skynet_act")], tool.clone(), HEADER_MISMATCH),
+            (vec![(v, MODERN), (m, "tools/call"), (n, "skynet_stop"), (n, "skynet_stop")], tool.clone(), HEADER_MISMATCH),
+            // An older request need not have these headers, but one it has must be true.
+            (vec![(m, "tools/call")], old.clone(), HEADER_MISMATCH),
+            (vec![(m, "notifications/initialized")], note.clone(), HEADER_MISMATCH),
+            // A revision nobody speaks here, whatever comes with it.
+            (vec![(v, "1900-01-01")], old.clone(), UNSUPPORTED_VERSION),
+            (vec![(v, "1900-01-01")], hello.clone(), UNSUPPORTED_VERSION),
+            (vec![(v, "1900-01-01")], note.clone(), UNSUPPORTED_VERSION),
+            (vec![(v, "1900-01-01")], json!([old]), UNSUPPORTED_VERSION),
+            (vec![(v, "1900-01-01")], Value::Null, UNSUPPORTED_VERSION),
+            // The header says the new revision and the body says nothing.
+            (vec![(v, MODERN), (m, "tools/list")], old.clone(), -32602),
+            // The new revision, or one of its headers, with more than one message.
+            (vec![(v, MODERN), (m, "tools/list")], json!([list]), -32600),
+            (vec![], json!([old, list]), -32600),
+            (vec![(m, "tools/list")], json!([old]), -32600),
+        ];
+        for (lines, message, want) in &refused {
+            assert_eq!(code(lines, message), Some(*want), "{lines:?} {message}");
+        }
+        // The answer is to the request that is refused.
+        assert_eq!(refusal(&[(m, "tools/list")], &list).unwrap()["id"], 1);
+    }
+
+    #[test]
+    fn only_this_computers_names_are_a_host_of_ours() {
+        for ours in ["127.0.0.1", "127.0.0.1:8766", "localhost", "LOCALHOST:1", "[::1]", "[::1]:65535"] {
+            assert!(host_is_ours(ours), "{ours}");
+        }
+        let others = [
+            "", "evil.example", "evil.example:8766", "127.0.0.1.evil.example", "localhost.evil.example", "localhost.",
+            "127.0.0.1:", "127.0.0.1:65536", "127.0.0.1:+80", "127.0.0.1:80:80", "::1", "[::1", "[::1]x", "[::1]:", "localhost ",
+            "0.0.0.0", "127.0.0.2", "127.1", "[::ffff:127.0.0.1]", "user@127.0.0.1",
+        ];
+        for other in others {
+            assert!(!host_is_ours(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_name_in_a_header_may_be_base64() {
+        assert_eq!(header_text("skynet_stop").as_deref(), Some("skynet_stop"));
+        assert_eq!(header_text("=?base64?c2t5bmV0X3N0b3A=?=").as_deref(), Some("skynet_stop"));
+        assert_eq!(header_text("=?base64??=").as_deref(), Some(""));
+        // As an encoder writes it: with its padding, nothing after it, and text inside.
+        for wrong in ["=?base64?c2t5bmV0X3N0b3A?=", "=?base64?c2t5bmV0X3N0b3A=x?=", "=?base64?!!?=", "=?base64?/w==?="] {
+            assert_eq!(header_text(wrong), None, "{wrong}");
+        }
+        // Only these marks, in small letters, say base64.
+        assert_eq!(header_text("=?BASE64?c2t5bmV0X3N0b3A=?=").as_deref(), Some("=?BASE64?c2t5bmV0X3N0b3A=?="));
     }
 }

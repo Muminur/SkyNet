@@ -277,8 +277,20 @@ impl Mcp {
         Mcp::start_with(home, Some(port))
     }
 
-    /// `skynet-brain mcp`, with SKYNET_PORT only when `port` is given.
+    /// `skynet-brain mcp`, with SKYNET_PORT only when `port` is given, after
+    /// the handshake of the revisions that have one.
     fn start_with(home: &Path, port: Option<u16>) -> Mcp {
+        let mut m = Mcp::open(home, port);
+        let init = m.rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}}));
+        assert_eq!(init["result"]["serverInfo"]["name"], "skynet");
+        m.hello = init["result"].clone();
+        writeln!(m.stdin, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
+        m
+    }
+
+    /// `skynet-brain mcp` as it starts: nothing has been said to it yet.
+    fn open(home: &Path, port: Option<u16>) -> Mcp {
         let mut c = cmd(home);
         c.arg("mcp").env_remove("SKYNET_PORT");
         if let Some(port) = port {
@@ -300,13 +312,7 @@ impl Mcp {
                 }
             }
         });
-        let mut m = Mcp { _p: Proc(child), stdin, lines, id: 0, hello: Value::Null };
-        let init = m.rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {},
-            "clientInfo": {"name": "test", "version": "0"}}));
-        assert_eq!(init["result"]["serverInfo"]["name"], "skynet");
-        m.hello = init["result"].clone();
-        writeln!(m.stdin, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
-        m
+        Mcp { _p: Proc(child), stdin, lines, id: 0, hello: Value::Null }
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Value {
@@ -1014,12 +1020,22 @@ fn http(port: u16, method: &str, auth: Option<&str>, body: &str) -> (u16, String
 
 /// `more`: further header lines, each ending with `\r\n`.
 fn http_with(port: u16, method: &str, auth: Option<&str>, more: &str, body: &str) -> (u16, String) {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    http_as(port, "Host: 127.0.0.1\r\n", method, auth, more, body)
+}
+
+/// `http_with`, with the `Host` lines as given (none, one or several).
+fn http_as(port: u16, host: &str, method: &str, auth: Option<&str>, more: &str, body: &str) -> (u16, String) {
     let auth = auth.map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
     let request = format!(
-        "{method} /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{auth}{more}Content-Length: {}\r\n\r\n{body}",
+        "{method} /mcp HTTP/1.1\r\n{host}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{auth}{more}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
+    http_raw(port, &request)
+}
+
+/// The status and the body of the answer to `request`, sent as it is.
+fn http_raw(port: u16, request: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     // In one piece: a server that refuses on the headers alone closes at once,
     // and a body that came after that would cost this side the answer.
     s.write_all(request.as_bytes()).unwrap();
@@ -1124,5 +1140,338 @@ fn doctor_and_run_refusals() {
     for wrong in [&["--text", "hi", "--seconds", "60s"][..], &["--text", "hi", "--seconds"]] {
         assert_eq!(run(wrong, "").0, Some(2), "{wrong:?}");
     }
+    let _ = std::fs::remove_dir_all(home);
+}
+
+// ---------------------------------------------------------------- MCP 2026-07-28
+
+const TOKEN: &str = "t0ken-for-tests-0123456789abcdef0123456789";
+/// The revision without a handshake, and the key under which a request names its revision.
+const NEW: &str = "2026-07-28";
+const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+/// What the server speaks, the newest first.
+const EVERY_VERSION: [&str; 5] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// `skynet-brain mcp --http` on a free port, with no brain: a local session answers.
+fn http_server(home: &Path) -> (Proc, u16) {
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let addr = format!("127.0.0.1:{port}");
+    let mut server = cmd(home);
+    server.args(["mcp", "--http", &addr]).env_remove("SKYNET_PORT").env("SKYNET_MCP_TOKEN", TOKEN).stderr(Stdio::null());
+    let server = Proc(server.spawn().unwrap());
+    let end = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (server, port)
+}
+
+/// A request of revision 2026-07-28: it says by itself which revision it is
+/// of and what its sender can do, in `_meta`.
+fn modern(id: u64, method: &str, mut params: Value) -> Value {
+    params["_meta"] = json!({
+        VERSION_KEY: NEW,
+        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "0"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+/// The header lines that revision wants beside the body: its number, the
+/// method and, for a tool call, the tool's name.
+fn mirrored(version: &str, method: &str, name: Option<&str>) -> String {
+    let name = name.map(|n| format!("Mcp-Name: {n}\r\n")).unwrap_or_default();
+    format!("MCP-Protocol-Version: {version}\r\nMcp-Method: {method}\r\n{name}")
+}
+
+/// POST `body` with the token and the header lines `more`: the status, and the answer (Null for none).
+fn post(port: u16, more: &str, body: &Value) -> (u16, Value) {
+    let (status, text) = http_with(port, "POST", Some(&format!("Bearer {TOKEN}")), more, &body.to_string());
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+fn call(id: u64, name: &str, args: Value) -> Value {
+    modern(id, "tools/call", json!({"name": name, "arguments": args}))
+}
+
+/// ChatGPT through OpenAI's tunnel asks in revision 2026-07-28, which has no
+/// handshake; Claude Code, Codex and Muse Code shake hands. One address
+/// serves both.
+#[test]
+fn http_answers_a_modern_client_and_a_legacy_one_at_the_same_address() {
+    let home = home();
+    let (_server, port) = http_server(&home);
+    // The new revision: the first request may ask what the server speaks.
+    let (status, found) = post(port, &mirrored(NEW, "server/discover", None), &modern(1, "server/discover", json!({})));
+    assert_eq!((status, &found["id"], &found["result"]["resultType"]), (200, &json!(1), &json!("complete")), "{found}");
+    assert_eq!(found["result"]["supportedVersions"], json!(EVERY_VERSION));
+    assert!(found["result"]["instructions"].as_str().is_some_and(|g| g.starts_with("SkyNet acts on the person's own desktop.")));
+    assert_eq!(found["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "skynet");
+    // Or it asks for the tools at once, and calls one.
+    let (status, list) = post(port, &mirrored(NEW, "tools/list", None), &modern(2, "tools/list", json!({})));
+    assert_eq!((status, list["result"]["tools"].as_array().map(Vec::len)), (200, Some(11)), "{list}");
+    assert_eq!(list["result"]["resultType"], "complete");
+    assert!(list["result"]["ttlMs"].is_u64() && list["result"]["cacheScope"] == "private", "{list}");
+    let (status, tasks) = post(port, &mirrored(NEW, "tools/call", Some("skynet_tasks")), &call(3, "skynet_tasks", json!({})));
+    assert_eq!((status, &tasks["result"]["resultType"], &tasks["result"]["isError"]), (200, &json!("complete"), &json!(false)), "{tasks}");
+    // A name may come in base64, between `=?base64?` and `?=`.
+    let (status, tasks) = post(port, &mirrored(NEW, "tools/call", Some("=?base64?c2t5bmV0X3Rhc2tz?=")), &call(4, "skynet_tasks", json!({})));
+    assert_eq!((status, &tasks["result"]["structuredContent"]), (200, &json!({"result": []})), "{tasks}");
+    // A method that revision does not have is 404, and the body tells it from any other 404.
+    let (status, none) = post(port, &mirrored(NEW, "ping", None), &modern(5, "ping", json!({})));
+    assert_eq!((status, &none["error"]["code"], &none["id"]), (404, &json!(-32601), &json!(5)), "{none}");
+    // A tool the server does not have is an answer to the request, not a refusal of it.
+    let (status, unknown) = post(port, &mirrored(NEW, "tools/call", Some("skynet_nope")), &call(6, "skynet_nope", json!({})));
+    assert_eq!((status, &unknown["error"]["code"]), (200, &json!(-32602)), "{unknown}");
+    // A request that names the revision in its header and not in its body, and one that does not say what its sender can do.
+    let bare = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"});
+    let (status, said) = post(port, &mirrored(NEW, "tools/list", None), &bare);
+    assert_eq!((status, &said["error"]["code"], &said["id"]), (400, &json!(-32602), &json!(7)), "{said}");
+    let mut half = modern(8, "tools/list", json!({}));
+    half["params"]["_meta"].as_object_mut().unwrap().remove("io.modelcontextprotocol/clientCapabilities");
+    let (status, said) = post(port, &mirrored(NEW, "tools/list", None), &half);
+    assert_eq!((status, &said["error"]["code"]), (400, &json!(-32602)), "{said}");
+    // One message a POST.
+    let two = json!([modern(9, "tools/list", json!({})), modern(10, "tools/list", json!({}))]);
+    let (status, said) = post(port, &mirrored(NEW, "tools/list", None), &two);
+    assert_eq!((status, &said["error"]["code"]), (400, &json!(-32600)), "{said}");
+    // A notification is taken without an answer, as before.
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3}});
+    assert_eq!(post(port, &mirrored(NEW, "notifications/cancelled", None), &note), (202, Value::Null));
+
+    // A client that shakes hands, at the same address, is answered as it always was.
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}});
+    for more in ["", "MCP-Protocol-Version: 2025-06-18\r\n"] {
+        let (status, said) = post(port, more, &hello);
+        assert_eq!((status, &said["result"]["protocolVersion"]), (200, &json!("2025-06-18")), "{more:?}: {said}");
+        assert!(said["result"].get("resultType").is_none() && said["result"]["instructions"].is_string(), "{said}");
+    }
+    // With the header of its revision, and without one (before 2025-06-18 there was none).
+    let plain = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    for more in ["MCP-Protocol-Version: 2025-11-25\r\n", "MCP-Protocol-Version: 2024-11-05\r\n", ""] {
+        let (status, list) = post(port, more, &plain);
+        let keys: Vec<&str> = list["result"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!((status, keys), (200, vec!["tools"]), "{more:?}");
+    }
+    let ping = json!({"jsonrpc": "2.0", "id": 3, "method": "ping"});
+    assert_eq!(post(port, "MCP-Protocol-Version: 2025-06-18\r\n", &ping).1["result"], json!({}));
+    // Several messages in one POST, as the oldest of those revisions allowed.
+    let (status, both) = post(port, "", &json!([plain, ping]));
+    assert_eq!((status, both.as_array().map(Vec::len)), (200, Some(2)), "{both}");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// Something between the caller and SkyNet (a tunnel, a gateway) may decide
+/// by the headers what to let through: what the headers say and what the
+/// body says must be the same, or nothing runs.
+#[test]
+fn http_refuses_a_version_header_that_differs_from_the_body() {
+    let home = home();
+    let (_server, port) = http_server(&home);
+    let refused = |more: &str, body: &Value| {
+        let (status, said) = post(port, more, body);
+        assert_eq!((status, &said["error"]["code"], &said["id"]), (400, &json!(-32020), &body["id"]), "{more:?}: {said}");
+        said["error"]["message"].as_str().unwrap().to_string()
+    };
+    let list = modern(1, "tools/list", json!({}));
+    // The header names one revision and the body another.
+    let why = refused(&mirrored("2025-06-18", "tools/list", None), &list);
+    assert!(why.contains("MCP-Protocol-Version") && why.contains("2025-06-18") && why.contains(NEW), "{why}");
+    // The body names the new revision and no header does; or the header is there twice.
+    refused("Mcp-Method: tools/list\r\n", &list);
+    refused(&format!("MCP-Protocol-Version: {NEW}\r\n{}", mirrored(NEW, "tools/list", None)), &list);
+    // The method: another one, or none.
+    let why = refused(&mirrored(NEW, "tools/call", None), &list);
+    assert!(why.contains("Mcp-Method"), "{why}");
+    refused(&format!("MCP-Protocol-Version: {NEW}\r\n"), &list);
+    // The tool: another one, none, one that is no base64 where it says so, and one in other letters.
+    let run = call(2, "skynet_run_task", json!({"text": "open notepad"}));
+    let why = refused(&mirrored(NEW, "tools/call", Some("skynet_tasks")), &run);
+    assert!(why.contains("Mcp-Name"), "{why}");
+    refused(&mirrored(NEW, "tools/call", None), &run);
+    refused(&mirrored(NEW, "tools/call", Some("=?base64?not base64?=")), &run);
+    refused(&mirrored(NEW, "tools/call", Some("=?base64?c2t5bmV0X3Rhc2tz?=")), &run);
+    refused(&mirrored(NEW, "tools/call", Some("SKYNET_RUN_TASK")), &run);
+    // A client of an older revision sends no such headers. One that does must mean them.
+    let old = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "skynet_run_task", "arguments": {"text": "open notepad"}}});
+    refused("Mcp-Method: tools/list\r\n", &old);
+    refused("MCP-Protocol-Version: 2025-06-18\r\nMcp-Method: tools/call\r\nMcp-Name: skynet_tasks\r\n", &old);
+    // Nothing of what was refused ran: no task was started.
+    let (status, tasks) = post(port, &mirrored(NEW, "tools/call", Some("skynet_tasks")), &call(4, "skynet_tasks", json!({})));
+    assert_eq!((status, &tasks["result"]["structuredContent"]), (200, &json!({"result": []})), "{tasks}");
+    // The names of headers are read whatever their case, as HTTP has it.
+    let (status, said) = post(port, &format!("mcp-protocol-version: {NEW}\r\nMCP-METHOD: tools/list\r\n"), &list);
+    assert_eq!(status, 200, "{said}");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A client that asks in a revision the server does not speak learns which
+/// ones it does, and can ask again in one of them.
+#[test]
+fn an_unsupported_version_names_the_supported_ones() {
+    let home = home();
+    let (_server, port) = http_server(&home);
+    let unsupported = |requested: &str| {
+        json!({"code": -32022, "message": "Unsupported protocol version",
+            "data": {"supported": EVERY_VERSION, "requested": requested}})
+    };
+    let mut ask = modern(1, "tools/list", json!({}));
+    ask["params"]["_meta"][VERSION_KEY] = json!("1900-01-01");
+    let (status, said) = post(port, &mirrored("1900-01-01", "tools/list", None), &ask);
+    assert_eq!((status, &said["id"], &said["error"]), (400, &json!(1), &unsupported("1900-01-01")), "{said}");
+    // Named in the body alone.
+    let (status, said) = post(port, "", &ask);
+    assert_eq!((status, &said["error"]), (400, &unsupported("1900-01-01")), "{said}");
+    // Named in the header alone (a rule since revision 2025-06-18), whatever the request: also a
+    // handshake, and a notification, which has no id to answer to.
+    let plain = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    let hello = json!({"jsonrpc": "2.0", "id": 3, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}});
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    for body in [&plain, &hello, &note] {
+        let (status, said) = post(port, "MCP-Protocol-Version: 2099-01-01\r\n", body);
+        let id = body.get("id").cloned().unwrap_or(Value::Null);
+        assert_eq!((status, &said["id"], &said["error"]), (400, &id, &unsupported("2099-01-01")), "{body}: {said}");
+    }
+    // The first one it names is spoken.
+    let newest = said_first(port, &ask);
+    assert_eq!(newest, NEW);
+    ask["params"]["_meta"][VERSION_KEY] = json!(NEW);
+    let (status, list) = post(port, &mirrored(NEW, "tools/list", None), &ask);
+    assert_eq!((status, &list["result"]["resultType"]), (200, &json!("complete")), "{list}");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// The first revision the server names when it refuses `ask`.
+fn said_first(port: u16, ask: &Value) -> String {
+    let (_, said) = post(port, "", ask);
+    said["error"]["data"]["supported"][0].as_str().expect("a revision").to_string()
+}
+
+/// A page whose name was pointed at this computer (DNS rebinding) sends that
+/// name in `Host`. Only a request for this computer itself is served.
+#[test]
+fn http_refuses_a_host_that_is_not_this_computer() {
+    let home = home();
+    let (_server, port) = http_server(&home);
+    let bearer = format!("Bearer {TOKEN}");
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    let ask = |host: &str, auth: Option<&str>| http_as(port, host, "POST", auth, "", &list);
+    let own_port = format!("evil.example:{port}");
+    let others = [
+        "evil.example", "evil.example:8766", own_port.as_str(), "127.0.0.1.evil.example", "localhost.evil.example:8766",
+        "192.168.1.5:8766", "0.0.0.0", "127.0.0.2", "[::ffff:127.0.0.1]", "::1", "localhost.", "127.0.0.1:", "127.0.0.1:80a",
+        "127.0.0.1:8766:1", "localhost:99999999", "user@127.0.0.1", "127.0.0.1 evil.example", "",
+    ];
+    for host in others {
+        // With the token and without it: the answer is the same, and it is not the token's.
+        for auth in [Some(bearer.as_str()), None] {
+            let (status, body) = ask(&format!("Host: {host}\r\n"), auth);
+            assert_eq!((status, body.as_str()), (421, ""), "{host:?} {auth:?}");
+        }
+    }
+    // No name at all, and two of them.
+    assert_eq!(ask("", Some(&bearer)).0, 421);
+    assert_eq!(ask("Host: 127.0.0.1\r\nHost: evil.example\r\n", Some(&bearer)).0, 421);
+    assert_eq!(ask("Host: 127.0.0.1\r\nHost: 127.0.0.1\r\n", Some(&bearer)).0, 421);
+    // This computer's own names, with a port or without one, in any case of letters.
+    let with_port = format!("127.0.0.1:{port}");
+    for host in ["127.0.0.1", with_port.as_str(), "127.0.0.1:8766", "localhost", "localhost:8766", "LocalHost:8766", "[::1]", "[::1]:8766"] {
+        assert_eq!(ask(&format!("Host: {host}\r\n"), Some(&bearer)).0, 200, "{host:?}");
+        assert_eq!(ask(&format!("Host: {host}\r\n"), None).0, 401, "{host:?}");
+    }
+    assert_eq!(ask(&format!("host:{with_port}\r\n"), Some(&bearer)).0, 200, "the header's name in small letters");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// What the HTTP server checks, in its order: the first check that fails
+/// answers (the table in the README).
+#[test]
+fn http_answers_each_wrong_request_in_its_own_way() {
+    let home = home();
+    let (_server, port) = http_server(&home);
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    let token = format!("Authorization: Bearer {TOKEN}\r\n");
+    let ask = |method: &str, path: &str, lines: &str, body: &str| {
+        http_raw(port, &format!("{method} {path} HTTP/1.1\r\n{lines}Content-Length: {}\r\n\r\n{body}", body.len())).0
+    };
+    let ours = "Host: 127.0.0.1\r\n";
+    // A page before a wrong name, a wrong name before a wrong token, a wrong token before a wrong path,
+    // a wrong path before a wrong method.
+    assert_eq!(ask("GET", "/other", "Origin: null\r\nHost: evil.example\r\n", ""), 403);
+    assert_eq!(ask("GET", "/other", "Host: evil.example\r\n", ""), 421);
+    assert_eq!(ask("GET", "/other", ours, ""), 401);
+    assert_eq!(ask("GET", "/other", &format!("{ours}{token}"), ""), 404);
+    for method in ["GET", "DELETE", "PUT"] {
+        assert_eq!(ask(method, "/mcp", &format!("{ours}{token}"), ""), 405, "{method}");
+    }
+    // The path with a stroke at its end, and with a question after it, is the same path.
+    for path in ["/mcp", "/mcp/", "/mcp?x=1"] {
+        assert_eq!(ask("POST", path, &format!("{ours}{token}"), &list), 200, "{path}");
+    }
+    // `Accept` and `Content-Type` are not looked at: a client that sends neither, or odd ones, is served.
+    let odd = format!("{ours}{token}Accept: text/html\r\nContent-Type: text/plain\r\n");
+    assert_eq!(ask("POST", "/mcp", &odd, &list), 200);
+    // A body that is no JSON is answered, with the error that says so.
+    let (status, said) = http_raw(port, &format!("POST /mcp HTTP/1.1\r\n{ours}{token}Content-Length: 5\r\n\r\n{{nope"));
+    assert_eq!((status, serde_json::from_str::<Value>(&said).unwrap()["error"]["code"].clone()), (200, json!(-32700)), "{said}");
+    // A body of more than 16 MiB is refused when it is announced, before it is read.
+    let big = format!("POST /mcp HTTP/1.1\r\n{ours}{token}Content-Length: {}\r\n\r\n", (16 << 20) + 1);
+    assert_eq!(http_raw(port, &big).0, 413);
+    // Headers of more than 64 KiB: 66 lines of 1000 bytes, and the answer comes with the last of them.
+    let line = format!("X-Pad: {}\r\n", "a".repeat(1000 - "X-Pad: \r\n".len()));
+    assert_eq!(line.len(), 1000);
+    assert_eq!(http_raw(port, &format!("POST /mcp HTTP/1.1\r\n{}", line.repeat(66))).0, 431);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// Over stdio there are no headers: a request says in its body which
+/// revision it is of. One program serves a client that shakes hands (Claude
+/// Code, Codex, Muse Code today) and one that does not.
+#[test]
+fn stdio_answers_a_modern_client_and_a_legacy_one() {
+    let home = home();
+    // A modern client: nothing is said before `server/discover`, its way to find out what the server speaks.
+    let mut m = Mcp::open(&home, None);
+    let found = m.rpc("server/discover", modern(0, "", json!({}))["params"].clone());
+    assert_eq!(found["result"]["resultType"], "complete", "{found}");
+    assert_eq!(found["result"]["supportedVersions"], json!(EVERY_VERSION));
+    assert!(found["result"]["instructions"].as_str().is_some_and(|g| g.ends_with("skynet_stop ends everything at once.")), "{found}");
+    assert!(found["result"]["ttlMs"].is_u64() && found["result"]["cacheScope"] == "private", "{found}");
+    let list = m.rpc("tools/list", modern(0, "", json!({}))["params"].clone());
+    assert_eq!((&list["result"]["resultType"], list["result"]["tools"].as_array().map(Vec::len)), (&json!("complete"), Some(11)), "{list}");
+    let tasks = m.rpc("tools/call", call(0, "skynet_tasks", json!({}))["params"].clone());
+    assert_eq!(tasks["result"]["resultType"], "complete", "{tasks}");
+    assert_eq!(tasks["result"]["structuredContent"], json!({"result": []}));
+    // A revision the server does not speak: it names the ones it does.
+    let mut params = modern(0, "", json!({}))["params"].clone();
+    params["_meta"][VERSION_KEY] = json!("2099-01-01");
+    let newer = m.rpc("tools/list", params);
+    assert_eq!(newer["error"]["code"], -32022, "{newer}");
+    assert_eq!(newer["error"]["data"], json!({"supported": EVERY_VERSION, "requested": "2099-01-01"}));
+
+    // A client that shakes hands, to the same program: answered as it always was.
+    let hello = m.rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "0"}}));
+    assert_eq!(hello["result"]["protocolVersion"], "2025-06-18", "{hello}");
+    assert!(hello["result"].get("resultType").is_none(), "{hello}");
+    writeln!(m.stdin, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
+    let list = m.rpc("tools/list", json!({}));
+    let keys: Vec<&str> = list["result"].as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["tools"], "{list}");
+    assert_eq!(m.rpc("ping", json!({}))["result"], json!({}));
+    let tasks = m.tool("skynet_tasks", json!({}));
+    assert!(tasks.get("resultType").is_none() && tasks["isError"] == false, "{tasks}");
+    drop(m);
+
+    // And one that starts with its handshake, as every client did until now.
+    let mut old = Mcp::start_with(&home, None);
+    assert_eq!(old.hello["protocolVersion"], "2025-06-18");
+    assert_eq!(old.rpc("tools/list", json!({}))["result"]["tools"].as_array().map(Vec::len), Some(11));
+    drop(old);
     let _ = std::fs::remove_dir_all(home);
 }

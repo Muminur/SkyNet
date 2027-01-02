@@ -352,6 +352,35 @@ def test_http_auth(monkeypatch):
     asyncio.run(run())
 
 
+def test_http_refuses_a_host_that_is_not_this_computer(monkeypatch):
+    """A page whose name was pointed at this computer (DNS rebinding) sends that name in Host. The MCP
+    package refuses it for a server on 127.0.0.1: this holds it to that when the package is updated. The
+    Rust brain answers the same (mcp_e2e.rs), and also takes this computer's names without a port."""
+    import httpx
+    import secrets
+
+    token = secrets.token_hex(32)
+    monkeypatch.setenv("SKYNET_MCP_TOKEN", token)
+
+    async def run():
+        app = build(http=True).streamable_http_app()
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8766") as c,
+        ):
+            headers = [("Authorization", "Bearer " + token), ("Accept", "application/json, text/event-stream")]
+            listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+            others = ("evil.example", "evil.example:8766", "127.0.0.1.evil.example:8766", "192.168.1.5:8766", "")
+            for host in others:
+                refused = await c.post("/mcp", headers=[*headers, ("Host", host)], json=listing)
+                assert refused.status_code == 421 and "skynet_observe" not in refused.text, host
+            for host in ("127.0.0.1:8766", "localhost:8766", "[::1]:8766"):
+                served = await c.post("/mcp", headers=[*headers, ("Host", host)], json=listing)
+                assert served.status_code == 200 and "skynet_observe" in served.text, host
+
+    asyncio.run(run())
+
+
 def test_sdk_tools():
     async def run():
         async with (
