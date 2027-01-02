@@ -105,7 +105,7 @@ it, and leave the PC alone.
 
 | Do this | This should happen | What happened (date, version, yes or no) |
 |---|---|---|
-| In PowerShell, in SkyNet's folder: `powershell -ExecutionPolicy Bypass -File clients\scripts\desktop-checks.ps1` | It ends with a table without failures, saved on your desktop. Paste the table into [`windows-verification.md`](windows-verification.md). | |
+| In PowerShell, in SkyNet's folder: `powershell -ExecutionPolicy Bypass -File clients\scripts\desktop-checks.ps1` | It ends with a table without failures, saved on your desktop. Paste the table into [`windows-verification.md`](windows-verification.md). | 2027-01-02, Windows 11 (build 26300), commit 0501992, before the last changes of 0.4.0: no. `capture_windows` 7 of 8 (a fault, fixed since), `e2e_background` 33 of 41 while other builds were running on the PC, then 41 of 41 twice, `e2e_windows` 6 of 6. Not yet run with 0.4.0 as released. |
 
 ## Only the owner of the repository (about 60 minutes each, once)
 

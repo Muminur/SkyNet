@@ -45,9 +45,9 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
 | Monitors | `EnumDisplayMonitors`, `GetMonitorInfoW` (`MONITORINFOEXW`), `GetDpiForMonitor` (effective DPI), `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo` (the monitor's name and device path) | `monitors.rs` (names, keys, ids that stay with each monitor, which streams a new layout closes), core `displays.rs` (the monitor under a point, the display rule) |
 | Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG; a stream with nothing new from Windows reuses its last frame; when the newest picture Windows queued is from before the look, a newer one is waited for up to 50 ms; the queue is emptied whenever a picture arrives, since Windows drops what comes while it is full, and a frame says when its pixels were taken; the JPEG is made only for a frame that is sent; a stream that Windows closed, that fails or that nobody read for 5 s is opened again, and a graphics device that is gone (a GPU reset, a driver update) is replaced, so an old picture never stands for the screen | `frame.rs` (`stream_state`, crop, downscale to 1920 wide), core `frame_gate.rs` (unchanged frames are not sent again) |
-| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window means no frame; a window that closed meanwhile, such as a menu, is left out; a dialog that Windows.Graphics.Capture refuses (Windows Server 2022 does, for windows with an owner) is printed with `PrintWindow`, which also gives its own pixels only, except one that is protected from capture, see-through or drawn at another scale than its monitor's; one that cannot be captured any more is black, a see-through one that never gave a picture is left out (told once in the log, tried again soon, then ever more rarely, at least every 5 s, and never told to the brain as a change of the screen); after a window changed size its first whole picture is waited for up to 200 ms; `Frame.owner` is the target. Who owns each window is checked on every look; the finished frame is used again only while everything that decides its pixels is the same | `frame.rs` (composite, `enough`, `Key`), `winlist.rs` (paint order, `Unseen`) |
+| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window means no frame; a window that closed meanwhile, such as a menu, is left out; a dialog that Windows.Graphics.Capture refuses (Windows Server 2022 does, for windows with an owner) is printed with `PrintWindow`, which also gives its own pixels only, except one that is protected from capture, see-through or drawn at another scale than its monitor's; one that cannot be captured any more is black; the picture of a see-through window with an alpha of its own (`WS_EX_LAYERED` without `SetLayeredWindowAttributes`: it draws with `UpdateLayeredWindow`, or has not drawn yet) is laid over the target's windows below it as Windows lays it over them on the screen, so the window below shows where it has drawn nothing, and half of it where it is half there (Windows 11 sends a picture with nothing in it of a window that never painted; before, such a picture was painted solid, black where nothing was drawn); a see-through window that Windows itself fades or cuts a colour out of (`SetLayeredWindowAttributes`) is painted solid, as before; a see-through one that Windows gives no picture of is left out, with what it has drawn (Windows Server 2022 took no capture of any see-through window of the tests, with an owner or without; told once in the log, tried again soon, then ever more rarely, at least every 5 s, and never told to the brain as a change of the screen); after a window changed size its first whole picture is waited for up to 200 ms; `Frame.owner` is the target. Who owns each window is checked on every look; the finished frame is used again only while everything that decides its pixels is the same | `frame.rs` (composite, `enough`, `Key`), `winlist.rs` (paint order, `Unseen`) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
-| Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, each asked for `IsPassword` again right before (a field can turn into a password field after the tree was read, and one that cannot answer for itself, or whose search fails, counts as one), never for a password field or under one. An editable combo box answers with the text of the edit inside it and says itself that it is no password field, so everything inside a field is asked too, and one password field there makes the whole field count as one. Once a value was asked for the check is made again, and the value is dropped when the field is a password field then or cannot answer. It is the same check as before the read; when the read has taken 4 s by then (6 s for a field that one step showed to hold nothing) the value is dropped and the field is marked `unread`. A field that cannot be seen is not read at all and is marked `unread`, and `type #N` refuses it (`uia::can_be_seen`): one without a size, and, in a window whose tree holds a password field, one with `IsOffscreen` or wholly outside the rectangle of the nearest top-level window around it (a classic control there does not say `IsOffscreen`; a dialog is also listed inside the window that owns it). By the same rule a text (label) there loses its name, and so does everything inside a field that cannot be seen. Some login windows bind a second text box to the password for "show password"; hidden, it is still in the tree and gives its text to whoever asks. In a window without a password field a field that is only scrolled away keeps its text. Not known: a copy that is transparent, behind something, one pixel in size, a classic control cut off by its parent panel but inside the window, or in another top-level window than the password field, and a web page whose only password input is switched to plain text, which has no password field meanwhile. A field is not searched when it holds more than 25 elements and the fields of that size searched in the read would together hold more than a tenth of the elements read (inside a searched field: when it holds more than 25), or when the read has already taken 4 s. Its value is then not requested, unless nothing at all is inside it, which one step shows (until the read has taken 6 s); that also goes for a field inside one that was not searched. Such a field is still listed, marked `unread` (the model sees `(text not read)`, so it does not look empty), and `type #N` on it still works. A combo box over the 25 with at most 25 elements beside its list, entries right under it included, is checked another way before the 4 s are over: the tree that was read must show no password field inside, and what is right under it is asked and searched now, except inside a list and its entries. `type #N` searches its one field whatever that holds, inside its 8 s limit, and makes the check last, right before it reads the current text, and once more after that: a password field then is refused and nothing is written. Limits: UI Automation has no call that checks and reads at once, so a field that is masked and unmasked again between the two checks is still read (its text is on the screen then), a password field inside the list part of a combo box over the 25 is missed when it appears or is masked after the tree was read, when only the raw view shows it, or when Windows left it out of the tree (see Known limit: many child windows, below), one the app does not report is not known, an element inside a field that cannot answer may be skipped by Windows during the search without an error, `type #N` does not ask the elements above the field again (the tree is read again right before it), and names and help texts are read for every control, so a secret an app puts there is seen. A field known to be a password field is never acted on by element. Typed keys are checked too, before they are posted, in Background and Drive (see Password fields and typed keys, below) | `uia.rs` (`reads_value`, `can_be_seen`, `Time`, `look`, `field_answer`, `live_answer`, `password_now`, `checked_value`, `plan_act`), `win/ax.rs`, `secure.rs`, `win/input.rs` |
+| Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, each asked for `IsPassword` again right before (a field can turn into a password field after the tree was read, and one that cannot answer for itself, or whose search fails, counts as one), never for a password field or under one. An editable combo box answers with the text of the edit inside it and says itself that it is no password field, so everything inside a field is asked too, and one password field there makes the whole field count as one. Once a value was asked for the check is made again, and the value is dropped when the field is a password field then or cannot answer. It is the same check as before the read; when the read has taken 4 s by then (6 s for a field that one step showed to hold nothing) the value is dropped and the field is marked `unread`. A field that cannot be seen is not read at all and is marked `unread`, and `type #N` refuses it (`uia::can_be_seen`): one without a size, and, in a window whose tree holds a password field, one with `IsOffscreen` or wholly outside the rectangle of the nearest top-level window around it (a classic control there does not say `IsOffscreen`; a dialog is also listed inside the window that owns it). By the same rule a text (label) there loses its name, and so does everything inside a field that cannot be seen. A button, a link, a list row or a table cell keeps its name, also when it cannot be seen: the brain's safety check judges `press #N` by the name, and a "Delete" that lost it would be pressed unasked. So a hidden copy of the password that is the text of such a control is listed (a known gap, in every app). Some login windows bind a second text box to the password for "show password"; hidden, it is still in the tree and gives its text to whoever asks. In a window without a password field a field that is only scrolled away keeps its text. Not known: a copy that is transparent, behind something, one pixel in size, a classic control cut off by its parent panel but inside the window, or in another top-level window than the password field, and a web page whose only password input is switched to plain text, which has no password field meanwhile. A field is not searched when it holds more than 25 elements and the fields of that size searched in the read would together hold more than a tenth of the elements read (inside a searched field: when it holds more than 25), or when the read has already taken 4 s. Its value is then not requested, unless nothing at all is inside it, which one step shows (until the read has taken 6 s); that also goes for a field inside one that was not searched. Such a field is still listed, marked `unread` (the model sees `(text not read)`, so it does not look empty), and `type #N` on it still works. A combo box over the 25 with at most 25 elements beside its list, entries right under it included, is checked another way before the 4 s are over: the tree that was read must show no password field inside, and what is right under it is asked and searched now, except inside a list and its entries. `type #N` searches its one field whatever that holds, inside its 8 s limit, and makes the check last, right before it reads the current text, and once more after that: a password field then is refused and nothing is written. Limits: UI Automation has no call that checks and reads at once, so a field that is masked and unmasked again between the two checks is still read (its text is on the screen then), a password field inside the list part of a combo box over the 25 is missed when it appears or is masked after the tree was read, when only the raw view shows it, or when Windows left it out of the tree (see Known limit: many child windows, below), one the app does not report is not known, an element inside a field that cannot answer may be skipped by Windows during the search without an error, `type #N` does not ask the elements above the field again (the tree is read again right before it), and names and help texts are read for every control, so a secret an app puts there is seen. A field known to be a password field is never acted on by element. Typed keys are checked too, before they are posted, in Background and Drive (see Password fields and typed keys, below) | `uia.rs` (`reads_value`, `can_be_seen`, `Time`, `look`, `field_answer`, `live_answer`, `password_now`, `checked_value`, `plan_act`), `win/ax.rs`, `secure.rs`, `win/input.rs` |
 | State for the brain | The app in front (`GetForegroundWindow`; behind SkyNet's own window, the one that gets the front back), the focused element (`GetFocusedElement` in Drive, the focused control of the target in Background: one element and its parents, no search of the window, on a thread of its own for at most 1 s; a dialog, a page or a failed read is "unknown") and, with a request only, the pointer and the app under it. The core decides what of it is sent (`privacy.rs`) | `win/focus.rs` |
 | Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue` (not for a classic edit control: see Typing by element number, below), `SetFocus` (not in Background: a focus, or a press on a text field, is refused there with `background_focus`); raw lines as messages posted to the target's own windows. A mouse point goes to the target's control under it: `WindowFromPoint` where the target is on top, else a search of the target's own windows, so clicks and scrolls work while another app covers it and never reach a window of another app. A point where another process draws inside the target (an embedded web view) is refused: use its numbered elements. Keys go to the focused control of the target window the last Background click landed in, else of its topmost window (the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then the clicked control). A minimized target is shown again without activating it and placed behind the other windows (`winlist::window_to_restore`; a trace of the foreground window during the restore, on the fixture, showed no change); the session stays with the instance it bound while that still runs, and binds the new one after it was closed and reopened. The pointer never moves. Posted messages cannot carry modifier keys, so shortcuts with Ctrl, Alt, Shift or Win are refused and need drive mode; plain keys work. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
 | Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause (one burst lost and repeated characters in Windows 11 Notepad, public #939), shorter for lines over 801 characters so all pauses of a line stay within 12 s (6 ms at the 2,000-character cap); before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; in full screen no key goes out while a window of SkyNet itself is in front, and nothing is pressed or scrolled on one; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `wheel_deltas`, `modifier_guard`, `require_on_target`, `refuse_own_windows`) |
@@ -123,10 +123,47 @@ capability), so the brain asks the user first, with confirmations off too.
   failing or timing out is unknown too. Drive reads the system focus only.
   The field's value is never read.
 - A browser (window classes `Chrome_*` and `Mozilla*`, also inside another
-  app) builds its page's tree only once it is asked. While the page is not
+  app, or the frameworks `Chrome` and `Gecko`, which the window or its focused
+  element names) builds its page's tree only once it is asked. While the page is not
   in the tree, or the focus is the browser's window, its pane or an empty
   document, SkyNet asks again for up to 1.5 s, and then the focus is unknown.
   With the page there, its body is an ordinary place to press keys.
+- Not so in Firefox. Firefox 127.0 said that its page had the focus while the
+  page's password input had it, and a key sent then went into that input
+  (`tests/real_apps`; why was not found out). So in a Firefox window that holds
+  a password field, a focus on the page is unknown, in Background and in Drive:
+  the line is refused and the person is asked, also where the keys would only
+  have scrolled the page. The same goes for a focus on a part of the page that
+  takes no keys itself: everything but a text field, combo box, spinner,
+  button, link, check box, radio button, slider, tab and menu item
+  (`secure::takes_keys`). A row or an item of a list or tree and a cell of a
+  table are not in that list, because a field can be inside them. Without a
+  password field in the
+  window these are ordinary places there too. Limit: when Firefox names one of
+  the controls in that list while a password field has the focus, SkyNet
+  believes it (never seen).
+  Firefox 127.0 also reported a text of a page as an edit control named by the
+  text, so there a field nobody can see beside a password field
+  loses its name, as a text does in every app.
+- How Gecko, Firefox's engine, is recognised (`secure::Engine`): by a window
+  class `Mozilla*` or by the framework `Gecko`, either is enough. For the
+  focus, in Background and in Drive: the class of the window the keys go to, of
+  one around it or of a visible one inside it, the framework that window or its
+  top-level window names,
+  and the class and the framework of the focused element. For the names in the
+  element list: the class of the top-level window or of a window inside it
+  that the element is in, and the element's own framework. Only Firefox was
+  checked (`docs/windows-verification.md`), not Thunderbird, Tor Browser,
+  LibreWolf or another program with that engine.
+- While Drive types a text, the focus is looked at again before each space and
+  every 250 ms. A focus that was unknown at the start (a page as a whole) and
+  still is, or that Firefox puts on a row or a cell, gets the whole password
+  check again, at most every 250 ms and never
+  past the end of the line, and only "no password field" lets the text go on
+  (a check without an answer is made once more). In Firefox that is a search of
+  the window each time, so a long text typed into a page as a whole takes
+  longer there, and on a very large page it can reach the limit of 20 s and
+  stop part way.
 - Drive looks again right after each check, before the keys go out: a key or
   click of the user, a held modifier or another window in front since the
   check began stops the line.
@@ -367,11 +404,32 @@ $env:SKYNET_WINDOWS_E2E='1'; $env:SKYNET_BRAIN_EXE='<path to skynet-brain.exe>'
 cargo test --locked --manifest-path clients/Cargo.toml -p skynet-windows --test e2e_background -- --test-threads=1
 ```
 
+Its `real_apps` tests make the password checks again in apps that are not the
+fixture: a WPF window, and a page of their own in each of Microsoft Edge,
+Google Chrome, Brave and Mozilla Firefox that the PC has. Firefox gets the
+first part only (the password is never read, and no key is typed without a
+yes), because it does not tell which field of its page has the focus. Each
+browser is started with a new, empty profile folder, without first-run pages
+and without network, and is ended with everything it started. A browser that is not
+installed is no failure: its test prints "skipped: ... is not installed" and
+passes, also with `SKYNET_REQUIRE_E2E=1`. CI fails for every such line that
+`scripts/ci/rust_skips.py` does not list with its reason (GitHub's runner has
+no Brave), and `clients/scripts/desktop-checks.ps1` names those browsers in its
+table.
+
 `tests/capture_windows.rs` (same variables, same rules; it sends no input)
 reads the pixels of real captures: the badge and the drawings are on screen
 and in no frame, a Private frame holds the app alone at its place and is whole
-after the window grew, a window that never paints covers nothing and holds nothing
-up, no frame is older than it says, and an unchanged app is neither put
+after the window grew, a see-through window that never painted covers nothing
+and holds nothing up (the frame shows the window below it, as the screen does,
+whether this Windows has no picture of such a window or one with nothing in
+it: the test asks Windows which, reads the screen too, and looks all the while
+until the window paints), a see-through window that gives Windows its picture
+itself shows the window below it as the screen does (drawn by the alpha of
+each pixel, all solid, and with one colour cut out; where Windows has no
+picture of such a window it has to be left out and the log has to say so), no
+frame is older
+than it says, and an unchanged app is neither put
 together nor encoded again (with the times before and after). Run it with
 `--test capture_windows -- --test-threads=1 --nocapture`.
 
@@ -387,8 +445,19 @@ has the dates, builds and results; in short:
 - On GitHub's Windows Server 2022 runner, which has a real, unlocked desktop
   with one monitor: every gated test (`e2e_background`, `e2e_windows`,
   `capture_windows`, `brain_platform`), for every pull request. A test that
-  would skip fails there. The targets are the fixture, a page of the tests' own
-  in Edge and a WPF window of their own, never another program of a person.
+  would skip fails there (the test of a browser that machine does not have,
+  Brave, says so instead). The targets are the fixture, a page of the tests' own
+  in Edge, Chrome and Firefox and a WPF window of their own, never another
+  program of a person.
+- On a Windows 11 PC, on 2027-01-02, at commit 0501992: `tests/e2e_windows.rs`
+  passed 6 of 6 in two runs, and `tests/e2e_background.rs` 41 of 41 in two
+  runs, after a first run in which 8 failed while other builds were running on
+  the PC.
+- On a Windows 11 PC, on 2027-01-02: the password tests of `tests/real_apps`
+  with that page in Edge, Chrome and Brave and with the WPF window passed. In
+  Firefox 127.0 the test of the other browsers does not pass (Firefox does not
+  tell which field has the focus); a test of its own, that the password is not
+  read and no key is typed without a yes, passed.
 - On a Windows 10 PC, with the installed app (earlier builds): capture of the
   full screen and of one app's windows (Private mode, with Windows' yellow
   border), JPEG frames, UI Automation reads, Background messages posted into
@@ -400,9 +469,19 @@ has the dates, builds and results; in short:
   blocked by a locked desktop (twice on the evening of 2026-12-19 and once on
   2026-12-20, on slightly older code, and nine times on 2026-12-20, on the
   final code): each had 22 stop at the "desktop is locked" check and 1, which
-  does not need the desktop, pass. So no run of the later tests on a person's
-  PC is on record. `clients/scripts/desktop-checks.ps1` runs them there: it
+  does not need the desktop, pass. `clients/scripts/desktop-checks.ps1` runs them: it
   moves the real mouse and presses real keys, and asks before it starts.
+- On a Windows 11 Pro PC (build 26300, one monitor, 100 % scaling), on
+  2027-01-02, `tests/capture_windows.rs`: 7 of the 8 tests it had passed on
+  commit 0501992 and the one about a window that never painted failed, twice
+  the same way. Windows 11 sends a picture of such a window where Windows
+  Server 2022 takes no capture of it, and SkyNet painted that picture as a
+  black block over the window below. With that put right, and a ninth test
+  for a see-through window that has drawn something, all 9 passed there on
+  commit 2fe644d, in four runs in a row. In five of the eight runs before,
+  while the change was made, the test about the badge stopped at its own
+  check, because the mouse pointer was at an edge of the screen.
+  `docs/windows-verification.md` has the pixels and the limits that stand.
 - On a Windows 11 PC the 0.2.0 setup was installed, started and looked
   through (by 2026-12-21), and a newer build installed (2026-12-22).
 - SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with
@@ -415,9 +494,11 @@ has the dates, builds and results; in short:
 
 Not confirmed on a person's PC: Drive beyond its consent dialog (SendInput, takeover by
 mouse moves, letting go on Quit, drags on mixed-DPI monitors, several
-monitors), password fields in other people's pages and apps, Esc twice and
+monitors) but for what `tests/e2e_windows.rs` does in the fixture, password
+fields in other people's pages and apps, Esc twice and
 Ctrl+Space with the current build, Live against a real Gemini or OpenAI
-account, and `tests/e2e_windows.rs`. What a person can check, step by step:
+account, and the real-desktop tests on the code of 0.4.0 as released. What a
+person can check, step by step:
 `docs/owner-checks.md`. The OS-neutral modules listed above are tested with
 fakes on any OS.
 

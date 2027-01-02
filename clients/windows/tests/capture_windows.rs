@@ -1,7 +1,8 @@
 //! The pixels of real captures on a real, unlocked Windows desktop, read
 //! before they are encoded (`WinCapture::pixels`): SkyNet's own badge and
 //! drawings are not in them, a Private frame holds the app's windows and
-//! nothing of what covers them, is whole after a window grew, is not older
+//! nothing of what covers them, is whole after a window grew, shows below a
+//! see-through window of the app what the screen shows there, is not older
 //! than it says, and costs nothing while nothing changes.
 //!
 //! Only the fixture processes this test starts and windows of this test's own
@@ -17,30 +18,44 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::{Capture, Seen};
 use skynet_client_core::draw::{Companion, DrawLine, Drawing, Overlay, Scene, Shape};
 use skynet_client_core::privacy::{CapturePlan, CaptureScope, TargetBinding, plan_capture};
-use skynet_windows::frame::Bgra;
+use skynet_windows::frame::{self, Bgra};
 use skynet_windows::win::capture::WinCapture;
 use skynet_windows::win::overlay::{BADGE, WinOverlay};
 use skynet_windows::win::{self, probe};
 use skynet_windows::winlist::RawWindow;
-use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::{COLORREF, FILETIME, HMODULE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
+    CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowDisplayAffinity,
     MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowPos,
     TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WNDCLASSW, WS_EX_LAYERED, GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, PostMessageW, WM_APP, WS_EX_NOACTIVATE,
+    ULW_ALPHA, ULW_COLORKEY, ULW_OPAQUE, UpdateLayeredWindow, WINDOW_EX_STYLE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
-use windows::core::w;
+use windows::core::{Interface, w};
 
 #[path = "../../core/tests/gated/mod.rs"]
 mod gated;
@@ -184,7 +199,11 @@ const COVER: [u8; 3] = [255, 0, 255];
 struct Cover(HWND);
 
 impl Cover {
-    fn new([x, y, w, h]: [i32; 4]) -> Cover {
+    fn new(at: [i32; 4]) -> Cover {
+        Cover::styled(at, WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+    }
+
+    fn styled([x, y, w, h]: [i32; 4], ex_style: WINDOW_EX_STYLE) -> Cover {
         // SAFETY: a plain top-level window of this thread.
         unsafe {
             let instance = GetModuleHandleW(None).unwrap();
@@ -196,7 +215,7 @@ impl Cover {
                 ..Default::default()
             }); // 0 when a test before registered it: fine
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                ex_style,
                 w!("SkyNetCaptureCover"),
                 w!("SkyNet capture cover"),
                 WS_POPUP | WS_VISIBLE,
@@ -436,31 +455,135 @@ fn a_private_frame_is_the_app_alone_at_its_place_and_whole_after_it_grew() {
     check(&c, region, b, "after it moved");
 }
 
+/// What Windows itself has of a window, asked with a capture of this test's
+/// own (nothing of SkyNet's is in it): how long its first picture took, or
+/// why there is none.
+fn windows_has_a_picture(hwnd: HWND, wait: Duration) -> Result<Duration, String> {
+    let told = |what: &'static str| move |e: windows::core::Error| format!("{what}: {e}");
+    // SAFETY: valid out pointers, and a window of a fixture this test started.
+    unsafe {
+        let mut device: Option<ID3D11Device> = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .expect("a D3D11 device");
+        let dxgi: IDXGIDevice = device.expect("a D3D11 device").cast().unwrap();
+        let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi).and_then(|d| d.cast()).unwrap();
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().unwrap();
+        let item: GraphicsCaptureItem = interop.CreateForWindow(hwnd).map_err(told("Windows takes no capture of it"))?;
+        let size = item.Size().map_err(told("no size"))?;
+        let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, format, 1, size).map_err(told("no frame pool"))?;
+        let session = pool.CreateCaptureSession(&item).map_err(told("no capture session"))?;
+        session.StartCapture().map_err(told("the capture did not start"))?;
+        let begun = Instant::now();
+        let took = loop {
+            // A picture with pixels, as SkyNet counts them (`frame::has_pixels`).
+            let size = pool.TryGetNextFrame().and_then(|f| f.ContentSize());
+            if size.is_ok_and(|s| frame::has_pixels(s.Width, s.Height)) {
+                break Ok(begun.elapsed());
+            }
+            if begun.elapsed() >= wait {
+                break Err(format!("Windows sent no picture of it in {wait:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let _ = session.Close();
+        let _ = pool.Close();
+        took
+    }
+}
+
+/// Of two points in one part of a window, the one further from the pointer:
+/// Windows draws the pointer into its pictures, of the screen and of a window.
+fn clear_of(pointer: (f64, f64), a: (i32, i32), b: (i32, i32)) -> (i32, i32) {
+    let far = |p: (i32, i32)| (p.0 as f64 - pointer.0).hypot(p.1 as f64 - pointer.1);
+    if far(a) >= far(b) { a } else { b }
+}
+
+/// A see-through window that never said how it looks is on screen as far as
+/// every call can tell, and the screen shows what is below it. What Windows
+/// makes of a capture of it differs:
+///
+/// - Windows Server 2022 (the CI job) takes no capture of the fixture's one
+///   at all. SkyNet leaves it out and says so once.
+/// - Windows 11 (seen on build 26300) sends a picture at once, with nothing
+///   in it. SkyNet lays it over the windows below, where it covers nothing.
+///
+/// Which of the two this Windows does is asked of Windows itself, and then
+/// the frame has to show what the screen shows, on either.
 #[test]
 fn a_window_that_never_painted_covers_nothing_and_holds_nothing_up() {
     let Some(_desktop) = enabled() else { return };
-    let fx = Fixture::start(&["--unpainted=9000"]);
+    const WHITE: [u8; 3] = [255, 255, 255];
+    let pictured = {
+        let other = Fixture::start(&["--unpainted=0"]);
+        let second = other.window("SkyNetFixtureUnpainted");
+        // As long as SkyNet waits for the first picture of a window.
+        windows_has_a_picture(probe::hwnd(second.hwnd), frame::FIRST_WAIT)
+    };
+    eprintln!("Windows itself, asked for a picture of a window that never painted: {pictured:?}");
+
+    // Topmost: the screen shows it, whatever else is open.
+    let fx = Fixture::start(&["--topmost", "--unpainted=9000"]);
     fx.window("SkyNetFixtureUnpainted"); // on screen as far as every call can tell
     let mut c = WinCapture::new(Some(fx.target)).unwrap();
+    // Global points in the main window, where the second one covers it, and in the second alone.
+    let pointer = c.pointer().expect("the pointer");
+    let main = clear_of(pointer, (420, 300), (300, 300));
+    let both = clear_of(pointer, (530, 215), (530, 305));
+    let alone = clear_of(pointer, (650, 350), (600, 230));
+    let bounds = c.display_bounds(1).unwrap();
+    let whole = plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+    let mut screen = WinCapture::new(None).unwrap();
+    let mut on_screen = |points: &[(i32, i32)]| -> Vec<[u8; 3]> {
+        screen.look(1, &whole).unwrap();
+        let img = screen.pixels().expect("not encoded yet");
+        points.iter().map(|p| at(img, p.0 - bounds[0] as i32, p.1 - bounds[1] as i32)).collect()
+    };
+    // What a person sees, once Windows has put the new windows on the screen.
+    let end = Instant::now() + Duration::from_secs(2);
+    let shown = loop {
+        let shown = on_screen(&[main, both, alone]);
+        if shown[..2] == [WHITE, WHITE] || Instant::now() >= end {
+            break shown;
+        }
+        pump(100);
+    };
+    eprintln!("the pointer is at {pointer:?}; the screen at {:?}: {shown:?}", [main, both, alone]);
+    assert_eq!(shown[..2], [WHITE, WHITE], "the screen shows the main window whole: nothing of the second one");
+
     let begun = Instant::now();
     let (look, region) = fx.look(&mut c);
     let first = begun.elapsed();
     let notes = c.notes();
     eprintln!("the first look took {first:?}; notes {notes:?}");
     assert!(first < Duration::from_millis(3500), "{first:?}");
-    assert!(
-        notes.iter().any(|n| n.contains("gives no picture and is left out")),
-        "Windows gave a picture of a window that never painted, so this test shows nothing: {notes:?}"
-    );
+    let left_out = notes.iter().filter(|n| n.contains("gives no picture and is left out")).count();
+    match &pictured {
+        // Its picture was there: nothing is left out, nothing is told, and
+        // the look did not sit out the wait for a first picture.
+        Ok(_) => {
+            assert!(notes.is_empty(), "Windows has a picture of it, and it is not in the frame: {notes:?}");
+            assert!(first < frame::FIRST_WAIT, "a picture that was there was waited for: {first:?}");
+        }
+        Err(_) => assert_eq!(left_out, 1, "Windows has no picture of it, and the log does not say so once: {notes:?}"),
+    }
     assert!(look.blind.is_empty(), "nothing in the frame is unknown");
-    // Global points in the main window, where the second one covers it, and in the second alone.
-    let (main, both, alone) = ((420, 300), (530, 250), (650, 350));
     let pixel = |c: &WinCapture, region: [f64; 4], p: (i32, i32)| {
         at(c.pixels().expect("not encoded yet"), p.0 - region[0] as i32, p.1 - region[1] as i32)
     };
-    assert_eq!(pixel(&c, region, main), [255, 255, 255], "the window that can be captured is there");
-    assert_eq!(pixel(&c, region, both), [255, 255, 255], "as on the screen: the window below shows");
-    assert_eq!(pixel(&c, region, alone), [0, 0, 0]);
+    assert_eq!(pixel(&c, region, main), WHITE, "the window that can be captured is there");
+    assert_eq!(pixel(&c, region, both), WHITE, "as on the screen: the window below shows");
+    assert_eq!(pixel(&c, region, alone), [0, 0, 0], "nothing of the app is there, whatever the screen has behind it");
     for i in 0..8 {
         std::thread::sleep(Duration::from_millis(100));
         let begun = Instant::now();
@@ -469,20 +592,254 @@ fn a_window_that_never_painted_covers_nothing_and_holds_nothing_up() {
     }
     assert!(c.notes().is_empty(), "told once");
 
-    // It paints at last: it is in the next frame.
-    fx.wait_for("painted");
-    let end = Instant::now() + Duration::from_secs(8);
+    // It paints at last: it is in the next frame. Looked at all the while
+    // and often, as a session does: it says how it looks a moment before its
+    // picture comes, and until then the main window below it stays whole, as
+    // on the screen.
+    let end = Instant::now() + Duration::from_secs(20);
     let mut notes = Vec::new();
+    let mut looks = 0;
     loop {
-        pump(100);
         let (_, region) = fx.look(&mut c);
         notes.extend(c.notes());
-        if pixel(&c, region, alone) == [255, 255, 255] {
+        looks += 1;
+        assert_eq!(pixel(&c, region, both), WHITE, "look {looks}: something that is not on the screen covers the main window");
+        if pixel(&c, region, alone) == WHITE {
             break;
         }
         assert!(Instant::now() < end, "its first picture never came: {notes:?}, {:?}", pixel(&c, region, alone));
+        pump(5);
     }
-    assert!(notes.iter().any(|n| n.contains("is captured now")), "{notes:?}");
+    fx.wait_for("painted");
+    eprintln!("after it painted: in the frame at look {looks}; notes {notes:?}");
+    // "Captured now" is told of a window that was left out, and of no other.
+    let captured_now = notes.iter().filter(|n| n.contains("is captured now")).count();
+    assert_eq!(captured_now, usize::from(pictured.is_err()), "{notes:?}");
+    assert_eq!(notes.len(), captured_now, "{notes:?}");
+    loop {
+        let shown = on_screen(&[main, both, alone]);
+        if shown == [WHITE; 3] {
+            break;
+        }
+        assert!(Instant::now() < end, "the screen does not show the window that painted: {shown:?}");
+        pump(100);
+    }
+}
+
+/// The bands of a [`Glass`], left to right, as blue, green, red and alpha
+/// with the colours multiplied by the alpha: nothing, green that lets half of
+/// what is below it through, and solid green.
+const GLASS: [[u8; 4]; 3] = [[0, 0, 0, 0], [0, 128, 0, 128], [0, 255, 0, 255]];
+
+/// How a [`Glass`] tells Windows which of its pixels are there.
+#[derive(Debug, Clone, Copy)]
+enum Drawn {
+    /// As much of each as its alpha says (ULW_ALPHA).
+    Alpha,
+    /// All of them, whatever their alpha says (ULW_OPAQUE).
+    Solid,
+    /// All but the black ones (ULW_COLORKEY).
+    Keyed,
+}
+
+/// The styles of the two windows one test looks at: topmost and never
+/// activated, as a [`Cover`], but no tool windows, so that a Windows that
+/// takes no capture of them does not do so for that. (Windows Server 2022
+/// takes none of the see-through one either way.)
+const PLAIN: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0);
+
+/// A topmost see-through window of this test that gives Windows its picture
+/// itself (UpdateLayeredWindow), never activated.
+struct Glass(HWND);
+
+impl Glass {
+    fn new([x, y, w, h]: [i32; 4], drawn: Drawn) -> Glass {
+        // SAFETY: a plain top-level window of this thread, and a bitmap of this
+        // call's own that is written while it exists and released with its DC.
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap();
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(plain),
+                hInstance: instance.into(),
+                lpszClassName: w!("SkyNetCaptureGlass"),
+                ..Default::default()
+            }); // 0 when a test before registered it: fine
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | PLAIN,
+                w!("SkyNetCaptureGlass"),
+                w!("SkyNet capture glass"),
+                WS_POPUP | WS_VISIBLE,
+                x,
+                y,
+                w,
+                h,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("glass window");
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dc = CreateCompatibleDC(None);
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).expect("bitmap");
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut [u8; 4], (w * h) as usize);
+            for (i, pixel) in pixels.iter_mut().enumerate() {
+                *pixel = GLASS[(i as i32 % w * 3 / w) as usize];
+            }
+            let old = SelectObject(dc, bitmap.into());
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let (at, size) = (POINT { x, y }, SIZE { cx: w, cy: h });
+            let how = match drawn {
+                Drawn::Alpha => ULW_ALPHA,
+                Drawn::Solid => ULW_OPAQUE,
+                Drawn::Keyed => ULW_COLORKEY,
+            };
+            // The colour that is cut out with ULW_COLORKEY: black.
+            let key = COLORREF(0);
+            UpdateLayeredWindow(hwnd, None, Some(&at), Some(&size), Some(dc), Some(&POINT::default()), key, Some(&blend), how)
+                .expect("UpdateLayeredWindow");
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            pump(200);
+            Glass(hwnd)
+        }
+    }
+}
+
+impl Drop for Glass {
+    fn drop(&mut self) {
+        // SAFETY: this test's own window.
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+/// A magenta window and a [`Glass`] over its lower part, which also reaches
+/// below it, on a thread of their own that answers for them while the test
+/// looks: where Windows takes no capture of a window SkyNet prints it, and a
+/// window that is printed has to answer.
+struct Pair {
+    /// The glass, as a number: a window handle does not go from thread to thread.
+    glass: isize,
+    done: Option<Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Pair {
+    fn new(drawn: Drawn) -> Pair {
+        let (done, ended) = channel::<()>();
+        let (made, ready) = channel();
+        let thread = std::thread::spawn(move || {
+            let _lower = Cover::styled([140, 140, 460, 200], PLAIN); // to x 600, y 340
+            let glass = Glass::new([200, 240, 360, 220], drawn); // to x 560, y 460: three bands of 120
+            made.send(glass.0.0 as isize).unwrap();
+            // Until the test lets go of them. Both are destroyed here, by their own thread.
+            while ended.recv_timeout(Duration::from_millis(5)) == Err(RecvTimeoutError::Timeout) {
+                pump(0);
+            }
+        });
+        Pair { glass: ready.recv().expect("the two windows"), done: Some(done), thread: Some(thread) }
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        drop(self.done.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A see-through window that gives Windows its picture itself covers the
+/// window below it as far as it says: not at all where it drew nothing, half
+/// where it is half there, all of it where it says that it is solid or where
+/// only one colour is cut out. SkyNet's frame has to show there what the
+/// screen shows. The test looks at two windows of its own: a magenta one, and
+/// over its lower part a [`Glass`], which also reaches below it.
+///
+/// Where Windows takes no capture of the glass, SkyNet cannot know how it
+/// looks: it is left out, the log says so, and the window below is whole.
+#[test]
+fn a_see_through_window_shows_the_window_below_it_as_the_screen_does() {
+    let Some(_desktop) = enabled() else { return };
+    let pid = std::process::id();
+    let me = TargetBinding { pid, start_time: probe::start_time(pid).expect("this process") };
+    let mut screen = WinCapture::new(None).unwrap();
+    // Windows rounds its own way: two steps of a colour are no difference.
+    let same = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2);
+    // What the screen has to show in the three bands, over the magenta window.
+    for (drawn, on_magenta) in [
+        (Drawn::Alpha, [COVER, [127, 128, 127], [0, 255, 0]]),
+        (Drawn::Solid, [[0, 0, 0], [0, 128, 0], [0, 255, 0]]),
+        (Drawn::Keyed, [COVER, [0, 128, 0], [0, 255, 0]]),
+    ] {
+        let pair = Pair::new(drawn);
+        let pictured = windows_has_a_picture(probe::hwnd(pair.glass), frame::FIRST_WAIT);
+        eprintln!("{drawn:?}: Windows itself, asked for a picture of the see-through window: {pictured:?}");
+
+        let mut c = WinCapture::new(Some(me)).unwrap();
+        let pointer = c.pointer().expect("the pointer");
+        // In each band: a point where the glass lies over the magenta window, and one where it is alone.
+        let over = [260, 380, 500].map(|x| clear_of(pointer, (x, 255), (x, 325)));
+        let alone = [260, 380, 500].map(|x| clear_of(pointer, (x, 370), (x, 440)));
+        let bounds = c.display_bounds(1).unwrap();
+        let whole = plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+        screen.look(1, &whole).unwrap();
+        let img = screen.pixels().expect("not encoded yet");
+        let shown = over.map(|p| at(img, p.0 - bounds[0] as i32, p.1 - bounds[1] as i32));
+        eprintln!("{drawn:?}: the pointer is at {pointer:?}; the screen where the glass is over the window, at {over:?}: {shown:?}");
+        for band in 0..3 {
+            let (seen, wanted) = (shown[band], on_magenta[band]);
+            assert!(same(seen, wanted), "{drawn:?}: the screen in band {band} shows {seen:?} and not {wanted:?}: is a window over the test's?");
+        }
+
+        let scope = CaptureScope::Private { display: 1, binding: me, name: "capture_windows".into() };
+        let plan = plan_capture(&scope, bounds, &c.windows()).expect("the test's windows are on screen");
+        let look = c.look(1, &plan).unwrap();
+        let notes = c.notes();
+        let img = c.pixels().expect("not encoded yet");
+        let frame_at = |p: (i32, i32)| at(img, p.0 - plan.region[0] as i32, p.1 - plan.region[1] as i32);
+        let (framed, beside) = (over.map(frame_at), alone.map(frame_at));
+        eprintln!("{drawn:?}: SkyNet's frame there: {framed:?}; where the glass is alone, at {alone:?}: {beside:?}; notes {notes:?}");
+        assert!(look.blind.is_empty(), "{drawn:?}: nothing in the frame is unknown");
+        let left_out = notes.iter().filter(|n| n.contains("gives no picture and is left out")).count();
+        match &pictured {
+            Ok(_) => {
+                assert!(notes.is_empty(), "{drawn:?}: Windows has a picture of it, and it is not in the frame: {notes:?}");
+                for band in 0..3 {
+                    let (has, wanted) = (framed[band], shown[band]);
+                    assert!(same(has, wanted), "{drawn:?}, band {band}: the frame has {has:?}, the screen {wanted:?}");
+                    // Alone it lies over nothing of the app: its own colours on black.
+                    let [b, g, r, _] = GLASS[band];
+                    assert!(same(beside[band], [b, g, r]), "{drawn:?}, band {band} alone: the frame has {:?}", beside[band]);
+                }
+            }
+            Err(_) => {
+                assert_eq!(left_out, 1, "{drawn:?}: Windows has no picture of it, and the log does not say so once: {notes:?}");
+                assert_eq!((framed, beside), ([COVER; 3], [[0, 0, 0]; 3]), "{drawn:?}: the window below is whole, and nothing else is there");
+            }
+        }
+    }
 }
 
 #[test]
