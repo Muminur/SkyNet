@@ -355,11 +355,11 @@ yet: the first can be the one from 0.4.0 to the release after it.
 signs with it. It needs Python 3.11 or later and OpenSSL 3 or later (it finds
 the one in Git for Windows), and `gh`, signed in, to sign a release.
 
-**Once.** Steps 2 and 4 were done on 2027-01-02 for the key `2027-01`. Steps 1
-and 3 leave no trace in the repository, so they are the owner's to check: step
-1 before the first signature is uploaded, step 3 at once (with the key file
-lost, a new key is needed, and people install the first release built with
-that one by hand again). All four are needed again only for a new key.
+**Once.** Steps 2 and 4 were done on 2027-01-02 for the key `2027-01`, and
+immutable releases (step 1) was off that day: leave it off. Step 3 leaves no
+trace in the repository, so it is the owner's to check, at once (with the key
+file lost, a new key is needed, and people install the first release built
+with that one by hand again). All four are needed again only for a new key.
 
 1. In the repository's settings on GitHub, check that **immutable releases**
    is off. The signature is uploaded after the release is public, and an
@@ -374,7 +374,8 @@ that one by hand again). All four are needed again only for a new key.
 3. Copy the `.pem` file to an offline place, such as a USB stick in a drawer.
    The file has no password: whoever has it can sign updates. Never commit it,
    send it or put it in a GitHub secret.
-4. Open a pull request with the changed `src/skynet/update_keys.json`. The key
+4. Open a pull request with the changed `src/skynet/update_keys.json`, and add
+   the key's id to the test of the shipped list in `tests/test_update.py`. The key
    works from the first release built with it. Older versions have no key, so
    people install that release by hand.
 

@@ -243,9 +243,10 @@ certificate or password goes into the repository, an issue or a chat.
 - **The update key,** so that SkyNet can install updates by itself. It is set
   up since 2027-01-02: its public half is in `src/skynet/update_keys.json`, and
   0.4.0 is the first release built with it. The private half stays with the
-  owner: it is not in the repository and not on GitHub. What stays to do: a
-  copy of the key file in an offline place, and one command after each release
-  (`scripts/update_key.py sign-release`). Every step:
+  owner: it is not in the repository and not on GitHub. What stays to do:
+  leave GitHub's immutable releases off (it was off on 2027-01-02), keep a
+  copy of the key file in an offline place, and run one command after each
+  release (`scripts/update_key.py sign-release`). Every step:
   [the update key](clients/app/installer/README.md#the-update-key).
 - **A certificate for the Windows files.** The build has the places where it
   signs, tried with a test certificate. What a real one needs, and the job that
