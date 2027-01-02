@@ -66,8 +66,10 @@ On the real PC the tests were run from the code of pull request 100, one
 after the other, each browser in a window of its own, on a desktop that was
 left to the tests. The four that passed did so four times that day, and never failed: at
 about 11:20 (before the two fixes below), at about 11:38 and 11:51 (with
-them), and from 14:26 to 14:28 at commit f8545fb, the last one that changed
-anything but this page; the Brave test also once more, at 11:17. The
+them), and from 14:26 to 14:28 at commit f8545fb (what came after it in the
+pull request changed nothing these tests run: this page, one line of a Python
+test, and the Linux client's D-Bus crate from `main`); the Brave test also
+once more, at 11:17. The
 orchestrator of that day's work also ran the whole of `e2e_background` on
 that PC twice at commit 0501992, before this change: the Edge and the WPF
 test passed both times.
