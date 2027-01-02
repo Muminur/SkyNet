@@ -327,11 +327,11 @@ fn told(e: &IUIAutomationElement, around: Engine) -> Told {
     // SAFETY: property reads on an element UI Automation gave.
     unsafe {
         let framework = e.CurrentFrameworkId().ok().map(|f| f.to_string());
-        let class = e.CurrentClassName().unwrap_or_default().to_string();
+        let class = e.CurrentClassName().ok().map(|c| c.to_string());
         Told {
             password: e.CurrentIsPassword().ok().map(|b| b.as_bool()),
             control_type: e.CurrentControlType().ok().map(|t| t.0),
-            engine: Engine::told(&class, framework.as_deref(), around),
+            engine: Engine::told(class.as_deref(), framework.as_deref(), around),
         }
     }
 }

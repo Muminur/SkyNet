@@ -224,8 +224,8 @@ impl Typing {
 
     /// Looks at it. An unknown focus at the start (a dialog, a browser's page
     /// as a whole) leaves nothing to compare: then only a password field
-    /// counts, and while the focus stays unknown, or stays in one row or cell,
-    /// the check before the line is made again, which has to say "plain" as it
+    /// counts, and while the focus stays unknown, or is in a row or cell in
+    /// Firefox ([`gecko_item`]), the check before the line is made again, which has to say "plain" as it
     /// did then.
     pub fn check(&mut self, stopped: &dyn Fn() -> bool) -> Result<(), String> {
         self.check_by(stopped, &mut || now(None, stopped), &mut |within| input::drive_focus_kind(within, stopped))
@@ -247,9 +247,9 @@ impl Typing {
         }
         // Still unknown says nothing of a password field: Firefox goes on
         // naming its page when one in it took the focus.
-        // So with a row or a cell, which can have a field inside.
-        let untold = focus == Focused::Unknown && self.start == Focused::Unknown;
-        let blind = !self.secure_ok && (untold || in_one_item(&self.start, &focus));
+        // So with a row or a cell there, which can have a field inside.
+        let untold = focus == Focused::Unknown || gecko_item(&focus);
+        let blind = !self.secure_ok && untold && (self.start == Focused::Unknown || in_one_place(&self.start, &focus));
         // A search of the whole window in Firefox: made no more often than
         // the focus is looked at while letters are typed, and, as above,
         // once more when it has no answer. Never past the end of the line.
@@ -302,12 +302,19 @@ fn in_front_app<T: Send + 'static>(stopped: &dyn Fn() -> bool, work: impl FnOnce
     bounded(&CHECKS, app, READ_DEADLINE, stopped, work).ok()
 }
 
-/// Both are the same row or cell.
-fn in_one_item(start: &Focused, focus: &Focused) -> bool {
+/// At the end of the id of a row or a cell that Gecko draws.
+const IN_GECKO: &str = " gecko";
+
+/// A row or a cell in Firefox, which may be named in place of a field in it.
+/// Any other app names the field.
+fn gecko_item(focus: &Focused) -> bool {
+    matches!(focus, Focused::Element { id, .. } if id.ends_with(IN_GECKO))
+}
+
+/// Both are the same element, whatever its name is by now.
+fn in_one_place(start: &Focused, focus: &Focused) -> bool {
     match (start, focus) {
-        (Focused::Element { id, owner, role, .. }, Focused::Element { id: id2, owner: owner2, .. }) => {
-            matches!(role.as_str(), "row" | "cell") && (id, owner) == (id2, owner2)
-        }
+        (Focused::Element { id, owner, .. }, Focused::Element { id: id2, owner: owner2, .. }) => (id, owner) == (id2, owner2),
         _ => false,
     }
 }
@@ -563,9 +570,10 @@ fn describe(
         }
         let control_type = e.CachedControlType().ok()?.0;
         // (Its own answer, or that of the window it is in. None: not known.)
+        let class = e.CachedClassName().ok().map(|c| c.to_string());
         let framework = e.CachedFrameworkId().ok().map(|f| f.to_string());
         let around = Engine::of(&probe::class_name(root), "");
-        let engine = Engine::told(&text(e.CachedClassName()), framework.as_deref(), around)?;
+        let engine = Engine::told(class.as_deref(), framework.as_deref(), around)?;
         let role = uia::role(control_type);
         // (In Firefox a text or a picture is no more told from a field in the
         // page than the page is. An item is: it may be the highlighted
@@ -598,7 +606,12 @@ fn describe(
             name: full_name(&text(e.CachedName()), &text(e.CachedHelpText())),
             owner,
             rect: [r.left, r.top, r.right - r.left, r.bottom - r.top].map(f64::from),
-            id: format!("{:x} {:?}", root.0 as isize, runtime_id(&e)?),
+            id: format!(
+                "{:x} {:?}{}",
+                root.0 as isize,
+                runtime_id(&e)?,
+                if engine.gecko && item { IN_GECKO } else { "" }
+            ),
         })
     }
 }
@@ -755,9 +768,18 @@ mod tests {
         // may not name. Another one is another place.
         for role in ["row", "cell"] {
             let item = |id: &str| Focused::Element { role: role.into(), name: "x".into(), owner, rect: [0.0; 4], id: id.into() };
-            assert_eq!(look(&item("1"), &item("1"), FocusKind::Plain, false), (1, Ok(())), "{role}");
-            assert_eq!(look(&item("1"), &item("1"), FocusKind::Password, false), (1, Err(safety::SECURE_FIELD_KEYS.into())), "{role}");
-            assert_eq!(look(&item("1"), &item("2"), FocusKind::Plain, false), (0, Err(FOCUS_MOVED.into())), "{role}");
+            let (one, two) = (item(&format!("1{IN_GECKO}")), item(&format!("2{IN_GECKO}")));
+            // (The page had the focus before, or this one.)
+            for start in [&unknown, &one] {
+                assert_eq!(look(start, &one, FocusKind::Plain, false), (1, Ok(())), "{role}");
+                assert_eq!(look(start, &one, FocusKind::Password, false), (1, Err(safety::SECURE_FIELD_KEYS.into())), "{role}");
+                assert_eq!(look(start, &one, FocusKind::Unknown, false), (2, unchecked()), "{role}");
+                assert_eq!(look(start, &one, FocusKind::Unknown, true), (0, Ok(())), "{role}: the person said yes");
+            }
+            assert_eq!(look(&one, &two, FocusKind::Plain, false).1, Err(FOCUS_MOVED.into()), "{role}");
+            // Any other app names the field in it: a table whose app is slow
+            // to answer stops no text.
+            assert_eq!(look(&item("1"), &item("1"), FocusKind::Unknown, false), (0, Ok(())), "{role}");
         }
         // Any other focus that is told needs no second question.
         assert_eq!(look(&unknown, &field, FocusKind::Password, false), (0, Ok(())));

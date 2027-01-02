@@ -134,12 +134,13 @@ impl Engine {
         }
     }
 
-    /// [`Engine::of`] an element whose `framework` could not be read (None):
-    /// its class, or the window `around` it, may say that it is Gecko, or its
-    /// class another engine; else it is not known. Never "no Gecko".
-    pub fn told(class: &str, framework: Option<&str>, around: Engine) -> Option<Engine> {
-        let engine = Engine::of(class, framework.unwrap_or_default());
-        (framework.is_some() || engine.web || around.gecko).then(|| engine.or(around))
+    /// [`Engine::of`] an element whose `class` or `framework` could not be
+    /// read (None): the other, or the window `around` it, may say that it is
+    /// Gecko, or the other one another engine; else it is not known. Never
+    /// "no Gecko".
+    pub fn told(class: Option<&str>, framework: Option<&str>, around: Engine) -> Option<Engine> {
+        let engine = Engine::of(class.unwrap_or_default(), framework.unwrap_or_default());
+        ((class.is_some() && framework.is_some()) || engine.web || around.gecko).then(|| engine.or(around))
     }
 
     pub fn or(self, other: Engine) -> Engine {
@@ -691,13 +692,19 @@ mod tests {
     #[test]
     fn a_framework_that_cannot_be_read_is_unknown_and_never_another_engine() {
         for around in [WIN32, CHROMIUM] {
-            assert_eq!(Engine::told("", None, around), None, "{around:?}");
-            assert_eq!(Engine::told("", Some("Gecko"), around), Some(GECKO));
-            assert_eq!(Engine::told("", Some(""), around), Some(around), "read, and there is none");
-            assert_eq!(Engine::told("MozillaWindowClass", None, around), Some(GECKO));
+            assert_eq!(Engine::told(Some(""), None, around), None, "{around:?}");
+            assert_eq!(Engine::told(Some(""), Some("Gecko"), around), Some(GECKO));
+            assert_eq!(Engine::told(Some(""), Some(""), around), Some(around), "read, and there is none");
+            assert_eq!(Engine::told(Some("MozillaWindowClass"), None, around), Some(GECKO));
         }
-        assert_eq!(Engine::told("", None, GECKO), Some(GECKO), "the window says so");
-        assert_eq!(Engine::told("Chrome_RenderWidgetHostHWND", None, WIN32), Some(CHROMIUM));
+        assert_eq!(Engine::told(Some(""), None, GECKO), Some(GECKO), "the window says so");
+        // The same for a class.
+        for framework in ["", "Win32"] {
+            assert_eq!(Engine::told(None, Some(framework), WIN32), None, "{framework:?}");
+        }
+        assert_eq!(Engine::told(None, Some("Gecko"), WIN32), Some(GECKO));
+        assert_eq!(Engine::told(None, Some("Chrome"), WIN32), Some(CHROMIUM));
+        assert_eq!(Engine::told(Some("Chrome_RenderWidgetHostHWND"), None, WIN32), Some(CHROMIUM));
         for control_type in [control::DOCUMENT, control::BUTTON] {
             let unread = Told { engine: None, ..told(control_type, WIN32) };
             for window in [WIN32, CHROMIUM] {

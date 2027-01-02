@@ -677,7 +677,7 @@ impl Reader {
             #[cfg(test)]
             let framework = self.or_fail(Failing::Frameworks, framework);
             let framework = framework.ok().map(|f| f.to_string());
-            let engine = Engine::told(&class, framework.as_deref(), Engine::default());
+            let engine = Engine::told(Some(&class), framework.as_deref(), Engine::default());
             let gecko = self.gecko || engine.is_none_or(|e| e.gecko);
             // What such a field holds, and a text nobody sees beside a password
             // field, may be the password: neither is told by its name.
