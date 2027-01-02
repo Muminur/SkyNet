@@ -128,6 +128,26 @@ def test_links_to_files_of_the_repository_lead_somewhere(page):
             assert anchor in anchors(target.read_text(encoding="utf-8")), f"{page}: {link}"
 
 
+def test_every_picture_the_readme_names_is_in_the_repository():
+    # Markdown links are checked above; the pictures are HTML (src, srcset, href).
+    named = set(re.findall(r"""["'(]((?:\./)?assets/[^"')\s]+)""", README))
+    assert len(named) > 20
+    for path in sorted(named):
+        assert (ROOT / path).is_file(), path
+
+
+def test_a_real_screenshot_in_the_readme_says_it_is_from_an_earlier_build():
+    # The app draws the others itself (skynet --shots): they follow the version.
+    images = [tag for tag in re.findall(r"<img [^>]+>", README) if "assets/windows/" in tag]
+    real = [tag for tag in images if "assets/windows/real/" in tag]
+    assert real and len(images) > len(real)
+    for tag in real:
+        assert "earlier build" in tag, tag
+    for tag in images:
+        if tag not in real:
+            assert "real PC" not in tag, tag
+
+
 def test_the_checklist_says_what_to_do_what_should_happen_and_where_to_write_it():
     text = OWNER.read_text(encoding="utf-8")
     heads = [row for row in text.splitlines() if row.startswith("| Do this")]

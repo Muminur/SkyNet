@@ -26,6 +26,8 @@ and the theme.
 | UI | `ui.rs`, `main.rs`, `icon.rs` | The Slint windows, the tray icon, placement and theme |
 | Popover text | `popover.rs` | What the popover's header and task list say, decided apart from the window: Ready, or Listening while the keys are down or Live is on and SkyNet is idle; a finished Dry-run task is Planned, with what it would do listed under the newest one; the Use and Cancel buttons under Live's question |
 
+The app drew these itself, with sample text (`skynet --shots`, version 0.4.0):
+
 | Light | Dark |
 |---|---|
 | ![Popover](../../assets/windows/popover-light.png) | ![Popover, dark](../../assets/windows/popover-dark.png) |
