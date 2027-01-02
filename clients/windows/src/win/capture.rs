@@ -662,8 +662,7 @@ pub struct WinCapture {
     /// when the session listed the windows: what their streams hold may be
     /// another app's (a Store frame can change hands), so they are closed.
     astray: RefCell<Vec<isize>>,
-    /// The windows left out of this look that were there at the last one
-    /// ([`frame::with_lost`]).
+    /// The windows left out of this look ([`frame::looked`]).
     lost: Vec<(usize, Part)>,
 }
 
@@ -997,12 +996,10 @@ impl WinCapture {
                             self.streams.remove(&hwnd);
                         }
                     }
-                    // It was there at the last look: what shows in its place
-                    // now is no change of the screen.
-                    if self.shown.iter().any(|p| p.hwnd == hwnd) {
-                        let gone = |keep| (parts.len(), Part { hwnd, rect, keep, serial: 0, see_through: true });
-                        self.lost.extend(kept.into_iter().map(gone));
-                    }
+                    // If it was there at the last look, what shows in its
+                    // place now is no change of the screen ([`frame::looked`]).
+                    let gone = |keep| (parts.len(), Part { hwnd, rect, keep, serial: 0, see_through: true });
+                    self.lost.extend(kept.into_iter().map(gone));
                     continue;
                 }
                 Err(e) => {
@@ -1327,8 +1324,7 @@ impl Capture for WinCapture {
             Some(keep) => self.own_windows(display, plan, keep, began)?,
         };
         let taken = self.taken(&key, began);
-        let now = frame::with_lost(&key.parts, &self.lost);
-        let blind = frame::blind(&self.shown, &now);
+        let (blind, shown) = frame::looked(&self.shown, &key.parts, &self.lost);
         let ready = match before {
             Some(r) if r.key == key => {
                 self.times.reused += 1;
@@ -1336,7 +1332,7 @@ impl Capture for WinCapture {
             }
             _ => self.compose(key)?,
         };
-        self.shown = now;
+        self.shown = shown;
         let frame = Frame {
             jpeg: Vec::new(),
             width: ready.size.0,

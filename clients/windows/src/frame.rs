@@ -166,13 +166,22 @@ pub fn blind(before: &[Part], now: &[Part]) -> Vec<[f64; 4]> {
 
 /// `parts` with the windows that lost their picture and are left out of the
 /// frame ([`left_out`]) put back in their places (each with how many parts
-/// are below it): for [`blind`], now and at every look while they are lost.
-pub fn with_lost(parts: &[Part], lost: &[(usize, Part)]) -> Vec<Part> {
+/// are below it), for [`looked`].
+fn with_lost(parts: &[Part], lost: &[(usize, Part)]) -> Vec<Part> {
     let mut all = parts.to_vec();
     for (below, part) in lost.iter().rev() {
         all.insert((*below).min(parts.len()), part.clone());
     }
     all
+}
+
+/// A look whose frame is made of `parts`, without the windows `lost`, after
+/// the look `before`: what of it is no change of the screen ([`blind`]), and
+/// what the next look comes after. A window that is lost now is unknown at
+/// this look only: the frame shows the app where it was, so from the next one
+/// on what happens there is a change like any other.
+pub fn looked(before: &[Part], parts: &[Part], lost: &[(usize, Part)]) -> (Vec<[f64; 4]>, Vec<Part>) {
+    (blind(before, &with_lost(parts, lost)), parts.to_vec())
 }
 
 /// Whether the window `hwnd`, which has no picture now, is left out of the
@@ -593,20 +602,47 @@ mod tests {
 
     /// The app below comes into view where it was: nothing the person sees.
     #[test]
-    fn a_window_that_is_left_out_is_no_change_of_the_screen_for_as_long_as_it_is_lost() {
+    fn a_window_that_is_left_out_is_no_change_of_the_screen_at_the_look_it_is_lost_at_only() {
         let part = |hwnd, serial, keep, see_through| Part { hwnd, rect: keep, keep, serial, see_through };
         let over = [200.0, 150.0, 100.0, 100.0];
         let (app, above) = (part(1, 5, AT, false), part(3, 7, [200.0, 150.0, 100.0, 40.0], false));
         let lost = [(1, part(2, 0, over, true))];
-        let first = with_lost(&[app.clone(), above.clone()], &lost);
-        assert_eq!(first.iter().map(|p| p.hwnd).collect::<Vec<_>>(), [1, 2, 3], "in its place");
+        let shown = [app.clone(), above.clone()];
+        let in_place = with_lost(&shown, &lost);
+        assert_eq!(in_place.iter().map(|p| p.hwnd).collect::<Vec<_>>(), [1, 2, 3], "in its place");
         let was = [app.clone(), part(2, 6, over, true), above.clone()];
-        let seen = [[200.0, 190.0, 100.0, 60.0]];
-        assert_eq!(blind(&was, &first), seen, "but for what another window covers");
-        assert_eq!(blind(&first, &first), seen, "still lost at the next look");
-        assert!(blind(&first, &was).is_empty(), "seen again: compared with what it was");
-        assert!(left_out(2, true, &first), "and still left out, not black");
+        let (unknown, next) = looked(&was, &shown, &lost);
+        assert_eq!(unknown, [[200.0, 190.0, 100.0, 60.0]], "but for what another window covers");
+        assert!(left_out(2, true, &next), "at the next look it is still left out, not black");
+        let (unknown, next) = looked(&next, &shown, &lost);
+        assert!(unknown.is_empty(), "still lost: the app is seen there");
+        assert!(looked(&next, &was, &[]).0.is_empty(), "seen again");
+        assert!(looked(&[app.clone()], &shown, &lost).0.is_empty(), "it never had a picture");
         assert_eq!(with_lost(std::slice::from_ref(&app), &[]), [app]);
+    }
+
+    /// An empty see-through window covers the whole app and its capture keeps
+    /// failing: what the app does meanwhile is told.
+    #[test]
+    fn a_change_of_the_app_below_a_window_that_stays_lost_is_reported() {
+        use skynet_client_core::frame_gate::{COLS, FrameGate, ROWS};
+        let part = |hwnd, serial, see_through| Part { hwnd, rect: AT, keep: AT, serial, see_through };
+        let mut gate = FrameGate::new(6);
+        let page = |luma: u8| vec![luma; COLS * ROWS];
+        let feed = |gate: &mut FrameGate, at: f64, grid: &[u8], unknown: &[[f64; 4]]| {
+            gate.feed_at(grid, 400, 300, at, &FrameGate::cells_in(AT, unknown))
+        };
+        let (app, lost) = (part(1, 5, false), [(1, part(2, 0, true))]);
+        let shown = [app.clone(), part(2, 6, true)];
+        assert!(feed(&mut gate, 0.0, &page(80), &[]).is_some(), "the first frame");
+        let (unknown, shown) = looked(&shown, &[app], &lost);
+        assert_eq!(unknown, [AT]);
+        assert_eq!(feed(&mut gate, 1.0, &page(80), &unknown), None, "lost: no change");
+        let (unknown, shown) = looked(&shown, &[part(1, 6, false)], &lost);
+        assert_eq!(feed(&mut gate, 2.0, &page(80), &unknown), None, "nothing happened");
+        // A page opens below it.
+        let (unknown, _) = looked(&shown, &[part(1, 7, false)], &lost);
+        assert_eq!(feed(&mut gate, 3.0, &page(200), &unknown), Some([0, 0, 400, 300]), "a change");
     }
 
     #[test]
