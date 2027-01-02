@@ -92,8 +92,9 @@ the terminal stops it.
 | **Say no** when the desktop asks for the screen. | The program ends and says why. | |
 | **A real model,** with your key, still Dry-run (`export OPENAI_API_KEY=...` before the command, and `SKYNET_PROVIDER=openai:gpt-6-luna`). | A plan that fits your screen. | |
 | **Background in one app:** add `--mode background --private NAME`, with the text editor's name. Ask it to write hello. | The text is in the editor. The pointer did not move. | |
-| **Answer a question:** still in Background, ask it to press a button that deletes or sends something you can spare. | The terminal shows the step and asks. With `no` nothing happens. In a second run, with `yes` and Enter within 30 seconds, the button is pressed. | |
+| **Answer a question:** still in Background, ask it to press a button that deletes or sends something you can spare. Do it a third time and type nothing. | The terminal shows the step and asks. With `no` nothing happens. In a second run, with `yes` and Enter within 30 seconds, the button is pressed. In the third run the step is refused after 30 seconds, and the button is not pressed. | |
 | **Stop it** during a longer task: Esc twice on X11, Super+Esc on Wayland. Once more while a question waits. | It ends at once, and the step in question does not run. | |
+| **Stop it with Ctrl+C** in the terminal during a longer task. | It ends at once, and no key stays pressed. | |
 
 ## For a developer: all desktop tests in one go (about 45 minutes, mostly waiting)
 

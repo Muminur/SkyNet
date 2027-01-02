@@ -90,6 +90,8 @@ GONE = {
     "a value is dropped when the field is a password field after the read": "between the check and the read can still be read",
     "Live ends when a Mac is locked": "Live stays on when the Mac is locked",
     "the Mac merges a file another program changed": "each save replaces it, also when another",
+    "the Linux client asks": "It cannot ask you anything",
+    "a run lasts until its task ends": "A run stops after 30 seconds unless",
     "Clear history deletes the renamed copies": "delete History's by hand",
 }
 
