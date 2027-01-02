@@ -157,7 +157,7 @@ def test_the_desktop_script_says_which_browsers_tests_did_not_run():
         assert said and said.group(1) == name, name
     # Nothing else a test may say goes into the table: it could be a folder of the PC.
     for line in (
-        r"skipped: C:\Users\someone is not installed",
+        r"skipped: C:\Users\me is not installed",
         "skipped: set SKYNET_PYTHON",
         "x skipped: Brave is not installed",
     ):
