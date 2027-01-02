@@ -341,9 +341,13 @@ def test_http_auth(monkeypatch):
             listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
             response = await c.post("/mcp", headers=[auth, accept], json=listing)
             assert response.status_code == 200 and "skynet_observe" in response.text
-            # A page on the web names itself in Origin: refused, also with the token.
-            page = await c.post("/mcp", headers=[auth, accept, ("Origin", "https://example.invalid")], json=listing)
-            assert page.status_code == 403 and "skynet_observe" not in page.text
+            # A browser names the page a request comes from in Origin; a program that is no
+            # browser sends no such header. No page reaches the tools: not one on this
+            # computer, and not one that has the token. The Rust brain answers the same.
+            for origin in ("https://example.invalid", "http://127.0.0.1:8766", "http://localhost", "null", ""):
+                for headers in ([auth, accept], [accept]):
+                    page = await c.post("/mcp", headers=[*headers, ("Origin", origin)], json=listing)
+                    assert page.status_code == 403 and not page.text, (origin, headers)
 
     asyncio.run(run())
 

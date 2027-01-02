@@ -68,6 +68,11 @@ class LocalHTTP(FastMCP):
         def authenticate(next_app):
             async def handle(scope, receive, send):
                 if scope["type"] == "http":
+                    # A browser names the page a request comes from; a program that is no
+                    # browser sends no such header. No page reaches the tools, whatever
+                    # else it sends (MCP: 403 for an Origin that is not taken).
+                    if any(k.lower() == b"origin" for k, _ in scope["headers"]):
+                        return await Response(status_code=403)(scope, receive, send)
                     values = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
                     if len(values) != 1 or not hmac.compare_digest(values[0], expected):
                         return await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(
