@@ -63,14 +63,14 @@ The run on GitHub's machine is the check "Rust on Windows" of pull request
 them without having run.
 
 On the real PC the tests were run from the code of pull request 100, one
-after the other, each browser in a window of its own, while nobody used the
-PC. The four that passed did so three times that day: at about 11:20 (before
-the two fixes below), at about 11:38 and from 11:50 to 11:52 (with them); the
-Brave test also once more, at 11:17. The desktop was locked afterwards, so
-nothing ran there on the last commit of the pull request, which only took a
-test out and changed comments. The orchestrator of that day's work also ran
-the whole of `e2e_background` on that PC twice at commit 0501992, before this
-change: the Edge and the WPF test passed both times.
+after the other, each browser in a window of its own, on a desktop that was
+left to the tests. The four that passed did so four times that day, and never failed: at
+about 11:20 (before the two fixes below), at about 11:38 and 11:51 (with
+them), and from 14:26 to 14:28 at commit f8545fb, the last one that changed
+anything but this page; the Brave test also once more, at 11:17. The
+orchestrator of that day's work also ran the whole of `e2e_background` on
+that PC twice at commit 0501992, before this change: the Edge and the WPF
+test passed both times.
 
 **Firefox is not checked as the others are.** What was seen with Firefox
 127.0 on that PC, with the same page:
@@ -99,8 +99,11 @@ What does hold in Firefox is checked by a test of its own,
 `a_password_input_in_firefox_is_never_read_and_no_key_is_typed_without_a_yes`:
 the password is in nothing SkyNet reads or sends, no line types without a
 yes, in front and behind another window, and a line with a yes does type into
-the field. It failed before the two fixes and passed after them on that PC
-with Firefox 127.0 (at about 11:47 and 11:52), and it passed on GitHub's machine
+the field. It failed before the two fixes (at 11:35). With them, and in the
+form it has now, it passed on that PC with Firefox 127.0 three times out of
+three (at about 11:47, 11:52 and 14:28, the last at commit f8545fb); an
+earlier form of it still waited for the user name of a covered Firefox, which
+SkyNet does not read, and failed there three times. It passed on GitHub's machine
 with Firefox 162.0. There too SkyNet's check answered "unknown" with the
 password input focused and Firefox in front, in Background and in Drive, so
 the test of the other browsers would stop at the same place; it was not run
