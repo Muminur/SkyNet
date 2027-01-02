@@ -283,13 +283,14 @@ fn xvfb_end_to_end() {
             mode: Mode::DryRun,
             private: Some("skynet-fixture".into()),
             fake: false,
-            seconds: 20,
+            seconds: Some(20),
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");
         let monitor = skynet_linux::require_monitor(Mode::DryRun, real.monitor).unwrap();
         let hooks = RunHooks {
             target: real.target.unwrap_or(FAKE_TARGET),
-            user_events: skynet_linux::user_monitor(monitor),
+            user_events: skynet_linux::user_monitor(monitor, Default::default()),
+            stop: Default::default(),
         };
         let out = runner::run_with(skynet_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();
         drop(brain.stdin.take());

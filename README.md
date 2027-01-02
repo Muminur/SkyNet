@@ -117,7 +117,7 @@ This runs the scripted Demo model, which needs no key and clicks nothing. Dry-ru
 
 On Wayland, your desktop first asks to share the screen. Sharing the whole screen is tested in Dry-run on a virtual screen of Mutter, GNOME's compositor, on GitHub's machine, with a stand-in for the dialog that asks you. A full GNOME, KDE or wlroots desktop has not been run, nor has `--private` on Wayland. X11 is tested more widely, also on a virtual screen.
 
-The client shares your whole screen with the model you set, unless you name one app with `--private NAME`. It cannot ask you anything: a step that needs your yes is refused. A run stops after 30 seconds unless you add `--seconds N`.
+The client shares your whole screen with the model you set, unless you name one app with `--private NAME`. Started in a terminal, it asks there before a step that needs your yes: type `yes` and Enter within 30 seconds. Anything else is a no, and so is a run without a terminal (a pipe, a script in the background). A run lasts until the task ends. `--seconds N` sets a limit; the time a question waits does not count. Ctrl+C in the terminal stops it, and so does Esc twice on X11.
 
 ### Check the download
 

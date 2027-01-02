@@ -83,8 +83,8 @@ choose Dry-run before you ask for anything.
 
 Ubuntu 24.04 or newer, or another new one. You type a few commands. Once in a
 session with Wayland (the usual one with GNOME and KDE) and, if you can choose
-it when you sign in, once with X11. SkyNet ends each run after 30 seconds by
-itself. So add `--seconds 300` to the commands, except for the Demo.
+it when you sign in, once with X11. A run lasts until its task ends. Ctrl+C in
+the terminal stops it.
 
 | Do this | This should happen | What happened (date, version, yes or no) |
 |---|---|---|
@@ -92,7 +92,8 @@ itself. So add `--seconds 300` to the commands, except for the Demo.
 | **Say no** when the desktop asks for the screen. | The program ends and says why. | |
 | **A real model,** with your key, still Dry-run (`export OPENAI_API_KEY=...` before the command, and `SKYNET_PROVIDER=openai:gpt-6-luna`). | A plan that fits your screen. | |
 | **Background in one app:** add `--mode background --private NAME`, with the text editor's name. Ask it to write hello. | The text is in the editor. The pointer did not move. | |
-| **Stop it** during a longer task, with `--seconds 300`: Esc twice on X11, Super+Esc on Wayland. | It ends at once, long before the 300 seconds are over. | |
+| **Answer a question:** still in Background, ask it to press a button that deletes or sends something you can spare. | The terminal shows the step and asks. With `no` nothing happens. In a second run, with `yes` and Enter within 30 seconds, the button is pressed. | |
+| **Stop it** during a longer task: Esc twice on X11, Super+Esc on Wayland. Once more while a question waits. | It ends at once, and the step in question does not run. | |
 
 ## For a developer: all desktop tests in one go (about 45 minutes, mostly waiting)
 

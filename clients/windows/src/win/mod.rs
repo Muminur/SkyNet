@@ -5,6 +5,7 @@ pub mod audio;
 pub mod ax;
 pub mod capture;
 pub mod clipboard;
+pub mod console;
 pub mod desktop;
 mod edit;
 pub mod focus;

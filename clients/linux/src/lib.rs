@@ -23,10 +23,14 @@
 //! `RunHooks.user_events`; acting modes are refused without a working stop
 //! monitor.
 //!
+//! A step that needs a yes is asked about in the terminal the client runs in
+//! ([`ask`]); without one it is refused.
+//!
 //! Everything OS-specific is behind `cfg(target_os = "linux")`; the rules
 //! (pixels, ownership, paint tracking, the AT-SPI walk, key maps, event
 //! mapping, portal parsing) are pure and tested on any OS.
 
+pub mod ask;
 pub mod atspi;
 pub mod ax;
 pub mod display;
@@ -48,12 +52,15 @@ pub mod pw;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
+use std::io::IsTerminal;
+
 use skynet_client_core::backend::Backends;
 use skynet_client_core::fakes;
 use skynet_client_core::privacy::TargetBinding;
 use skynet_client_core::protocol::Mode;
 use skynet_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
-use skynet_client_core::session::UserMonitor;
+use skynet_client_core::safety::StopFlag;
+use skynet_client_core::session::{Confirmer, UserMonitor};
 
 use crate::monitor::ChannelMonitor;
 
@@ -66,10 +73,28 @@ pub fn disclosure(a: &Args) -> String {
         None => "your full screen (display 1)".into(),
     };
     format!(
-        "SkyNet is sharing {what} with the brain at {} until this run ends. \
-         Press Esc twice to stop everything (on Wayland: the stop shortcut you confirm).",
+        "SkyNet is sharing {what} with the brain at {} until this run ends.",
         a.brain
     )
+}
+
+/// Said once, before the first frame: how to stop the run, and that it has no
+/// limit of its own. `keys`: the keys that stop it anywhere, if there are any.
+pub fn how_to_stop(a: &Args, keys: Option<&str>) -> String {
+    let stop = match keys {
+        Some(keys) => format!("To stop: {keys}, or Ctrl+C here."),
+        None => "To stop: Ctrl+C here.".into(),
+    };
+    match (&a.text, a.seconds) {
+        (Some(_), None) => format!("{stop} The run lasts until the task ends (--seconds N limits it)."),
+        _ => stop,
+    }
+}
+
+/// The keys that stop a run anywhere: what a working monitor listens to.
+fn stop_keys(monitored: bool) -> Option<&'static str> {
+    let wayland = display::detect(&|k| std::env::var(k).ok()) == display::DisplayServer::Wayland;
+    monitored.then_some(if wayland { "the stop shortcut you confirmed" } else { "press Esc twice" })
 }
 
 /// The real backends for one run, with the app instance `--private` resolved
@@ -92,22 +117,34 @@ pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<Ch
     }
 }
 
-/// Run against the brain with the real Linux backends.
-pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+/// Run against the brain with the real Linux backends. `confirmer` answers
+/// what the brain asks; without one the answer is no.
+/// `stop` ends the run from any thread.
+pub fn run_real(a: &Args, confirmer: Option<Confirmer>, stop: &StopFlag, output: impl FnMut(String)) -> runner::Outcome {
     let real = real_backends(a.mode, a.private.as_deref())?;
+    let keys = stop_keys(real.monitor.is_some());
     let monitor = require_monitor(a.mode, real.monitor)?;
+    eprintln!("{}", how_to_stop(a, keys));
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
-        user_events: user_monitor(monitor),
+        // The monitor's own flag ends a read of the app under way; `stop` is seen between lines.
+        stop: monitor.stop_flag(),
+        user_events: user_monitor(monitor, stop.clone()),
     };
-    runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
+    runner::run_asking(CLIENT_NAME, a, real.backends, hooks, confirmer, output)
 }
 
 /// The core's `UserMonitor`: the session polls it between brain messages and
 /// before every command.
-pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
-    Box::new(move || monitor.drain())
+/// A raised `stop` stops everything, too.
+pub fn user_monitor(mut monitor: ChannelMonitor, stop: StopFlag) -> UserMonitor {
+    Box::new(move || {
+        if stop.raised() {
+            monitor.stop_flag().raise(); // the runner makes it Esc twice
+        }
+        monitor.drain()
+    })
 }
 
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
@@ -121,15 +158,38 @@ pub fn main() -> i32 {
             return 2;
         }
     };
-    let print = |line: String| println!("{line}");
+    let confirmer = ask::usable().then(|| ask::confirmer(a.mode, a.private.is_some()));
+    // The model's sentences may not steer a terminal. Where a question can be
+    // put, a pipe may end in that terminal too (`| tee log`), and an escape
+    // sequence would hide or forge the question. Only a run that asks nobody
+    // hands a pipe every byte.
+    let cleaned = confirmer.is_some() || std::io::stdout().is_terminal();
+    let (closed, stop) = (StopFlag::default(), StopFlag::default());
+    let mut write = runner::to_stdout(closed.clone(), stop.clone());
+    let print = |line: String| write(if cleaned { ask::output_line(&line, ask::columns()) } else { line });
+    if a.text.is_some() && confirmer.is_none() {
+        eprintln!("No terminal to ask in: a step that needs your yes is refused.");
+    }
     let result = if a.fake {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
-        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
+        eprintln!("{}", how_to_stop(&a, None));
+        let hooks = RunHooks { stop: stop.clone(), ..RunHooks::fake() };
+        runner::run_asking(CLIENT_NAME, &a, backends, hooks, confirmer, print)
     } else {
         eprintln!("{}", disclosure(&a));
-        run_real(&a, print)
+        run_real(&a, confirmer, &stop, print)
     };
-    runner::exit_code(result)
+    ask::finish();
+    if closed.raised() && result == Ok(runner::Ended::ByPerson) {
+        return runner::NOT_READ;
+    }
+    let errors = std::io::stderr().is_terminal();
+    runner::exit_code(result.map_err(|mut failure| {
+        if errors {
+            failure.why = ask::output_line(&failure.why, ask::columns());
+        }
+        failure
+    }))
 }
 
 /// The Linux backends for this session.
@@ -293,7 +353,12 @@ mod tests {
     #[test]
     fn disclosure_platform_and_the_stop_monitor_rule() {
         let full = runner::parse_args(&["--fake".to_string()]).unwrap();
-        assert!(disclosure(&full).contains("full screen") && disclosure(&full).contains("Esc twice"));
+        assert!(disclosure(&full).contains("full screen"));
+        let endless = runner::parse_args(&["--text".to_string(), "hi".to_string()]).unwrap();
+        assert_eq!(how_to_stop(&full, None), "To stop: Ctrl+C here.");
+        let said = how_to_stop(&endless, Some("press Esc twice"));
+        assert!(said.starts_with("To stop: press Esc twice, or Ctrl+C here. The run lasts until"), "{said}");
+        assert_eq!(stop_keys(false), None, "no monitor: no keys are promised");
         let private = runner::parse_args(&["--private".to_string(), "gedit".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of gedit"));
         assert_eq!(platform_of(CLIENT_NAME), Some("linux"));
@@ -306,13 +371,58 @@ mod tests {
         );
         assert!(require_monitor(Mode::Background, Some(ChannelMonitor::new().0)).is_ok());
         let (m, tx) = ChannelMonitor::new();
-        let mut poll = user_monitor(m);
+        let mut poll = user_monitor(m, StopFlag::default());
         tx.send(monitor::Signal::Stop).unwrap();
         let events = poll();
         assert_eq!(events.len(), 2, "a stop reaches the session as Esc twice");
         assert!(poll().is_empty());
         #[cfg(not(target_os = "linux"))]
         assert!(real_backends(Mode::DryRun, None).err().unwrap().contains("Linux only"));
+    }
+
+    /// A press of the stop shortcut that cannot be read ends a question that
+    /// waits, and what the person typed then is no yes any more.
+    #[test]
+    fn an_unreadable_stop_key_ends_a_waiting_question() {
+        use crate::portal::{SessionEvent, shortcut_signal};
+        use skynet_client_core::safety::ConfirmPolicy;
+        use skynet_client_core::transport::{Incoming, Transport, mem_pair};
+        use skynet_client_core::{Client, ClientConfig};
+        use std::time::{Duration, Instant};
+
+        let (client_end, mut brain) = mem_pair();
+        for event in [
+            r#"{"type":"session.created","id":"a","session":"s_1","ts":1.0,"data":{"session":"s_1","brain":"skynet/0.2"}}"#,
+            r#"{"type":"confirm.request","id":"b","session":"s_1","ts":1.0,"data":{"confirm_id":"k","cmd_id":"c_1","summary":"press #1","countdown_s":60}}"#,
+        ] {
+            brain.send_text(event.into()).unwrap();
+        }
+        let mut cfg = ClientConfig::new(CLIENT_NAME);
+        cfg.confirm = ConfirmPolicy::Ask;
+        let mut c = Client::new(cfg, client_end, fakes::backends(None).0);
+        let (m, keys) = ChannelMonitor::new();
+        c.set_user_monitor(user_monitor(m, StopFlag::default()));
+        let mut keys = Some(keys);
+        c.set_confirmer(Box::new(move |_, stopped| {
+            assert!(!stopped(), "the question waits");
+            let press = shortcut_signal(SessionEvent::UnreadKeys, "ours").expect("a stop");
+            keys.as_ref().unwrap().send(press).unwrap();
+            let began = Instant::now();
+            while !stopped() {
+                assert!(began.elapsed() < Duration::from_secs(5), "the question goes on");
+            }
+            std::mem::forget(keys.take()); // its end would be a stop of its own
+            true
+        }));
+        c.start(Duration::from_secs(1)).unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert!(c.stopped());
+        let mut said = Vec::new();
+        while let Ok(Some(Incoming::Text(t))) = brain.recv(Duration::from_millis(50)) {
+            said.push(t);
+        }
+        let reply = said.iter().find(|t| t.contains("confirm.reply")).expect("an answer");
+        assert!(reply.contains(r#""approved":false"#), "{reply}");
     }
 
     #[test]
@@ -330,7 +440,7 @@ mod tests {
             let mut cfg = ClientConfig::new(CLIENT_NAME);
             cfg.mode = mode;
             let mut c = Client::new(cfg, client_end, fakes::backends(None).0);
-            c.set_user_monitor(user_monitor(require_monitor(mode, None).unwrap()));
+            c.set_user_monitor(user_monitor(require_monitor(mode, None).unwrap(), StopFlag::default()));
             c.start(Duration::from_secs(1)).unwrap();
             for frame in 1..=3 {
                 assert_eq!(
