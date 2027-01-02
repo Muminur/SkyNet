@@ -8,6 +8,7 @@
 //! skynet-brain models ollama|lmstudio|vllm|openai-compatible [--json]
 //! skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]
 //! skynet-brain mcp [--http 127.0.0.1:8766]
+//! skynet-brain mcp setup [claude-code|codex|muse-code|cursor] [--json]
 //! skynet-brain doctor [--ping] [--ping-spec SPEC]...
 //! skynet-brain notes [--json] [list | add APP TEXT | replace APP OLD [NEW] | remove APP | clear]
 //! skynet-brain replay [RUN.jsonl | runs/]
@@ -42,6 +43,7 @@ const USAGE: &str = "usage: skynet-brain [--config PATH] [--host 127.0.0.1] [--p
                      skynet-brain models openrouter|vercel|ollama|lmstudio|vllm|openai-compatible [--refresh] [--all] [--json]\n       \
                      skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]\n       \
                      skynet-brain mcp [--http 127.0.0.1:8766]\n       \
+                     skynet-brain mcp setup [claude-code|codex|muse-code|cursor] [--json]\n       \
                      skynet-brain doctor [--ping] [--ping-spec SPEC]...\n       \
                      skynet-brain notes [--json] [list | add APP TEXT | replace APP OLD [NEW] | remove APP | clear]\n       \
                      \x20   (replace: without NEW the note OLD is removed; an empty NEW is an error)\n       \
@@ -66,7 +68,7 @@ fn main() {
         std::path::PathBuf::from(p)
     });
     // Asked about before the settings are read: a config that cannot be read
-    // is no reason to be unable to say what this is.
+    // is no reason to be unable to say what this is, or how to connect to it.
     match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
             println!("skynet-brain {}", skynet_brain::cli::VERSION);
@@ -79,6 +81,12 @@ fn main() {
         Some(sub) if SUBCOMMANDS.contains(&sub) && matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) => {
             println!("{USAGE}");
             return;
+        }
+        // How to connect an agent to this very program. It prints, and does nothing else.
+        Some("mcp") if args.get(1).is_some_and(|a| a == "setup") => {
+            let exe = std::env::current_exe().unwrap_or_else(|e| fail(&format!("cannot tell where this program is: {e}")));
+            let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+            std::process::exit(skynet_brain::cli::mcp_setup_command(&args[2..], &exe, &mut out, &mut err));
         }
         _ => {}
     }
