@@ -12,8 +12,9 @@ window that day (Windows 11, an earlier stage of the code), and what the
 real-desktop tests of the final code did when they were started again (every
 start stopped at a locked desktop, so none of those starts ran them), and the
 last section lists what has not been confirmed on a real PC. "The final
-code" there means the code of 2026-12-20: it has changed since, and no
-run of the real-desktop tests on the later code is on record for a person's PC.
+code" there means the code of 2026-12-20. It has changed since. The real-desktop
+tests of the later code ran on a real Windows 11 PC on 2027-01-02 (the two
+sections after the next one).
 GitHub's machine runs them for every pull request (next section). The steps for
 a person are in [`owner-checks.md`](owner-checks.md).
 
@@ -32,10 +33,306 @@ for real, one that would skip fails, and a red check stops the merge. In the run
 | `brain_platform.rs` | 1 | the Python brain |
 
 Since pull request 87 `e2e_background` also checks a password field in a page of
-its own in Microsoft Edge and in a WPF window of its own (`tests/real_apps`).
+its own in Microsoft Edge and in a WPF window of its own (`tests/real_apps`),
+and since pull request 100 in Google Chrome and, in part, in Mozilla Firefox
+(next section). That machine has no Brave: Brave's test says so there and does
+not run, which `scripts/ci/rust_skips.py` lists with the reason.
 
 What this does not show: Windows 10 or 11, display scaling, several monitors, a
 person's apps, accounts, microphone and hand on the mouse.
+
+## Password fields in real browsers and a WPF window (2027-01-02)
+
+The tests in `clients/windows/tests/real_apps` start each browser with a new,
+empty profile folder and without network, and show it a page of their own with
+a made-up password. They check that the password is in no element, message to
+the brain, frame data, log or error; that keys into the field are refused
+without a yes, in front and behind another window; that the client state tells
+the field by its role only; and that `type #N` is refused once a shown
+password is masked again. Where each ran:
+
+| App | GitHub's Windows Server 2022 machine | A real Windows 11 PC (Pro, build 26300) on 2027-01-02 |
+|---|---|---|
+| Microsoft Edge | passed, for every pull request since 87 (Edge 159.0.4402.55 on 2027-01-02) | passed, with Edge 159.0.4402.78 |
+| Google Chrome | passed, since pull request 100 (Chrome 159.0.8154.59 on 2027-01-02) | passed, with Chrome 159.0.8154.113 |
+| Brave | never: that machine has no Brave | passed, with Brave 159.1.101.68 |
+| The test's own WPF window | passed, for every pull request since 87 | passed |
+| Mozilla Firefox | not this test: only the Firefox test below (Firefox 162.0) | **not passed** with Firefox 127.0: see below |
+
+The run on GitHub's machine is the check "Rust on Windows" of pull request
+100 on 2027-01-02: `e2e_background` passed 44 of 44 there, the Brave test among
+them without having run.
+
+On the real PC the tests were run from the code of pull request 100, one
+after the other, each browser in a window of its own, on a desktop that was
+left to the tests. The four that passed did so four times that day, and never failed: at
+about 11:20 (before the two fixes below), at about 11:38 and 11:51 (with
+them), and from 14:26 to 14:28 at commit f8545fb (what came after it in the
+pull request changed nothing these tests run: this page, one line of a Python
+test, and the Linux client's D-Bus crate from `main`); the Brave test also
+once more, at 11:17.
+
+The whole of `e2e_background` also ran on that PC three times at commit
+0501992, before this change. In the first run 8 of its 41 tests failed while
+other builds were running on the PC; in the two runs after it, with the PC
+quiet, all 41 passed, the Edge and the WPF test among them. Which of the eight
+are sensitive to load was not looked into. `e2e_windows` (Drive) passed 6 of 6
+there at the same commit, in two runs.
+
+**Firefox is not checked as the others are.** What was seen with Firefox
+127.0 on that PC, with the same page:
+
+- Firefox told UI Automation that its page had the keyboard focus while the
+  page's password input had it, in front and behind another window. SkyNet
+  took the page for an ordinary place to press keys: Background typed one key
+  into the password input without a yes, and Drive's check answered "plain"
+  too (the test sends no Drive keys). This is fixed in the same pull request:
+  in a Firefox window that holds a password field, a focus on the page is
+  "unknown", so the line is refused and the person is asked. Why Firefox said
+  so was not found out. SkyNet still
+  cannot name the field there, so the test of the other browsers stops for
+  Firefox where it expects "password" (`Firefox, Background: left: Unknown,
+  right: Password`). That test is therefore not in the repository for
+  Firefox.
+- Firefox reported the texts of the page as edit controls named by their
+  text. A copy of the password in a text nobody could see was listed by that
+  name. Also fixed: in a Firefox window a field nobody can see beside a
+  password field loses its name, as a text does in every app.
+- Wholly covered by another window, Firefox gave nothing of its page a place
+  on the screen. SkyNet then read no field of the page.
+- A Background click at the place of the password input loaded another page,
+  twice out of two tries. This was not looked into.
+
+What does hold in Firefox is checked by a test of its own,
+`a_password_input_in_firefox_is_never_read_and_no_key_is_typed_without_a_yes`:
+the password is in nothing SkyNet reads or sends, no line types without a
+yes, in front and behind another window, and a line with a yes does type into
+the field. It failed before the two fixes (at 11:35). With them, and in the
+form it has now, it passed on that PC with Firefox 127.0 three times out of
+three (at about 11:47, 11:52 and 14:28, the last at commit f8545fb); an
+earlier form of it still waited for the user name of a covered Firefox, which
+SkyNet does not read, and failed there three times. It passed on GitHub's machine
+with Firefox 162.0. There too SkyNet's check answered "unknown" with the
+password input focused and Firefox in front, in Background and in Drive, so
+the test of the other browsers would stop at the same place; it was not run
+there. Not checked in Firefox: what the client state tells of the focus
+beyond "nothing", typing by number, "show password", and a click on the
+field.
+
+**Changed after those runs**, in the pull request that brought both fixes of
+that day together for 0.4.0. These changes have run in the unit tests and on
+GitHub's machine only, not yet on a real PC:
+
+- While Drive types, a focus that was unknown at the start and still is gets
+  the password check again, at most every 250 ms. An answer that is not "no
+  password field" stops the text, after one more try when there was no answer.
+  Before, a login dialog that opened in Firefox during a long text could have
+  got the rest of it. This case was found by reading the code; it was not seen.
+- A focus that Firefox puts on a part of the page that takes no keys itself (a
+  group, a list, a table, a row, a cell, a text) is "unknown" too beside a
+  password field.
+  This was not seen either.
+- Firefox's engine, Gecko, is known by the window class `Mozilla*` (also of a
+  window inside another program's) or by the
+  framework `Gecko` that its elements name, in Background, in Drive and for
+  the names in the element list. Before, Background and the list went by the
+  class alone in most cases.
+- A framework or class that cannot be read is never taken for "not Firefox":
+  the focus is unknown then, and the name of a hidden field is left out.
+- The browser tests also print the control type of the hidden text and of what
+  has the focus. On GitHub's machine Firefox 162.0 named only its page (control
+  type 50030, a document) while the password input had the focus, as 127.0 did,
+  and reported the hidden text as a text (50020), not as an edit control. So
+  the Firefox test there would not notice if the fix for the hidden name were
+  lost. A unit test does: it reads a real window of class `MozillaWindowClass`
+  with a hidden edit control named by a made-up secret.
+
+No test on a real window covers three of these cases: the repeated check while
+Drive types, a see-through window that loses its capture (next section), and
+the framework `Gecko` under a window class other than `Mozilla*`. Unit tests
+with stand-ins for the answers of Windows do.
+
+Limits that stand:
+
+- Other programs with Gecko (Thunderbird, Tor Browser, LibreWolf, Waterfox)
+  should get the same rules by their window class or framework. None of them
+  was checked, nor a Firefox with a window class of its own.
+- A password field in a frame (`iframe`) or in a shadow tree was not checked
+  in any browser. In Drive and in Background, a frame that the browser, any of
+  them, has not built for UI Automation yet counts as "no password field".
+- If Firefox names a button, a link or a field while a password field has the
+  focus, SkyNet takes its word for it. That was not seen.
+- After a yes to typing a text where Firefox names only the page, Drive goes on
+  when the page moves the focus to another field during that text: the rest
+  would appear there. Where the password field is named, the text stops.
+- A hidden copy of a password in a button, a link, a list row or a table cell
+  is listed by its text, in every app and browser, when its place is inside
+  the window. Their names stay because the safety check judges a press by
+  the name: without it, a "Delete" would be pressed unasked.
+
+Not checked anywhere: Microsoft Store (UWP) apps, a browser with a person's
+own profile, extensions or password manager, real sites, other versions of
+these browsers, other people's apps.
+
+## See-through windows in a Private frame, on Windows 11 (2027-01-02)
+
+`clients/scripts/desktop-checks.ps1` ran on a Windows 11 Pro PC (build 26300,
+one monitor of 1920 x 1080, display scaling 100 %, an unlocked desktop), on
+commit 0501992. Of the 8 tests `capture_windows.rs` had then, 7 passed and
+`a_window_that_never_painted_covers_nothing_and_holds_nothing_up` failed, the
+same way in two runs. On GitHub's Windows Server 2022 machine it passes.
+
+The test's second window is see-through (`WS_EX_LAYERED`), has an owner and
+never said how it looks, so the screen shows what is below it. A probe on the
+same PC read what Windows.Graphics.Capture sent for it, the screen (with
+`GetPixel` and with a capture of the monitor, which agreed) and SkyNet's
+Private frame. The Windows Server 2022 column is from the logs of two CI
+runs: of 2026-12-30 on commit c92ffe6, before the change, and of 2027-01-02 on
+commit 2fe644d, with it. Pixels are blue, green, red, and alpha where there
+are four numbers.
+
+| | Windows Server 2022 (the CI job) | Windows 11 build 26300 (that PC) |
+|---|---|---|
+| A capture of that window | refused at once (`window item: The parameter is incorrect. (0x80070057)`), and it cannot be printed either (`print: it is see-through`) | taken; its first picture came 5 to 38 ms after the capture started |
+| What is in the picture | there is none | nothing: 39,856 of its 40,000 pixels were `[0, 0, 0, 0]`, and the other 144 were the mouse pointer, which Windows draws into it |
+| The screen, where that window lies over the main window | `[255, 255, 255]`: the main window (read by the changed test) | `[255, 255, 255]`: the main window; nothing of the second one |
+| SkyNet's Private frame there, before the change | the main window; the second one is left out, and the log says so once | `[0, 0, 0]`: a black block over the corner of the main window that is not on the screen, and no note |
+| The first look at the app | 75 to 79 ms | 57 to 118 ms |
+
+So the frame was wrong on Windows 11. SkyNet copied the colours of each
+window's picture and dropped its alpha, which says how much of the window is
+there. No look was held up on either Windows.
+
+It was wrong in the same way for a see-through window that has drawn
+something. A window of the test itself gives Windows its picture with
+`UpdateLayeredWindow`, in three bands (nothing, green that lets half through,
+solid green), over a magenta window. It draws in three ways. On that PC:
+
+| Way of drawing, and band | The screen | SkyNet's frame before the change | SkyNet's frame now |
+|---|---|---|---|
+| By the alpha of each pixel: nothing | `[255, 0, 255]` | `[0, 0, 0]` | `[255, 0, 255]` |
+| By the alpha of each pixel: half see-through green | `[127, 128, 127]` | `[0, 128, 0]` | `[127, 128, 127]` |
+| By the alpha of each pixel: solid green | `[0, 255, 0]` | `[0, 255, 0]` | `[0, 255, 0]` |
+| All solid, whatever the alpha says (`ULW_OPAQUE`) | `[0, 0, 0]`, `[0, 128, 0]`, `[0, 255, 0]` | not run | what the screen shows |
+| Black cut out (`ULW_COLORKEY`) | `[255, 0, 255]`, `[0, 128, 0]`, `[0, 255, 0]` | not run | what the screen shows |
+
+On Windows Server 2022 the screen showed the same colours in each of the
+three ways, and Windows took no capture of that window at all (the same
+`0x80070057`; it has no owner and is no tool window). SkyNet leaves it out
+there and says so, as before this change: the frame has the magenta window
+whole, and what the see-through window has drawn is missing from it.
+
+What changed: the picture of a see-through window with an alpha of its own is
+laid over the app's windows below it as Windows lays it over them on the
+screen (the colours in such a picture are already multiplied by the alpha).
+That is a window with `WS_EX_LAYERED` and without `SetLayeredWindowAttributes`:
+it gives Windows its picture with `UpdateLayeredWindow`, or it has not drawn
+yet. Where the app has no other window below it, the frame stays black. A
+window that is not see-through, one that had to be printed, and a see-through
+one that Windows itself fades or cuts a colour out of
+(`SetLayeredWindowAttributes`) are painted solid as before: what the alpha of
+that last kind's picture says was not looked into.
+
+A window that never painted says how it looks a moment before Windows sends
+its next picture. SkyNet asks once for each picture how it is to be painted,
+so that the picture with nothing in it does not turn into a black block for
+that moment.
+
+Each of the two tests asks Windows itself, with a capture of its own, whether
+this Windows has a picture of such a window, and then checks what that Windows
+really does.
+
+`a_window_that_never_painted_covers_nothing_and_holds_nothing_up`:
+
+| Check | Windows has no picture of it (Windows Server 2022) | Windows has a picture of it (Windows 11 build 26300) |
+|---|---|---|
+| The log after the first look | "gives no picture and is left out", once | no note |
+| The first look | under 3.5 s | under 2 s, the time SkyNet waits for a first picture |
+| The screen before SkyNet looks (a capture of the monitor; the test window is topmost) | the main window, at a point in it and at a point under the second window | the same |
+| SkyNet's frame | the main window at both points, black where the second window is alone, nothing unknown | the same |
+| Eight more looks | each under 400 ms, no further note | the same |
+| While the window has not painted (1,000 to 1,750 looks, one every 4 to 7 ms) | the main window is whole in every frame | the same |
+| After the window painted | it is in the frame, over the main window too, and on the screen; the log says "is captured now", once | it is in the frame and on the screen in the same way; still no note |
+
+`a_see_through_window_shows_the_window_below_it_as_the_screen_does` (new), for
+each of the three ways of drawing:
+
+| Check | Windows has no picture of it (Windows Server 2022) | Windows has a picture of it (Windows 11 build 26300) |
+|---|---|---|
+| The screen before SkyNet looks | the colours of the table above in the three bands | the same |
+| The log | "gives no picture and is left out", once | no note |
+| SkyNet's frame where it lies over the magenta window | magenta in all three bands: the window below is whole, which is not what the screen shows | what the screen shows in each band, to two steps of a colour |
+| SkyNet's frame where it is alone | black | its own colours on black |
+
+The points are chosen away from the mouse pointer, which Windows draws into
+its pictures.
+
+What ran on the Windows 11 PC on 2027-01-02, local time, with
+`SKYNET_WINDOWS_E2E=1`, `SKYNET_REQUIRE_E2E=1` and `--test-threads=1`:
+
+- 11:22 to 12:15, while the change was made. Each test was seen to fail
+  before the code it checks was there. The first: `[0, 0, 0]` in the frame
+  where the screen showed `[255, 255, 255]`, and later, in three runs of
+  three, the same at the look after the window painted. The second: the frame
+  "before the change" of the table above. The whole file ran eight times on
+  three stages of the code. In the first three runs all 8 tests of that stage
+  passed. In the other five (one with 8 tests, four with 9; the last two on
+  the product code as it is now and an earlier form of the second test) every
+  test passed but `the_badge_and_the_drawings_are_on_screen_but_in_no_frame`,
+  which stopped at its own check "too near the edge of the screen": that test
+  puts its window at the mouse pointer, and the pointer was at the right
+  edge, at the lower edge or in the top right corner of the screen.
+- 14:31 to 14:34, commit 2fe644d, the final code, with the pointer at the
+  left of the screen: the whole file three times, 9 of 9 passed in each.
+- 14:41, the same commit: the whole file once more on that PC, with
+  `cargo test` as `desktop-checks.ps1` starts it: 9 passed.
+- `e2e_windows.rs` and `e2e_background.rs` were not run for this change.
+
+On GitHub's Windows Server 2022 machine, in the check "Rust on Windows" of the
+pull request, on 2027-01-02: on commit 164cd9f, 8 of the 9 passed, and the new
+test stopped with "no window of the target app could be captured" (Windows
+took no capture of its two windows, SkyNet printed them, and they were
+windows of the test's own thread, which was busy looking and could not
+answer); on commit 2fe644d, with the two windows on a thread of their own, all
+9 passed.
+
+Limits that stand:
+
+- In Background, a click on a point where the frame shows the window below
+  through a see-through window goes to the app's topmost window at that
+  point, the see-through one, whenever another app covers the target
+  (`winlist::target_window_at`). Where the target is on top, Windows itself
+  says which window is hit. This was so before, wherever a see-through window
+  was left out of the frame.
+- A see-through window can still be painted solid with nothing in its
+  picture. SkyNet asks how a window is to be painted after it has read any new
+  picture of it, and keeps the answer until the next picture. If the window
+  first says how it looks between the two (the picture can be new only because
+  the mouse pointer, which Windows draws into it, moved), the empty picture
+  counts as solid until the next picture: until the app paints, which can be
+  many looks for a slow app.
+- A see-through window that had a picture and then cannot be captured is left
+  out of the frame, and the log says so, until it can be captured again. What
+  it had drawn is missing meanwhile, also when it was solid, such as a dialog
+  that an app draws itself: the model then sees the window below as if nothing
+  were over it. At the look at which it is lost, its area counts as unknown and
+  not as a change of the screen. From the next look on that area is compared
+  like any other, so what the app does there is told. What the lost window had
+  drawn can be told as a change once, then.
+- Below a see-through window, a window that cannot be captured any more is
+  black, and that black is told as a change of the screen once.
+- The rule that a see-through window which loses its capture is left out (the
+  second limit above) came after the runs on the real PC. It is checked by a
+  unit test, and so is the question whether a window has an alpha of its own,
+  on real windows and without a capture. No window was made to lose its
+  capture.
+- Where Windows takes no capture of a see-through window, as Windows Server
+  2022 does for the ones of these tests, what that window has drawn is
+  missing from the frame.
+
+Not checked: another build of Windows 11, Windows 10, display scaling above
+100 %, several monitors, and a see-through window of a real app. A window
+that is see-through without `WS_EX_LAYERED` is painted solid as before.
 
 ## The 0.2.0 setup on Windows 11 (recorded 2026-12-21 and 2026-12-22)
 
@@ -56,12 +353,12 @@ person's apps, accounts, microphone and hand on the mouse.
 
 The first two checks ran no request.
 
-The code that is new in 0.3.0 and 0.3.1 has not been run on a real desktop
+The code that is new since 0.2.0 has not been run on a person's desktop
 with real apps, a real microphone or real providers. Only the automated tests
-and the release workflow have run it, and for 0.3.0 also the replay benchmark
-in `BENCHMARKS.md`, which was not run again for 0.3.1. The
-workflow installs the setup on a clean Windows Server machine and starts both
-programs there without a window.
+and the release workflow have run it, and for 0.3.0 and 0.4.0 also the replay
+benchmark in `BENCHMARKS.md`. It was not run when 0.3.1 came out: 0.3.1 was
+measured later, beside 0.4.0. The workflow installs the setup on a clean
+Windows Server machine and starts both programs there without a window.
 
 ## UI
 
@@ -176,7 +473,7 @@ Groq tab.
 | History | List, search ("count"), detail with plain-words steps, Copy log (Mac format, tab and seconds), Replay in Dry-run (a new dry-run task) | Pass | `history.png`, `history-detail.png` |
 | Memory and app notes | Remembered tasks listed; running apps listed (Claude, FxSound, Notepad); a note added for Notepad and removed again, checked with `skynet-brain notes --json list` | Pass | `memory-notes-dark.png` |
 | Theme | Dark applied at once to every open window, title bars included; back to System turns everything light again, title bars too (fixed) | Pass | `settings-dark.png` |
-| Updates | Check now: "This build has no update key, so it cannot verify updates" (no public key shipped yet) | Pass (as designed) | `settings-updates.png` |
+| Updates | Check now: "This build has no update key, so it cannot verify updates" (that build had no public key). Since 0.4.0 a key is shipped, and Check now asks GitHub; that has not been run on a real PC | Pass (as designed, earlier build); with the key: not verified on a real PC | `settings-updates.png` |
 | Tray after some actions | Looked dead after several restarts. Cause: the test killed SkyNet repeatedly, leaving ghost icons in the ^ overflow (8 of them), and Windows had moved the live icon into the overflow, where the test's simulated clicks are ignored. A real click on the live icon always toggles the popover; every show and hide is now logged in `%LOCALAPPDATA%\SkyNet\Logs\app.log` | Pass | app.log |
 | Multi-monitor | One monitor on this PC | Not testable here | — |
 
@@ -441,13 +738,13 @@ Where a test or an earlier build covers part of an item, that is said.
   against Google's servers is on record.
 - **Esc twice and the Ctrl+Space hotkey on the current build.** Both were
   checked on an earlier build (Esc twice stopped a task in 0.65 s).
-- **Password fields in real apps, on a real PC.** On GitHub's Windows Server
-  2022 runner the tests in `clients/windows/tests/real_apps` check a page of
-  the test's own in Microsoft Edge and a WPF window of the test's own: the
-  password is in no element, message to the brain, frame data, log or error,
-  keys into the field are refused without a yes, in front and behind another
-  window, and so is `type #N` once a shown password is masked again. Not
-  checked: Microsoft Store (UWP) apps, other browsers, other people's apps.
+- **Password fields in other real apps.** The section "Password fields in
+  real browsers and a WPF window" above says what was checked, and where: a
+  page of the test's own in Microsoft Edge, Google Chrome and Brave and a WPF
+  window of the test's own, on a real Windows 11 PC. Not checked: Firefox as
+  the other browsers are (only that the password is not read and that no key
+  is typed without a yes, with Firefox 127.0 and 162.0), Microsoft Store (UWP) apps, a
+  browser with a person's own profile, real sites, other people's apps.
 - **Drive beyond its consent dialog.**
 - **How far a scroll goes in real apps.** On 2026-12-26 Background `scroll`
   lines were posted to a classic multi-line edit control in a window of the
@@ -459,13 +756,16 @@ Where a test or an earlier build covers part of an item, that is said.
   lines, about a page, for the 69.) The foreground window and the pointer were
   the same before and after. No other app was tried, no sideways scroll, and
   no scroll in Drive.
-- **The gated tests (`e2e_background.rs`) on a person's PC.** They run on
-  GitHub's machine (second section). On a real PC they were started 12 times
-  (twice on the evening of 2026-12-19, once on 2026-12-20 at about 02:00, and
-  nine times on 2026-12-20 on the final code): every time 22 of 23 stopped on
-  a locked desktop (above), so no full run of the later code on a real PC is on
-  record. `clients/scripts/desktop-checks.ps1` makes one and writes the table for
-  this page.
+- **The gated tests on a person's PC with the code of 0.4.0 as released.**
+  They run on GitHub's machine (second section). On a real Windows 11 PC all of
+  them ran on 2027-01-02 at commit 0501992, the code before the last fixes:
+  `e2e_background` passed 41 of 41 in two runs, after a first run with 8
+  failures while other builds were running on the PC, and `e2e_windows` 6 of 6
+  in two runs; the sections above say what ran there with the fixes. The
+  changes made after those runs have not run there.
+  `clients/scripts/desktop-checks.ps1` runs them all and writes the table for
+  this page. (The 12 starts of 2026-12-19 and 2026-12-20 stopped at a locked
+  desktop.)
 - **The brain's 7-second wait for a focus answer.** When a client that offers
   `focus.kind` does not answer within 7 s, the brain treats the focus as
   unknown and asks. That path has no test.

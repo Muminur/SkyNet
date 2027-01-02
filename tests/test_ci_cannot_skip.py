@@ -140,6 +140,7 @@ def rust():
 
 def rust_log(rust, without=(), extra=()):
     lines = [f"test {name} ... ignored" for name in rust.IGNORED if name not in without]
+    lines += [line for line in rust.SKIPPED if line not in without]
     return "\n".join(["test a ... ok", "skipped: gone", *lines, *extra, "test result: ok. 1 passed"]) + "\n"
 
 
@@ -158,6 +159,23 @@ def test_a_rust_test_that_did_not_run_is_named(rust):
     found = rust.problems(rust_log(rust, without=["transcribes_a_recording"]))
     assert len(found) == 1 and "not ignored any more: transcribes_a_recording" in found[0]
     assert rust.problems("")
+
+
+def test_a_rust_test_skips_itself_only_where_its_line_is_listed_with_the_reason(rust):
+    brave = "skipped: Brave is not installed"
+    assert rust.SKIPPED[brave] == "Brave is not installed on GitHub's runner; run on a real PC"
+    for line, reason in rust.SKIPPED.items():
+        assert line.startswith("skipped: ") and line != rust.EXPECTED_LINE and reason
+        # The runner has it now, so the test ran: the entry is to go.
+        found = rust.problems(rust_log(rust, without=[line]))
+        assert len(found) == 1 and f"did not skip any more: {line}" in found[0], found
+        # One entry is one test: a second one does not hide behind it.
+        found = rust.problems(rust_log(rust, extra=[line]))
+        assert len(found) == 1 and f"a test skipped: {line}" in found[0], found
+    # A browser the runner must have is not listed: without it the job fails.
+    for browser in ("Microsoft Edge", "Google Chrome", "Mozilla Firefox"):
+        found = rust.problems(rust_log(rust, extra=[f"skipped: {browser} is not installed"]))
+        assert len(found) == 1 and f"a test skipped: skipped: {browser} is not installed" in found[0], found
 
 
 def job(name):

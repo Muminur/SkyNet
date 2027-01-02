@@ -284,8 +284,8 @@ impl update::Ed25519 for Dalek {
     }
 }
 
-/// What this build trusts: the shipped keys, checked with Ed25519. With no
-/// key shipped yet (`update_keys.json` is empty) it still verifies nothing
+/// What this build trusts: the keys in `update_keys.json` (one since 0.4.0),
+/// checked with Ed25519. With none, or a damaged file, it verifies nothing
 /// and offers nothing.
 pub fn shipped_trust() -> Trust {
     Trust { keys: update::parse_keys(update::KEYS_JSON).unwrap_or_default(), ed25519: Some(Box::new(Dalek)) }
@@ -510,7 +510,7 @@ mod tests {
                 panic!("asked for {url}");
             }
         }
-        // An empty list, not the shipped one: that one gets a key some day.
+        // An empty list, not the shipped one: that one has a key since 0.4.0.
         let t = Trust { keys: vec![], ..shipped_trust() };
         assert!(t.ed25519.is_some());
         let r = update::check(&NoNetwork, &Feed::default(), &t, "0.2.0", false);

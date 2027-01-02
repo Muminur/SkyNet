@@ -11,7 +11,7 @@ SkyNet listens on this PC only (127.0.0.1). An agent on another computer cannot 
 - **The program.** An agent starts `skynet-brain.exe` with the one word `mcp` after it. The installer puts that program next to `skynet.exe`, in `%LOCALAPPDATA%\Programs\SkyNet`.
 - **Keep the SkyNet app open** while the agent works. `skynet-brain mcp` finds the app you have open by itself and works through it. Without the app it answers in dry-run with no screen: a task ends with a message that no app is connected, and nothing is clicked.
 - **How it finds your SkyNet.** The app's brain writes `control-<port>.json` in `%USERPROFILE%\.skynet`, and `skynet-brain mcp` uses the brain whose port proves that it holds that file's token (the app's own brain first). A brain that is running but does not answer is an error for the agent. So is a brain run as administrator when the agent's `skynet-brain mcp` is not: it cannot be checked as yours, nothing is sent to it, and the error says to run both as administrator, or neither. In neither case does the agent get a dry-run in its place. More: [the brain's README](../clients/brain/server/README.md#mcp-and-the-command-line).
-- **`skynet-brain mcp setup`** (after version 0.3.1) prints the command or the settings for each agent. The full path of that very `skynet-brain.exe` is already in them, written the way each format needs it. It only prints: it changes no file and starts no program.
+- **`skynet-brain mcp setup`** (after version 0.4.0) prints the command or the settings for each agent. The full path of that very `skynet-brain.exe` is already in them, written the way each format needs it. It only prints: it changes no file and starts no program.
 
 ```powershell
 skynet-brain mcp setup              # every agent
@@ -21,7 +21,7 @@ skynet-brain mcp setup --json       # for a program: a list with agent, command,
 
 If PowerShell does not find `skynet-brain`, write the whole path: `& "$env:LOCALAPPDATA\Programs\SkyNet\skynet-brain.exe" mcp setup`.
 
-A `skynet-brain` up to version 0.3.1 does not know `mcp setup`. It starts the MCP server instead and waits: end it with Ctrl+C, and use the lines on this page.
+A `skynet-brain` up to version 0.4.0 does not know `mcp setup`. It starts the MCP server instead and waits: end it with Ctrl+C, and use the lines on this page.
 
 The examples below use the path of a made-up person, `C:\Users\ana`. `mcp setup` prints yours. In a settings block it writes a character that is not ASCII by its number, such as `\u00fc` for `ü`: the file means the same character, and the block stays whole when you send it through a pipe or into a file. A command line cannot be written that way. If your path has such characters, copy the command line from the window.
 
