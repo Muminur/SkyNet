@@ -46,7 +46,7 @@
   <a href="#-download">Download</a> ·
   <a href="#-quick-start">Quick start</a> ·
   <a href="#-how-it-works">How it works</a> ·
-  <a href="#-what-it-looks-like">Screenshots</a> ·
+  <a href="#-what-it-looks-like">Pictures</a> ·
   <a href="#-four-modes-you-stay-in-charge">Modes</a> ·
   <a href="#-safety-and-privacy">Safety</a> ·
   <a href="#-use-any-model">Models</a> ·
@@ -280,7 +280,7 @@ The app starts the brain on a free loopback port inside a Windows Job Object, so
 
 ## 📸 What it looks like
 
-The app drew these pictures itself, with sample text (`skynet --shots`). They show version 0.4.0, in light or dark like your GitHub theme. They are not screenshots of a real PC: the tasks, notes and keys in them are made up.
+The app drew these pictures itself, with sample text (`skynet --shots`). They show version 0.4.0, in light or dark like your GitHub theme. They are not screenshots of a real PC: the tasks, notes, keys and sign-ins in them are made up.
 
 <table>
 <tr>
@@ -294,7 +294,7 @@ The app drew these pictures itself, with sample text (`skynet --shots`). They sh
 <td width="33%" align="center" valign="top">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/windows/onboarding-3-dark.png">
-    <img src="assets/windows/onboarding-3-light.png" alt="SkyNet setup, step 3 of 5: Pick your model. ChatGPT and Claude are shown as signed in on this PC; under them are provider tabs for OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq and Demo, a field for the key, and a Skip button." width="100%">
+    <img src="assets/windows/onboarding-3-light.png" alt="SkyNet setup, step 3 of 5: Pick your model. ChatGPT and Claude are shown as signed in on this PC (sample content); under them are provider tabs for OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq and Demo, a field for the key, and a Skip button." width="100%">
   </picture><br>
   <sub><b>Pick your model.</b> The key goes to Credential Manager. No key? Use the Demo.</sub>
 </td>
@@ -364,7 +364,7 @@ The app drew these pictures itself, with sample text (`skynet --shots`). They sh
 
 ### On a real PC, from an earlier build
 
-These two, and the Notepad picture at the top of this page, are real screenshots of an earlier build on a Windows 10 PC. They show what a drawn picture cannot: SkyNet at work on a desktop. What was checked, and how: [`docs/windows-verification.md`](docs/windows-verification.md).
+These two, and the Notepad picture at the top of this page, are real screenshots of an earlier build on a Windows 10 PC. The Notepad pictures show what a drawn window cannot: SkyNet at work in another app. The last one shows Live switched on. What was checked, and how: [`docs/windows-verification.md`](docs/windows-verification.md).
 
 <p align="center">
   <img src="assets/windows/real/guide-drawing.png" alt="Guide mode on a real PC, in an earlier build: in Notepad, a red circle drawn around the Format menu and an arrow labelled Format menu pointing to it, on a click-through overlay." width="620"><br>
@@ -373,7 +373,7 @@ These two, and the Notepad picture at the top of this page, are real screenshots
 
 <p align="center">
   <img src="assets/windows/real/live-on.png" alt="The popover of an earlier build on a real PC with Live on: Listening and watching." width="360"><br>
-  <sub><b>Live:</b> talk and SkyNet acts while you speak (Gemini Live or OpenAI Realtime). Real screenshot, earlier build, with the offline try-out model.</sub>
+  <sub><b>Live:</b> talk and SkyNet acts while you speak (Gemini Live or OpenAI Realtime). Real screenshot, earlier build, in Dry-run: nothing is clicked.</sub>
 </p>
 
 ## 🚦 Four modes. You stay in charge.

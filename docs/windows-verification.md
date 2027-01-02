@@ -370,9 +370,11 @@ the shots size each window in physical pixels so the override draws the
 whole window). The committed PNGs were drawn again on 2027-01-02 by a debug
 build of 0.4.0 (commit f944bbb) and looked at: at 125 %
 (`SLINT_SCALE_FACTOR=1.25`), the confirm pill at
-100 % (it sizes itself by the monitor's own scale, 100 % on that PC). They
-are opaque, and were packed again without loss by a PNG encoder (the app's own
-writer does not compress). The pictures show sample text only.
+100 % (it sizes itself by the monitor's own scale, 100 % on that PC).
+`overlay-drawings.png` is 640 x 380 pixels at any scale: the code draws it at
+that fixed size. They all are opaque, and were packed again without loss by a
+PNG encoder (the app's own writer does not compress). The pictures show sample
+text only.
 
 The Checked and Result columns below are from the earlier round and were not
 repeated on 0.4.0.
