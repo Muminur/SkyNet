@@ -758,6 +758,12 @@ fn http_request(mut stream: TcpStream, bridge: &Bridge, expected: &str) {
     // Nor does a request that was sent to another name than this computer's:
     // a page whose name was pointed at 127.0.0.1 (DNS rebinding) sends its own.
     if !matches!(values("host").as_slice(), [host] if host_is_ours(host)) {
+        // Said once, and without the name that was sent: whoever put a tunnel
+        // or a proxy in front of this server learns why it does not answer.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            eprintln!("skynet-brain mcp: {FOREIGN_HOST}");
+        }
         return respond(&mut stream, "421 Misdirected Request", &[], "");
     }
     let auth = values("authorization");
@@ -798,6 +804,11 @@ fn http_request(mut stream: TcpStream, bridge: &Bridge, expected: &str) {
         None => respond(&mut stream, "202 Accepted", &[], ""),
     }
 }
+
+/// What the server writes to stderr the first time it refuses a request for
+/// its `Host` (the answer itself is an empty 421).
+pub const FOREIGN_HOST: &str = "refused a request whose Host is not 127.0.0.1, localhost or [::1] (421 Misdirected \
+    Request). A tunnel or a proxy in front of this server must send one of these names as Host.";
 
 /// Whether a request's `Host` names this computer: `127.0.0.1`, `localhost`
 /// or `[::1]`, with a port or without one. The one place that says under
@@ -844,7 +855,9 @@ fn header_text(value: &str) -> Option<String> {
 /// - a request of `MODERN` has that header, names its method in `Mcp-Method`
 ///   and, for a tool call, the tool in `Mcp-Name`, and is the only message of
 ///   its POST;
-/// - an `Mcp-Method` or `Mcp-Name` that is there is true, whatever the revision.
+/// - an `Mcp-Method` that is there is true, whatever the revision, and so is
+///   an `Mcp-Name` on a tool call. On a request that calls no tool `Mcp-Name`
+///   is not looked at: no part of such a request is a name.
 ///
 /// A request of `MODERN` that is not whole is refused here too (`era`): over
 /// HTTP that is a 400.
@@ -1341,6 +1354,9 @@ mod tests {
             (vec![(v, "2025-03-26")], json!([old])),
             // The new revision asks nothing of a notification's headers.
             (vec![(v, MODERN)], note.clone()),
+            // A name on a request that calls no tool is not looked at: no part of the body is a name.
+            (vec![(v, MODERN), (m, "tools/list"), (n, "skynet_act")], list.clone()),
+            (vec![(n, "skynet_act")], old.clone()),
             // What is no message at all is answered as before: a parse error.
             (vec![], Value::Null),
         ];

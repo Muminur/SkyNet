@@ -543,13 +543,23 @@ what it lets through:
 - A request of 2026-07-28 names its method in `Mcp-Method` and, for
   `tools/call`, the tool in `Mcp-Name`: as it is, or in base64 between
   `=?base64?` and `?=`. Both are compared letter for letter.
-- An `Mcp-Method` or `Mcp-Name` on a request of an older revision, which need
-  not have them, says what the body says.
+- An `Mcp-Method` on a request of an older revision, which need not have one,
+  says what the body says, and so does an `Mcp-Name` on its `tools/call`. An
+  `Mcp-Name` on a request that calls no tool is not looked at: no part of
+  such a request is a name.
 - A request that comes under the header of 2026-07-28 names that revision in
   its body, and holds what the revision asks for (400 with the error -32602).
   A handshake may come under the header of any revision that is spoken.
 - A request of 2026-07-28, and one with `Mcp-Method` or `Mcp-Name`, is the
   only message of its POST (400 with the error -32600).
+
+Because of the `Host` check, whatever stands in front of the Rust server must
+send one of this computer's names as `Host`. A tunnel or a reverse proxy that
+passes its own public name on, and a caller that reaches the PC under another
+name (from a container, for example), is answered 421, with the token too;
+before this check such a request was served. The answer is empty, and the
+server says why once on stderr. There is no setting yet that lets one more
+name in.
 
 A request that is taken is answered 200, also when the answer is an error of
 JSON-RPC (a tool that is not there, a method an older revision does not

@@ -1155,18 +1155,25 @@ const EVERY_VERSION: [&str; 5] = ["2026-07-28", "2025-11-25", "2025-06-18", "202
 
 /// `skynet-brain mcp --http` on a free port, with no brain: a local session answers.
 fn http_server(home: &Path) -> (Proc, u16) {
+    let (server, port, _) = http_server_heard(home, Stdio::null());
+    (server, port)
+}
+
+/// `http_server`, and what the program writes to stderr when that is `Stdio::piped()`.
+fn http_server_heard(home: &Path, stderr: Stdio) -> (Proc, u16, Option<std::process::ChildStderr>) {
     let free = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = free.local_addr().unwrap().port();
     drop(free);
     let addr = format!("127.0.0.1:{port}");
     let mut server = cmd(home);
-    server.args(["mcp", "--http", &addr]).env_remove("SKYNET_PORT").env("SKYNET_MCP_TOKEN", TOKEN).stderr(Stdio::null());
-    let server = Proc(server.spawn().unwrap());
+    server.args(["mcp", "--http", &addr]).env_remove("SKYNET_PORT").env("SKYNET_MCP_TOKEN", TOKEN).stderr(stderr);
+    let mut server = server.spawn().unwrap();
+    let heard = server.stderr.take();
     let end = Instant::now() + Duration::from_secs(5);
     while TcpStream::connect(("127.0.0.1", port)).is_err() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
-    (server, port)
+    (Proc(server), port, heard)
 }
 
 /// A request of revision 2026-07-28: it says by itself which revision it is
@@ -1358,7 +1365,7 @@ fn said_first(port: u16, ask: &Value) -> String {
 #[test]
 fn http_refuses_a_host_that_is_not_this_computer() {
     let home = home();
-    let (_server, port) = http_server(&home);
+    let (server, port, heard) = http_server_heard(&home, Stdio::piped());
     let bearer = format!("Bearer {TOKEN}");
     let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
     let ask = |host: &str, auth: Option<&str>| http_as(port, host, "POST", auth, "", &list);
@@ -1386,6 +1393,13 @@ fn http_refuses_a_host_that_is_not_this_computer() {
         assert_eq!(ask(&format!("Host: {host}\r\n"), None).0, 401, "{host:?}");
     }
     assert_eq!(ask(&format!("host:{with_port}\r\n"), Some(&bearer)).0, 200, "the header's name in small letters");
+    // Whoever put a tunnel or a proxy in front learns why nothing answers: the program says so, once,
+    // and without the name that was sent.
+    drop(server);
+    let mut said = String::new();
+    heard.unwrap().read_to_string(&mut said).unwrap();
+    assert_eq!(said.matches(skynet_brain::mcp::FOREIGN_HOST).count(), 1, "{said}");
+    assert!(!said.contains("evil.example"), "{said}");
     let _ = std::fs::remove_dir_all(home);
 }
 
