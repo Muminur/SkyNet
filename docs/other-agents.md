@@ -16,7 +16,7 @@ SkyNet listens on this PC only (127.0.0.1). An agent on another computer cannot 
 ```powershell
 skynet-brain mcp setup              # every agent
 skynet-brain mcp setup codex        # one agent: claude-code, codex, muse-code or cursor
-skynet-brain mcp setup --json       # for a program: a list with agent, command, file and snippet for each agent
+skynet-brain mcp setup --json       # for a program: a list with agent, command, command_note, file and snippet for each agent
 ```
 
 If PowerShell does not find `skynet-brain`, write the whole path: `& "$env:LOCALAPPDATA\Programs\SkyNet\skynet-brain.exe" mcp setup`.
@@ -24,6 +24,8 @@ If PowerShell does not find `skynet-brain`, write the whole path: `& "$env:LOCAL
 A `skynet-brain` up to version 0.3.1 does not know `mcp setup`. It starts the MCP server instead and waits: end it with Ctrl+C, and use the lines on this page.
 
 The examples below use the path of a made-up person, `C:\Users\ana`. `mcp setup` prints yours. In a settings block it writes a character that is not ASCII by its number, such as `\u00fc` for `ü`: the file means the same character, and the block stays whole when you send it through a pipe or into a file. A command line cannot be written that way. If your path has such characters, copy the command line from the window.
+
+**If the path holds one of `& | < > ^ % !`** (a Windows user name may have an `&`), `mcp setup` prints a warning above the command lines for Claude Code and Codex. Where `claude` or `codex` is a `.cmd` file, as npm installs it, Windows reads the line a second time. There the path may be cut or changed, and a part of it may run as a command. Do not run the line then: use the settings block. For such a path `mcp setup` prints one for Claude Code too, for the file `.mcp.json` in a project's folder. `Get-Command claude -All` shows which file `claude` is. In `--json`, `command` is then null and `command_note` says why.
 
 ## Claude Code
 
@@ -82,7 +84,7 @@ tool_timeout_sec = 300
 - The same tools and limits as every agent ([below](#what-every-agent-can-and-cannot-do)).
 - This is not SkyNet's `chatgpt:` model. There SkyNet uses your ChatGPT plan as its own model, also through Codex: the other direction. When SkyNet starts Codex for that, it turns off every MCP server in Codex's settings, SkyNet included, so the two never call each other in a circle.
 
-Source: OpenAI's page on [MCP](https://learn.chatgpt.com/docs/extend/mcp.md).
+Source: OpenAI's pages on [MCP](https://learn.chatgpt.com/docs/extend/mcp.md) and, for `CODEX_HOME`, on [environment variables](https://learn.chatgpt.com/docs/config-file/environment-variables).
 
 ## Muse Code
 
@@ -117,7 +119,7 @@ Muse Code is Meta's agent for the terminal (the command `muse`).
 
 - The same tools and limits as every agent ([below](#what-every-agent-can-and-cannot-do)).
 - Muse Code starts an MCP server as an ordinary program, outside its own sandbox. Meta says so: "MCP tools are not sandboxed".
-- Muse Code runs a tool without asking you when the server says that the tool only reads. For the other tools its own approval setting holds. Those are Muse Code's questions. SkyNet's own are separate.
+- When its approvals are on request, Muse Code runs a tool without asking you if the server marks the tool as read-only. So with a SkyNet that marks its looking tools that way, Muse Code looks at your screen without asking. For the other tools its own approval setting holds. Those are Muse Code's questions. SkyNet's own are separate.
 
 Source: Meta's pages for Muse Code, [extending](https://dev.meta.ai/docs/muse-code/extending.md) and [configuration](https://dev.meta.ai/docs/muse-code/configuration.md).
 
@@ -195,5 +197,5 @@ The rules are the same as for your own requests.
 
 - The commands and settings on this page come from each agent's own documentation, read on 2 January 2027. The links are in each section.
 - Tests check what `mcp setup` prints: the TOML and the JSON are read back and give the same path, also for a path with spaces, quotes and backslashes, and Windows PowerShell's own parser reads the two command lines and takes the path as one word. They ran on a real PC and on GitHub's machine.
-- On the real PC the program was also run from a folder with a space, a quote, a `$` and a backtick in its name, and from one with characters that are not ASCII. Both times Python's own TOML and JSON readers gave that path back, also from text that PowerShell had read through a pipe, and PowerShell passed the path to a program as one argument, unchanged.
-- No test starts a real agent. Nobody has run these steps with Codex, the ChatGPT desktop app, Muse Code or Cursor for this page. The check a person does with Claude Code is a row in [owner-checks.md](owner-checks.md): "Another program uses SkyNet (MCP)".
+- On the real PC the program was also run from a folder with a space, a quote, a `$` and a backtick in its name, and from one with characters that are not ASCII. Both times Python's own TOML and JSON readers gave that path back, also from text that PowerShell had read through a pipe, and PowerShell passed the path to an `.exe` as one argument, unchanged. Where the agent's command is a `.cmd` file, a test on Windows runs the line with a stand-in for it: a path that comes without a warning arrives whole.
+- No test starts a real agent, and these steps have not been run with any agent yet. The check a person does with Claude Code is a row in [owner-checks.md](owner-checks.md): "Another program uses SkyNet (MCP)".

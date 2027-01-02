@@ -401,6 +401,8 @@ Claude Code, in PowerShell:
 claude mcp add --scope user skynet -- "$env:LOCALAPPDATA\Programs\SkyNet\skynet-brain.exe" mcp
 ```
 
+If your Windows user name holds an `&` or a `%`, read the page below first: that line may not be safe.
+
 **[docs/other-agents.md](docs/other-agents.md)** has the rest: Codex and the ChatGPT desktop app, Muse Code, Cursor, MCP over HTTP, how to check that an agent is connected, what an agent can and cannot do, and what SkyNet asks you meanwhile. `skynet-brain mcp setup` (after version 0.3.1) prints the command or the settings for each of these agents with your own path. It only prints: it changes no file and starts no program.
 
 | Tool | What it does |
