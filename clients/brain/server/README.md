@@ -348,10 +348,11 @@ mcp` is its client and offers `skynet_observe`, `skynet_run_task`,
 within the config, `egress.rs`). No tool answers a question SkyNet asks the
 user, and the control channel has no operation for it.
 
-What a program that connects is told (`mcp.rs`). A test compares three things
-with the Python brain, through the parity fixture: the list of tools (names,
-titles, descriptions, arguments and hints), the guide, and the versions of
-MCP. Nothing else of the two servers is compared.
+What a program that connects is told (`mcp.rs`). The guide, the titles, the
+hints and MCP 2025-11-25 are new after version 0.4.0. A test compares three
+things with the Python brain, through the parity fixture: the list of tools
+(names, titles, descriptions, arguments and hints), the guide, and the
+versions of MCP. Nothing else of the two servers is compared.
 
 - The server speaks the MCP versions 2025-11-25, 2025-06-18, 2025-03-26 and
   2024-11-05: those of the Python brain's SDK. A client that asks for another
@@ -440,9 +441,10 @@ confirm pill.
   sessions are connected to one brain, the call is refused ("connect only
   one app for MCP control").
 - HTTP is stateless Streamable HTTP on 127.0.0.1 only; every request needs
-  exactly `Authorization: Bearer <token>`. A request with an `Origin` header
-  comes from a page in a browser and is answered 403, with or without the
-  token: a program that is no browser sends no such header. `SKYNET_PORT`
+  exactly `Authorization: Bearer <token>`. After version 0.4.0, a request
+  with an `Origin` header, which comes from a page in a browser, is answered
+  403, with or without the token: a program that is no browser sends no such
+  header. `SKYNET_PORT`
   names the brain's port (8765). Over HTTP the two brains still differ: the
   Python brain's SDK answers 400 to a `MCP-Protocol-Version` it does not
   speak, 421 to a `Host` that is not this computer and 406 to an `Accept`
