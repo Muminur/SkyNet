@@ -68,7 +68,7 @@ fn main() {
         std::path::PathBuf::from(p)
     });
     // Asked about before the settings are read: a config that cannot be read
-    // is no reason to be unable to say what this is.
+    // is no reason to be unable to say what this is, or how to connect to it.
     match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
             println!("skynet-brain {}", skynet_brain::cli::VERSION);
@@ -81,6 +81,12 @@ fn main() {
         Some(sub) if SUBCOMMANDS.contains(&sub) && matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) => {
             println!("{USAGE}");
             return;
+        }
+        // How to connect an agent to this very program. It prints, and does nothing else.
+        Some("mcp") if args.get(1).is_some_and(|a| a == "setup") => {
+            let exe = std::env::current_exe().unwrap_or_else(|e| fail(&format!("cannot tell where this program is: {e}")));
+            let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+            std::process::exit(skynet_brain::cli::mcp_setup_command(&args[2..], &exe, &mut out, &mut err));
         }
         _ => {}
     }
@@ -182,11 +188,6 @@ fn command(cmd: &str, mut cfg: Config, args: Vec<String>) -> i32 {
     let flag = |name: &str| args.iter().any(|a| a == name);
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     match cmd {
-        // `mcp setup`: how to connect an agent to this very program. It prints, and does nothing else.
-        "mcp" if args.first().is_some_and(|a| a == "setup") => match std::env::current_exe() {
-            Ok(exe) => cli::mcp_setup_command(&args[1..], &exe, &mut out, &mut err),
-            Err(e) => fail(&format!("cannot tell where this program is: {e}")),
-        },
         "mcp" => match value("--http") {
             None => {
                 mcp::serve_stdio(cfg);

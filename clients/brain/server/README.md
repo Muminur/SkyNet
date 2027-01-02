@@ -393,13 +393,21 @@ each agent can then do is in `docs/other-agents.md`.
 - `tool_timeout_sec = 300` is the brain's own limit for a `skynet_decide` and
   for a `skynet_act` with one line. A call with more lines may run longer
   (60 s and 240 s a line, `control.rs`): Codex then gives up first.
+- Where `claude` or `codex` is a batch file (npm installs `claude.cmd`), cmd
+  reads the line once more after PowerShell. A path with one of
+  `& | < > ^ % !` may be cut or changed there, and a part of it may run as a
+  command. We know no quoting that is right for a batch file and a real program
+  alike, so for such a path both command lines come with a warning, and Claude Code gets
+  a block for a project's `.mcp.json` too.
 - `--json` prints one line of ASCII: a list with one object per agent (one
-  object when an agent is named), each `{"agent", "command", "file",
-  "snippet"}`. The last three are a string, or null where the agent has none.
-  The app's Settings are to read this: the shape stays.
+  object when an agent is named), each `{"agent", "command", "command_note",
+  "file", "snippet"}`. The last four are a string, or null where the agent has
+  none. `command_note` is the warning above: with it `command` is null, and
+  `file` and `snippet` are there instead. The app's Settings are to read this:
+  the shape stays.
 - Exit 0; 2 for an agent it does not know (the error lists the four) or an
-  argument it does not take. The settings files are read like for any other
-  command, so a config that cannot be read is exit 2 here too.
+  argument it does not take. No setting is read, so a config that cannot be
+  read does not matter here.
 - The Python brain has no `mcp setup`.
 
 Which brain it talks to: with `SKYNET_PORT` set, the one on that port.
@@ -898,7 +906,8 @@ All offline; every URL is http://127.0.0.1.
   `mcp setup` in an empty home and an empty working folder leaves both
   empty, and on Windows PowerShell's own parser reads the command lines it
   prints (as data, never run) and takes the path as one word, also a path
-  with spaces, quotes, `$` or a backtick.
+  with spaces, quotes, `$` or a backtick. A batch file that stands in for
+  npm's `claude.cmd` gets each path that comes without a warning whole.
 - `tests/notes_lock.rs`: the lock file of the per-app notes: one writer at a
   time, none left behind. `tests/version_info.rs`: `skynet-brain.exe` carries
   a version resource.

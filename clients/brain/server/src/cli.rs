@@ -922,6 +922,27 @@ impl Shell {
     }
 }
 
+/// What cmd reads instead of handing it on. When an agent's command is a batch
+/// file (npm installs `claude.cmd`), cmd reads the line once more after
+/// PowerShell, and Windows PowerShell 5.1 has by then taken the quotes off a
+/// path without a space. `&` and the next three end the path there, or start
+/// another command; `^` is dropped; `%NAME%` becomes the variable's value, in
+/// quotes too, and so may `!NAME!`. No quoting is known here that is right for
+/// both a batch file and a real program in every PowerShell, so such a path gets a warning and a
+/// settings block instead.
+const CMD_READS: [char; 7] = ['&', '|', '<', '>', '^', '%', '!'];
+
+/// The warning for the command line of `program`, when `path` needs one.
+fn command_note(program: &str, path: &str, shell: Shell) -> Option<String> {
+    (shell == Shell::PowerShell && path.contains(CMD_READS)).then(|| {
+        format!(
+            "Do not run the command line where `{program}` is a .cmd file, as npm installs it (`Get-Command {program} -All` \
+             shows its name). This program's path holds a character that means something else there (one of \
+             & | < > ^ % !): the path may arrive changed, and a part of it may run as a command. Use the settings block."
+        )
+    })
+}
+
 /// `text` as a TOML basic string, in ASCII. A character outside ASCII is
 /// written by its number (as `ascii_json` does for JSON): Windows PowerShell
 /// reads a program's output through a pipe, or into a file, in the console's
@@ -949,6 +970,8 @@ struct AgentSetup {
     name: &'static str,
     /// The agent's own command that adds a server, where its documentation gives one.
     command: Option<String>,
+    /// Why `command` may do harm with this path (see `CMD_READS`), or None.
+    command_note: Option<String>,
     /// The agent's settings file, as its documentation names it.
     file: Option<&'static str>,
     /// What to write into that file.
@@ -974,8 +997,13 @@ fn setups(agent: Option<&str>, exe: &Path, shell: Shell) -> Result<Vec<AgentSetu
     let json = ascii_json(&Value::String(path.to_string()));
     let entry = |nth: usize, command, file, snippet, notes| {
         let (agent, name) = SETUP_AGENTS[nth];
-        AgentSetup { agent, name, command, file, snippet, notes }
+        AgentSetup { agent, name, command, command_note: None, file, snippet, notes }
     };
+    // Claude Code and Cursor take the same block.
+    let mcp_json = format!(
+        "{{\n  \"mcpServers\": {{\n    \"skynet\": {{\n      \"type\": \"stdio\",\n      \"command\": {json},\n      \
+         \"args\": [\"mcp\"]\n    }}\n  }}\n}}\n"
+    );
     let mut list = vec![
         entry(
             0,
@@ -1017,16 +1045,26 @@ fn setups(agent: Option<&str>, exe: &Path, shell: Shell) -> Result<Vec<AgentSetu
             3,
             None,
             Some(".cursor/mcp.json"),
-            Some(format!(
-                "{{\n  \"mcpServers\": {{\n    \"skynet\": {{\n      \"type\": \"stdio\",\n      \"command\": {json},\n      \
-                 \"args\": [\"mcp\"]\n    }}\n  }}\n}}\n"
-            )),
+            Some(mcp_json.clone()),
             &[
                 "That file is in a project's folder. For every project it is ~/.cursor/mcp.json.",
                 "In a file that is there already, keep what it has and add \"skynet\" to its \"mcpServers\".",
             ],
         ),
     ];
+    list[0].command_note = command_note("claude", path, shell);
+    list[1].command_note = command_note("codex", path, shell);
+    if list[0].command_note.is_some() {
+        // The file Claude Code's documentation has people write themselves. It
+        // says of the one behind `--scope user`, ~/.claude.json, not to.
+        list[0].file = Some(".mcp.json");
+        list[0].snippet = Some(mcp_json);
+        list[0].notes = &[
+            "\"--scope user\" is for all your projects. .mcp.json is in one project's folder, for that project, and Claude \
+             Code asks you once before it uses it.",
+            "In a file that is there already, keep what it has and add \"skynet\" to its \"mcpServers\".",
+        ];
+    }
     list.retain(|s| agent.is_none_or(|asked| asked == s.agent));
     Ok(list)
 }
@@ -1037,6 +1075,10 @@ fn setup_text(list: &[AgentSetup], shell: Shell) -> String {
     );
     for s in list {
         out.push_str(&format!("\n{} (skynet-brain mcp setup {})\n", s.name, s.agent));
+        // In front of the line, so that it is read before the line is copied.
+        if let Some(note) = &s.command_note {
+            out.push_str(&format!("  {note}\n"));
+        }
         if let Some(command) = &s.command {
             out.push_str(&format!("  Run in {}:\n    {command}\n", shell.name()));
             // The settings blocks are ASCII; a command line cannot be.
@@ -1072,15 +1114,24 @@ pub fn mcp_setup(agent: Option<&str>, exe: &Path) -> Result<String, String> {
 
 /// `mcp setup [AGENT] --json`: the same for a program, as one line of ASCII:
 /// a list with one object per agent (one object when an agent is named), each
-/// with `agent`, `command`, `file` and `snippet`. The last three are a string,
-/// or null where the agent has none. The SkyNet app's Settings read this:
-/// keep the shape.
+/// with `agent`, `command`, `command_note`, `file` and `snippet`. The last four
+/// are a string, or null where the agent has none. With a `command_note` (the
+/// command line is not safe with this path, and why) `command` is null, and
+/// `file` and `snippet` are there. The SkyNet app's Settings read this: keep
+/// the shape.
 pub fn mcp_setup_json(agent: Option<&str>, exe: &Path) -> Result<String, String> {
-    let list: Vec<Value> = setups(agent, exe, Shell::HERE)?
+    Ok(setup_json(&setups(agent, exe, Shell::HERE)?))
+}
+
+fn setup_json(list: &[AgentSetup]) -> String {
+    let list: Vec<Value> = list
         .iter()
-        .map(|s| json!({"agent": s.agent, "command": s.command, "file": s.file, "snippet": s.snippet}))
+        .map(|s| {
+            let command = s.command.as_ref().filter(|_| s.command_note.is_none());
+            json!({"agent": s.agent, "command": command, "command_note": s.command_note, "file": s.file, "snippet": s.snippet})
+        })
         .collect();
-    Ok(ascii_json(&Value::Array(list)))
+    ascii_json(&Value::Array(list))
 }
 
 /// `skynet-brain mcp setup [AGENT] [--json]`, with `exe` as this program's
@@ -1250,6 +1301,8 @@ mod tests {
             "C:\\Users\\a\\J\u{fc}rgen \u{201c}J\u{201d} \u{201e}x \u{2018}y\u{2019}\\skynet-brain.exe",
             "/opt/\u{65e5}\u{672c}\u{8a9e} \u{1f600}/skynet-brain",
             r"\\server\share\Sky Net\skynet-brain.exe",
+            r"C:\Users\R&D\AppData\Local\Programs\SkyNet\skynet-brain.exe",
+            r"C:\Users\%OS%\skynet-brain.exe",
             "/tmp/a\ttab and a\u{7f}delete/skynet-brain",
         ] {
             let exe = Path::new(path);
@@ -1294,7 +1347,11 @@ mod tests {
             let all: Value = serde_json::from_str(&mcp_setup_json(None, exe).unwrap()).unwrap();
             let here = setups(None, exe, Shell::HERE).unwrap();
             for (told, s) in all.as_array().unwrap().iter().zip(&here) {
-                assert_eq!(told["command"], json!(s.command), "{path}");
+                if told["command_note"].is_null() {
+                    assert_eq!(told["command"], json!(s.command), "{path}");
+                } else {
+                    assert!(told["command"].is_null(), "{path}: {told}");
+                }
                 assert_eq!(told["snippet"], json!(s.snippet), "{path}");
             }
         }
@@ -1321,8 +1378,70 @@ mod tests {
         assert!(plain.contains("With CODEX_HOME set, it is config.toml in that folder."), "{plain}");
     }
 
+    /// Where `claude` or `codex` is a batch file (npm installs one), cmd reads
+    /// the line once more after PowerShell, and there a path may be cut, changed
+    /// or run. Such a path comes with a warning and a way without a command line.
     #[test]
-    fn setup_json_is_a_list_with_the_same_four_keys_for_every_agent() {
+    fn a_path_that_cmd_would_read_as_more_than_a_path_is_flagged() {
+        let blocks = |list: &[AgentSetup]| -> Value { serde_json::from_str(&setup_json(list)).unwrap() };
+        for special in ["R&D", "a|b", "a<b", "a>b", "a^b", "%OS%", "a!b", "with a space & more"] {
+            let path = format!(r"C:\Users\{special}\skynet-brain.exe");
+            let list = setups(None, Path::new(&path), Shell::PowerShell).unwrap();
+            let text = setup_text(&list, Shell::PowerShell);
+            for agent in ["claude", "codex"] {
+                let warning = format!("Do not run the command line where `{agent}` is a .cmd file");
+                assert_eq!(text.matches(&warning).count(), 1, "{path}: {text}");
+                assert!(text.find(&warning) < text.find(&format!("{agent} mcp add ")), "read before the line is copied: {text}");
+            }
+            // For a program: no command to run, the reason, and a block for a file instead.
+            let told = blocks(&list);
+            for nth in [0, 1] {
+                assert!(told[nth]["command"].is_null(), "{path}: {told}");
+                assert!(told[nth]["command_note"].as_str().is_some_and(|n| n.contains(".cmd file")), "{path}: {told}");
+                assert!(told[nth]["file"].is_string() && told[nth]["snippet"].is_string(), "{path}: {told}");
+            }
+            assert!(told[2]["command_note"].is_null() && told[3]["command_note"].is_null(), "{told}");
+            // Claude Code's file is the one its documentation shows for a server written by hand.
+            assert_eq!(told[0]["file"], ".mcp.json");
+            let claude: Value = serde_json::from_str(told[0]["snippet"].as_str().unwrap()).unwrap();
+            assert_eq!(claude, json!({"mcpServers": {"skynet": {"type": "stdio", "command": path, "args": ["mcp"]}}}));
+            assert!(text.contains("Or write into .mcp.json:"), "{text}");
+            // A POSIX shell hands the word on as it is.
+            let posix = setups(None, Path::new(&path), Shell::Posix).unwrap();
+            assert!(!setup_text(&posix, Shell::Posix).contains(".cmd"), "{path}");
+            assert!(blocks(&posix)[0]["command"].is_string(), "{path}");
+        }
+        // An ordinary path, also with a space or a bracket, needs none of it.
+        for path in [INSTALLED, r"C:\Program Files (x86)\Sky Net\skynet-brain.exe"] {
+            let list = setups(None, Path::new(path), Shell::PowerShell).unwrap();
+            let text = setup_text(&list, Shell::PowerShell);
+            assert!(!text.contains(".cmd file") && !text.contains(".mcp.json"), "{text}");
+            let told = blocks(&list);
+            assert!(told[0]["command"].is_string() && told[1]["command"].is_string(), "{told}");
+            assert!(told.as_array().unwrap().iter().all(|o| o["command_note"].is_null()), "{told}");
+        }
+    }
+
+    /// The page shows the blocks for `INSTALLED`. They are what this program prints for it.
+    #[test]
+    fn the_agents_page_shows_what_setup_prints() {
+        let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/other-agents.md");
+        let page = std::fs::read_to_string(page).unwrap().replace("\r\n", "\n");
+        for s in setups(None, Path::new(INSTALLED), Shell::PowerShell).unwrap() {
+            let section = page.split("\n## ").find(|part| part.starts_with(s.name)).unwrap_or_else(|| panic!("{}", s.name));
+            if let Some(command) = &s.command {
+                assert!(section.contains(&format!("```powershell\n{command}\n```")), "{command}\n{section}");
+            }
+            if let (Some(file), Some(snippet)) = (s.file, &s.snippet) {
+                let kind = if file.ends_with(".toml") { "toml" } else { "json" };
+                assert!(section.contains(&format!("```{kind}\n{snippet}```")), "{snippet}\n{section}");
+                assert!(section.contains(&format!("`{file}`")), "{file}\n{section}");
+            }
+        }
+    }
+
+    #[test]
+    fn setup_json_is_a_list_with_the_same_five_keys_for_every_agent() {
         let exe = Path::new(INSTALLED);
         let text = mcp_setup_json(None, exe).unwrap();
         assert!(text.is_ascii() && !text.contains('\n'), "one line a program can read in any code page: {text}");
@@ -1335,8 +1454,8 @@ mod tests {
         for o in list {
             let mut keys: Vec<&str> = o.as_object().unwrap().keys().map(String::as_str).collect();
             keys.sort_unstable();
-            assert_eq!(keys, ["agent", "command", "file", "snippet"], "{o}");
-            for key in ["command", "file", "snippet"] {
+            assert_eq!(keys, ["agent", "command", "command_note", "file", "snippet"], "{o}");
+            for key in ["command", "command_note", "file", "snippet"] {
                 assert!(o[key].is_string() || o[key].is_null(), "{key}: {o}");
             }
             assert_eq!(o["file"].is_null(), o["snippet"].is_null(), "a file comes with what to put into it: {o}");
