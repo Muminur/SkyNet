@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -126,6 +127,42 @@ def test_links_to_files_of_the_repository_lead_somewhere(page):
         assert target.exists(), f"{page}: {link}"
         if anchor:
             assert anchor in anchors(target.read_text(encoding="utf-8")), f"{page}: {link}"
+
+
+def test_every_picture_the_readme_names_is_in_the_repository():
+    # Markdown links are checked above; the pictures are HTML (src, srcset, href).
+    named = set(re.findall(r"""["'(]((?:\./)?assets/[^"')\s]+)""", README))
+    assert len(named) > 20
+    for path in sorted(named):
+        assert (ROOT / path).is_file(), path
+
+
+class Pictures(HTMLParser):
+    """The <img> and <source> tags of a page (an alt text may hold a ">")."""
+
+    def __init__(self, text: str):
+        super().__init__()
+        self.found: list[tuple[str, dict[str, str]]] = []
+        self.feed(text)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("img", "source"):
+            self.found.append((tag, {name: value or "" for name, value in attrs}))
+
+
+def test_a_real_screenshot_in_the_readme_says_which_build_it_shows():
+    # The app draws the others itself (skynet --shots): they follow the version.
+    pictures = Pictures(README).found
+    images = [at for tag, at in pictures if tag == "img" and "assets/windows/" in at.get("src", "")]
+    assert images
+    for at in images:
+        if "assets/windows/real/" in at["src"]:
+            assert re.search(r"earlier build|\b\d+\.\d+\.\d+\b", at.get("alt", "")), at
+        else:
+            assert "real PC" not in at.get("alt", ""), at
+    # A srcset has no alt text of its own to say it in.
+    for _, at in pictures:
+        assert "assets/windows/real/" not in at.get("srcset", ""), at
 
 
 def test_the_checklist_says_what_to_do_what_should_happen_and_where_to_write_it():

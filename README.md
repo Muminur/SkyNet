@@ -46,7 +46,7 @@
   <a href="#-download">Download</a> ·
   <a href="#-quick-start">Quick start</a> ·
   <a href="#-how-it-works">How it works</a> ·
-  <a href="#-see-it-on-a-real-pc">Screenshots</a> ·
+  <a href="#-what-it-looks-like">Pictures</a> ·
   <a href="#-four-modes-you-stay-in-charge">Modes</a> ·
   <a href="#-safety-and-privacy">Safety</a> ·
   <a href="#-use-any-model">Models</a> ·
@@ -57,12 +57,12 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/windows/popover-dark.png">
-    <img src="assets/windows/real/popover-tasks.png" alt="The SkyNet popover on Windows: an ask field (Ask SkyNet, or hold Ctrl+Space to talk), the mode switch with Dry-run, Background, Guide and Drive, a Live switch, and a list of finished tasks." width="360">
+    <img src="assets/windows/popover-light.png" alt="The SkyNet popover: an ask field (Ask SkyNet, or hold Ctrl+Space to talk), the mode switch with Dry-run, Background, Guide and Drive, Notepad picked as the app, a Live switch, and three sample tasks: one working, one done, one stopped." width="360">
   </picture>
   &nbsp;&nbsp;
-  <img src="assets/windows/real/background-notepad.png" alt="Notepad on a real Windows 10 PC with the text Hello from SkyNet, typed by SkyNet in Background mode while the mouse pointer stayed where it was. Windows draws a yellow border around the shared window." width="440">
+  <img src="assets/windows/real/background-notepad.png" alt="Notepad on a real Windows 10 PC, in an earlier build, with the text Hello from SkyNet, typed by SkyNet in Background mode while the mouse pointer stayed where it was. Windows draws a yellow border around the shared window." width="440">
 </p>
-<p align="center"><sub>Left: the popover, one click on the tray icon away. Right: Background mode typed into Notepad on a real Windows 10 PC; the pointer never moved.</sub></p>
+<p align="center"><sub>Left: the popover, one click on the tray icon away, drawn by SkyNet 0.4.0 with sample tasks. Right: a real screenshot from an earlier build: Background mode typed into Notepad on a Windows 10 PC; the pointer never moved.</sub></p>
 
 ---
 
@@ -71,7 +71,7 @@
 | System | File | State |
 |---|---|---|
 | **Windows** 10 or 11, x64 | [`SkyNet-Setup.exe`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe) (about 25 MB) | The main version. Not signed yet. |
-| **macOS** 14 or later, Apple silicon only | [`SkyNet-macOS.dmg`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg) (about 140 MB) | **Preview**, unsigned |
+| **macOS** 14 or later, Apple silicon only | [`SkyNet-macOS.dmg`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg) (about 150 MB) | **Preview**, unsigned |
 | **Linux**, x86_64, glibc 2.39 or newer | [`SkyNet-linux-x86_64.AppImage`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-linux-x86_64.AppImage) (about 78 MB) | **Preview**, command line only |
 
 **macOS and Linux are a preview: built and checked on GitHub's machines, not yet run on a real Mac or Linux desktop.**
@@ -155,7 +155,7 @@ To build SkyNet yourself, see [Build from source](#-build-from-source).
 This section and the ones below describe the Windows app. The macOS and Linux previews [differ](#macos-and-linux).
 
 - **🎙️ Talk, it clicks.** Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere and say it, or type in the popover. A dry run with Claude Haiku planned *"Open the Start menu and find Notepad"* (`press win`, `type "notepad"`, `wait`, `done`) in about **2 seconds**.
-- **🦀 Small, native, written in Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 25 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
+- **🦀 Small, native, written in Rust.** Two programs: `skynet.exe` (about 21 MB) and `skynet-brain.exe` (about 28 MB with on-device speech). One setup of about 25 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
 - **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working. Typing into a classic Windows text field by its element number (`type #N`) goes by window messages and normally leaves that app where it is (tried on Windows' plain edit control only). Other kinds of fields, and buttons pressed by their number (`press #N`), go through UI Automation, and that can bring the app to the front: in SkyNet's own test it did with Microsoft Edge and with a WPF window.
 - **🔒 Your voice stays on your PC.** On-device speech (Parakeet, a one-click download in Settings): a spoken request became text in about **0.9 s** once the model was loaded, on a 4-core laptop. The model starts to load when you first push to talk, not when SkyNet starts, so that first request is slower (27.7 s in one early measurement on that laptop, not repeated on this build; [details](docs/windows-verification.md)).
 - **🛡️ Safety in code, not in a prompt.** Every command passes a safety gate. Sending, deleting, paying and passwords wait for a confirm pill, and waiting it out means no. **Esc twice** or Stop ends a running task (about **0.6 s** on a real PC, with an earlier build).
@@ -278,63 +278,102 @@ Then type a request and press Enter. Dry-run is the default, so the first thing 
 
 The app starts the brain on a free loopback port inside a Windows Job Object, so the brain never outlives it. Keys are read from Credential Manager and handed only to the brain's environment. Details: [`clients/app/README.md`](clients/app/README.md) (the tray app), [`clients/brain/server/README.md`](clients/brain/server/README.md) (the brain), [`clients/windows/README.md`](clients/windows/README.md) (capture, UI Automation, input and hooks).
 
-## 📸 See it on a real PC
+## 📸 What it looks like
 
-These are real screenshots of the installed MSI on a Windows 10 PC, taken from an earlier build, so a few labels differ from the current app (for example "this computer", now "this PC", and Groq in the model list). Only the confirm pill at the end is drawn by the current app itself, with sample text (`skynet --shots`). What was checked, and how: [`docs/windows-verification.md`](docs/windows-verification.md).
+The app drew these pictures itself, with sample text (`skynet --shots`). They show version 0.4.0, in light or dark like your GitHub theme. They are not screenshots of a real PC: the tasks, notes, keys and sign-ins in them are made up.
 
 <table>
 <tr>
 <td width="33%" align="center" valign="top">
-  <img src="assets/windows/real/setup-welcome.png" alt="SkyNet setup, step 1 of 5: Welcome." width="100%"><br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/windows/onboarding-1-dark.png">
+    <img src="assets/windows/onboarding-1-light.png" alt="SkyNet setup, step 1 of 5: Welcome to SkyNet, with a Get started button." width="100%">
+  </picture><br>
   <sub><b>First-run setup</b> in five steps, all by keyboard if you like.</sub>
 </td>
 <td width="33%" align="center" valign="top">
-  <img src="assets/windows/real/setup-model.png" alt="SkyNet setup, step 3 of 5: Pick your model, with provider tabs OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek and Demo, and a No key yet? Use the Demo model button." width="100%"><br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/windows/onboarding-3-dark.png">
+    <img src="assets/windows/onboarding-3-light.png" alt="SkyNet setup, step 3 of 5: Pick your model. ChatGPT and Claude are shown as signed in on this PC (sample content); under them are provider tabs for OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq and Demo, a field for the key, and a Skip button." width="100%">
+  </picture><br>
   <sub><b>Pick your model.</b> The key goes to Credential Manager. No key? Use the Demo.</sub>
 </td>
 <td width="33%" align="center" valign="top">
-  <img src="assets/windows/real/setup-try-it.png" alt="SkyNet setup, step 5 of 5: All set, with Try it showing Planned 3 steps. Nothing was clicked." width="100%"><br>
-  <sub><b>Try it:</b> a real dry run with Claude on this screen. Nothing clicked.</sub>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/windows/onboarding-5-dark.png">
+    <img src="assets/windows/onboarding-5-light.png" alt="SkyNet setup, step 5 of 5: All set, with a switch to start SkyNet at sign-in and Try it showing Planned 2 steps. Nothing was clicked." width="100%">
+  </picture><br>
+  <sub><b>Try it</b> plans on your screen and clicks nothing. The two steps here are a sample.</sub>
 </td>
 </tr>
 <tr>
 <td align="center" valign="top">
-  <img src="assets/windows/real/history-detail.png" alt="SkyNet History: a search for count, a task with its actions in plain words, and Replay in Dry-run and Copy log buttons." width="100%"><br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/windows/history-dark.png">
+    <img src="assets/windows/history-light.png" alt="SkyNet History: a search field, three tasks, and one task with its four actions in plain words, a tick or a cross on each, and Replay in Dry-run and Copy log buttons." width="100%">
+  </picture><br>
   <sub><b>History:</b> every step in plain words, search, Replay in Dry-run, Copy log.</sub>
 </td>
 <td align="center" valign="top">
-  <img src="assets/windows/real/memory-notes-dark.png" alt="SkyNet Memory and Notes in dark mode: remembered tasks, a note for Notepad, and the list of running apps." width="100%"><br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/windows/memory-dark.png">
+    <img src="assets/windows/memory-light.png" alt="SkyNet Memory and notes: a preference and two remembered tasks with a Clear memory button, two notes for Outlook with Remove and Edit, and a list of running apps." width="100%">
+  </picture><br>
   <sub><b>Memory and per-app notes</b>, kept on this PC. Notes go only with their app.</sub>
 </td>
 <td align="center" valign="top">
-  <img src="assets/windows/real/drive-consent.png" alt="Allow Drive mode? dialog explaining that SkyNet will use the real mouse and keyboard, that moving the mouse takes over, and that Esc twice stops everything, with Not now and Allow Drive buttons." width="100%"><br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/windows/drive-consent-dark.png">
+    <img src="assets/windows/drive-consent-light.png" alt="Allow Drive mode? dialog explaining that SkyNet uses the real mouse and keyboard, that moving the mouse takes over, and that Esc twice stops everything, with Not now and Allow Drive buttons." width="100%">
+  </picture><br>
   <sub><b>Drive asks first.</b> Real mouse and keyboard only after you allow it.</sub>
 </td>
 </tr>
 <tr>
 <td align="center" valign="top">
-  <img src="assets/windows/real/live-on.png" alt="The popover with Live on: Listening and watching." width="100%"><br>
-  <sub><b>Live:</b> talk and SkyNet acts while you speak (Gemini Live or OpenAI Realtime).</sub>
-</td>
-<td align="center" valign="top">
-  <img src="assets/windows/real/settings-dark.png" alt="SkyNet Settings in dark mode: General, with Appearance (System, Light, Dark), start with Windows, and Updates." width="100%"><br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/windows/settings-dark.png">
+    <img src="assets/windows/settings-light.png" alt="SkyNet Settings, General: Appearance (System, Light, Dark), start with Windows, the show and hide shortcut Ctrl+Alt+S, and Updates with SkyNet 0.4.0." width="100%">
+  </picture><br>
   <sub><b>Light, dark or follow Windows</b>, every window at once.</sub>
 </td>
 <td align="center" valign="top">
-  <img src="assets/windows/real/settings-voice.png" alt="SkyNet Settings, Voice: microphone, speech to text On this computer (Parakeet), Parakeet v3 is on this computer, and Speak replies." width="100%"><br>
-  <sub><b>Voice:</b> pick the microphone, download on-device speech in one click, spoken replies.</sub>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/windows/settings-models-dark.png">
+    <img src="assets/windows/settings-models-light.png" alt="SkyNet Settings, Models: the planner Anthropic with a masked sample key marked Tested, and the safety checker On this PC, which needs no key." width="100%">
+  </picture><br>
+  <sub><b>Models:</b> one plans, one checks for risk. Test a key before you use it.</sub>
+</td>
+<td align="center" valign="top">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/windows/settings-voice-dark.png">
+    <img src="assets/windows/settings-voice-light.png" alt="SkyNet Settings, Voice: the microphone with a Test microphone button, and speech to text set to Groq with a field for its key." width="100%">
+  </picture><br>
+  <sub><b>Voice:</b> pick the microphone, and speech to text in the cloud or on this PC.</sub>
 </td>
 </tr>
 </table>
 
 <p align="center">
-  <img src="assets/windows/real/guide-drawing.png" alt="Guide mode on a real PC: in Notepad, a red circle drawn around the Format menu and an arrow labelled Format menu pointing to it, on a click-through overlay." width="620"><br>
-  <sub><b>Guide draws on your screen.</b> "In Notepad, circle the Format menu and draw an arrow to it": a circle, a labelled arrow and an answer card, about 3 s, nothing clicked.</sub>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/windows/confirm-pill-dark.png">
+    <img src="assets/windows/confirm-pill-light.png" alt="The confirm pill: a countdown ring at 3, the step in plain words, Press Send in Mail, Cancels in 3 s, and Cancel and Allow buttons." width="460">
+  </picture><br>
+  <sub><b>The confirm pill.</b> Risky steps wait for you. Hovering pauses the countdown; Esc is Cancel; no key ever confirms; running out of time means no.</sub>
+</p>
+
+### On a real PC, from an earlier build
+
+These two, and the Notepad picture at the top of this page, are real screenshots of an earlier build on a Windows 10 PC. The Notepad pictures show what a drawn window cannot: SkyNet at work in another app. The last one shows Live switched on. What was checked, and how: [`docs/windows-verification.md`](docs/windows-verification.md).
+
+<p align="center">
+  <img src="assets/windows/real/guide-drawing.png" alt="Guide mode on a real PC, in an earlier build: in Notepad, a red circle drawn around the Format menu and an arrow labelled Format menu pointing to it, on a click-through overlay." width="620"><br>
+  <sub><b>Guide draws on your screen.</b> "In Notepad, circle the Format menu and draw an arrow to it": a circle and a labelled arrow, about 3 s, nothing clicked. Real screenshot, earlier build.</sub>
 </p>
 
 <p align="center">
-  <img src="assets/windows/confirm-pill-light.png" alt="The confirm pill: a countdown ring at 3, the step in plain words, Press Send in Mail, Cancels in 3 s, and Cancel and Allow buttons." width="460"><br>
-  <sub><b>The confirm pill.</b> Risky steps wait for you. Hovering pauses the countdown; Esc is Cancel; no key ever confirms; running out of time means no.</sub>
+  <img src="assets/windows/real/live-on.png" alt="The popover of an earlier build on a real PC with Live on: Listening and watching." width="360"><br>
+  <sub><b>Live:</b> talk and SkyNet acts while you speak (Gemini Live or OpenAI Realtime). Real screenshot, earlier build, in Dry-run: nothing is clicked.</sub>
 </p>
 
 ## 🚦 Four modes. You stay in charge.

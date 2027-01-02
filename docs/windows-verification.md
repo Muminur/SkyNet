@@ -367,10 +367,17 @@ sample content, light then dark; no brain, no session, no network, no
 settings read or written) and looked at, and again with
 `SLINT_SCALE_FACTOR` set to 1.0 and 1.5 (Slint's winit backend honours it;
 the shots size each window in physical pixels so the override draws the
-whole window). The committed PNGs were drawn again on 2026-12-21 from the
-merged tree and looked at: at 125 % (`SLINT_SCALE_FACTOR=1.25`), the confirm
-pill at 100 % (it sizes itself by the monitor's own scale). They are
-opaque (alpha 255 everywhere, with the window's real background).
+whole window). The committed PNGs were drawn again on 2027-01-02 by a debug
+build of 0.4.0 (commit f944bbb) and looked at: at 125 %
+(`SLINT_SCALE_FACTOR=1.25`), the confirm pill at
+100 % (it sizes itself by the monitor's own scale, 100 % on that PC).
+`overlay-drawings.png` is 640 x 380 pixels at any scale: the code draws it at
+that fixed size. They all are opaque, and were packed again without loss by a
+PNG encoder (the app's own writer does not compress). The pictures show sample
+text only.
+
+The Checked and Result columns below are from the earlier round and were not
+repeated on 0.4.0.
 
 Common to all windows:
 
