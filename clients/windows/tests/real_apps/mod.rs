@@ -1,11 +1,21 @@
-//! Password fields in apps that are not SkyNet's own fixture: Microsoft Edge
-//! with a page, and a WPF window. As the rest of `e2e_background.rs`, only on
-//! a desktop that is given to the test.
+//! Password fields in apps that are not SkyNet's own fixture: a page in each
+//! browser that the PC has of Microsoft Edge, Google Chrome, Brave and
+//! Mozilla Firefox ([`Browser`]), and a WPF window. As the rest of
+//! `e2e_background.rs`, only on a desktop that is given to the test.
+//! Firefox gets the first part of the test only ([`Told::ThePage`]): it does
+//! not tell which field of its page has the focus.
 //!
 //! The passwords are made up. They must be in nothing SkyNet reads, tells the
 //! brain, writes to its log or says in an error, for as long as the app shows
 //! dots. Once the person has it shown ("show password") it is text on the
 //! screen, and SkyNet may read it as any other.
+//!
+//! A browser that is not installed: its test says "skipped: ... is not
+//! installed" and returns, also with `SKYNET_REQUIRE_E2E=1`, because no PC
+//! has to have all four. Whoever sets that variable reads these lines:
+//! `scripts/ci/rust_skips.py` fails CI for every such line but the one it
+//! lists with its reason (GitHub's runner has no Brave), and
+//! `clients/scripts/desktop-checks.ps1` writes each into its table.
 
 use super::*;
 use skynet_client_core::protocol::{FocusKind, SECURE_FIELD_ELEMENT};
@@ -13,14 +23,18 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
@@ -85,6 +99,25 @@ impl Job {
             QueryInformationJobObject(Some(self.0), JobObjectBasicAccountingInformation, (&raw mut now).cast(), size, None)
         };
         asked.map_or(0, |()| now.ActiveProcesses)
+    }
+
+    /// The processes in it now: the one that was started and all it started.
+    fn pids(&self) -> Vec<u32> {
+        /// More than an app of these tests starts.
+        const MOST: usize = 512;
+        // The list's two counts, then its ids.
+        let mut list = [0usize; MOST + 2];
+        let head = list.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+        // SAFETY: a valid out pointer of the size given, aligned as the list
+        // is; what is read back lies inside it. (When more processes run than
+        // fit, the call fails and has still filled in those that do.)
+        unsafe {
+            let size = size_of_val(&list) as u32;
+            let _ = QueryInformationJobObject(Some(self.0), JobObjectBasicProcessIdList, head.cast(), size, None);
+            let n = ((*head).NumberOfProcessIdsInList as usize).min(MOST);
+            let ids = (&raw const (*head).ProcessIdList).cast::<usize>();
+            (0..n).map(|i| *ids.add(i) as u32).collect()
+        }
     }
 
     fn end(&self) {
@@ -168,19 +201,24 @@ impl Login {
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .spawn()
             .unwrap_or_else(|e| panic!("start {what}: {e}"));
-        let pid = child.id();
+        let started = child.id();
         let job = Job::of(&child);
         let proc = Proc::new(child, what);
-        let hwnd = loop {
+        // The window of the process that was started, or of one that it
+        // started: Firefox's first process only starts the browser.
+        let (hwnd, pid) = loop {
+            let ours = job.pids();
             let titled = |w: &winlist::RawWindow| title(probe::hwnd(w.hwnd)).starts_with(TITLE);
-            if let Some(w) = probe::raw_windows().into_iter().find(|w| w.pid == pid && w.visible && titled(w)) {
-                break probe::hwnd(w.hwnd);
+            let shown = |w: &winlist::RawWindow| w.visible && ours.contains(&w.pid) && titled(w);
+            if let Some(w) = probe::raw_windows().into_iter().find(shown) {
+                break (probe::hwnd(w.hwnd), w.pid);
             }
             assert!(begun.elapsed() < START, "{what} showed no window; {} processes run", job.running());
             pump(20);
         };
         let target = TargetBinding { pid, start_time: probe::start_time(pid).expect("it runs") };
-        eprintln!("{what}: its window {} is there after {:?}", describe(hwnd), begun.elapsed());
+        let whose = if pid == started { String::new() } else { format!(", of a process that {started} started") };
+        eprintln!("{what}: its window {}{whose} is there after {:?}", describe(hwnd), begun.elapsed());
         Login { job, _proc: proc, _folder: folder, what, secret, shown, user, button, copies, hwnd, target }
     }
 
@@ -254,7 +292,7 @@ impl Login {
         }
         // Its second text boxes, which nobody sees, may be listed: without
         // their text, and nothing is typed into them.
-        for e in table.iter().filter(|e| is_secret_field(e)) {
+        for e in table.iter().filter(|e| self.is_hidden_copy(e)) {
             assert!(e.value.is_none() && e.unread == Some(true), "it is listed with its text: {e:?}");
             let typed = bg.b.ax.act(self.target, e, &AxAction::Insert("x".into()));
             eprintln!("{}: {:?} is listed at {:?} without its text; type #N: {typed:?}", self.what, e.id, [e.x, e.y, e.w, e.h]);
@@ -263,10 +301,19 @@ impl Login {
         secure[0].rect
     }
 
+    /// A second text box of the secret, as the table lists it: by its id, also
+    /// where it lost its name. (Firefox lists the words beside a field as a
+    /// field of that name too, without an id: that is none.)
+    fn is_hidden_copy(&self, e: &AxElement) -> bool {
+        let named = [&e.title, &e.label].into_iter().flatten().any(|n| n.contains("Secret word"));
+        e.role == "field" && e.id.as_deref().is_some_and(|id| named || self.copies.contains(&id))
+    }
+
     /// What the app itself answers about its fields (id and value), asked the
     /// way SkyNet asked every plain one until this check was made, and about its
     /// texts ("text" and the name), with the place of each and whether it is
-    /// called off-screen.
+    /// called off-screen. (Firefox 127 calls a text an edit control, with
+    /// neither id nor value: told as a text here.)
     fn asked_directly(&self) -> Vec<(String, String, [i32; 4], bool)> {
         // SAFETY: a client of UI Automation of this thread, and property reads.
         unsafe {
@@ -282,10 +329,12 @@ impl Login {
                     let value = e.GetCurrentPropertyValue(UIA_ValueValuePropertyId).ok();
                     let value = value.and_then(|v| BSTR::try_from(&v).ok()).unwrap_or_default().to_string();
                     let r = e.CurrentBoundingRectangle().unwrap_or_default();
-                    let (id, value) = if e.CurrentControlType().is_ok_and(|t| t == UIA_TextControlTypeId) {
+                    let id = e.CurrentAutomationId().unwrap_or_default().to_string();
+                    let text = e.CurrentControlType().is_ok_and(|t| t == UIA_TextControlTypeId);
+                    let (id, value) = if text || (id.is_empty() && value.is_empty()) {
                         ("text".to_string(), e.CurrentName().unwrap_or_default().to_string())
                     } else {
-                        (e.CurrentAutomationId().unwrap_or_default().to_string(), value)
+                        (id, value)
                     };
                     let place = [r.left, r.top, r.right - r.left, r.bottom - r.top];
                     (id, value, place, e.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()))
@@ -490,14 +539,27 @@ fn title(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-fn is_secret_field(e: &AxElement) -> bool {
-    e.role == "field" && [&e.title, &e.label].into_iter().flatten().any(|n| n.contains("Secret word"))
+/// What an app tells UI Automation of the focus while its password field has
+/// it.
+#[derive(Clone, Copy, PartialEq)]
+enum Told {
+    /// The field: SkyNet knows that keys go to a password field.
+    TheField,
+    /// The page around it, as Firefox 127.0 did: SkyNet cannot know where
+    /// keys go, and so may not type without a yes either.
+    ThePage,
 }
 
-/// The same for every app: what the plan of this check asks for.
-fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
+/// The first part, for every app: the password is never read, and no key is
+/// typed without a yes, in front and behind another window. The window the
+/// app is behind then, and how long the password is.
+fn never_read_and_no_key_without_a_yes(login: &Login, bg: &mut Bg, told: Told) -> (Helper, usize) {
     let begun = Instant::now();
-    let mut bg = Bg::new(login.target);
+    // What a line without a yes gets while the password field has the focus.
+    let refused = |r: &Result<&'static str, String>| match told {
+        Told::TheField => *r == secure_refusal(),
+        Told::ThePage => *r == secure_refusal() || *r == unchecked(),
+    };
     // From the first moment the field is there, also when the page is not in
     // the accessibility tree yet: never "plain".
     let mut kinds: Vec<FocusKind> = Vec::new();
@@ -528,19 +590,27 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
         pump(100);
     };
     eprintln!("{}: its fields that are no password fields, as it reports them: {fields:?}", login.what);
-    login.check_masked(&mut bg);
+    login.check_masked(bg);
 
     // In front, the password field has the keyboard focus.
     login.front();
     for mode in [Mode::Background, Mode::Drive] {
         let kind = bg.b.input.focus_kind(mode, Some(login.target));
-        assert_eq!(kind, FocusKind::Password, "{}, {mode:?}", login.what);
+        eprintln!("{}, in front: {mode:?} would type into {kind:?}", login.what);
+        match told {
+            Told::TheField => assert_eq!(kind, FocusKind::Password, "{}, {mode:?}", login.what),
+            Told::ThePage => assert_ne!(kind, FocusKind::Plain, "{}, {mode:?}", login.what),
+        }
     }
     for line in ["type \"x\"", "press a"] {
-        assert_eq!(bg.run(line), secure_refusal(), "{}: {line}", login.what);
+        let r = bg.run(line);
+        assert!(refused(&r), "{}: {line}: {r:?}", login.what);
     }
     let state = login.check_session(Mode::Drive, true);
-    assert_eq!(state["ax_focus"], json!({"role": "password", "title": ""}), "{}", login.what);
+    // The role only. (Where only the page is told: that, or nothing.)
+    let role_only = json!({"role": "password", "title": ""});
+    let focus = &state["ax_focus"];
+    assert!(*focus == role_only || (told == Told::ThePage && focus.is_null()), "{}: {focus}", login.what);
     login.check_session(Mode::Background, true);
     assert_eq!(login.length(), secret, "something was typed");
 
@@ -552,7 +622,13 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
     pump(500);
     let length = login.length();
     eprintln!("{}: the confirmed line made its {secret} characters {length}", login.what);
-    assert_eq!(bg.run("type \"y\""), secure_refusal(), "{}: that yes was for one line", login.what);
+    if told == Told::ThePage {
+        // So the password field was where the keys went, and is: the lines
+        // above and below were refused there, whatever the app says of it.
+        assert_eq!(length, secret + 1, "{}: the password field has not got the keys", login.what);
+    }
+    let again = bg.run("type \"y\"");
+    assert!(refused(&again), "{}: that yes was for one line: {again:?}", login.what);
 
     // Behind another window: its focus may not be known, and that asks too.
     // Wholly under it: what it covers is still read and typed into.
@@ -562,7 +638,20 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
     for p in [inside(login.hwnd, 0.05, 0.1), center(login.hwnd), inside(login.hwnd, 0.95, 0.9)] {
         assert_eq!(root(window_at(p)), helper.hwnd, "{} is not covered", login.what);
     }
-    login.check_masked(&mut bg);
+    match told {
+        Told::TheField => {
+            login.check_masked(bg);
+        }
+        // Wholly covered, Firefox 127.0 said that nothing of its page had a
+        // place on the screen, and SkyNet then reads no field of it: so no
+        // user name to wait for, and the secret is in nothing that is read.
+        Told::ThePage => {
+            let (tree, table) = login.read(bg);
+            login.clean("the elements", &format!("{tree:?} {table:?}"));
+            let read = table.iter().filter(|e| e.value.is_some()).count();
+            eprintln!("{}, behind: {} elements are listed, {read} with their text", login.what, table.len());
+        }
+    }
     for line in ["type \"x\"", "press a"] {
         let r = bg.run(line);
         eprintln!("{}, behind: {line}: {r:?}", login.what);
@@ -570,6 +659,16 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
     }
     login.check_session(Mode::Background, true);
     assert_eq!(login.length(), length, "something was typed");
+    eprintln!("{}: never read, and no key without a yes: checked in {:?}", login.what, begun.elapsed());
+    (helper, length)
+}
+
+/// The same for every app that tells the field its focus is in: what the
+/// plan of this check asks for.
+fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
+    let begun = Instant::now();
+    let mut bg = Bg::new(login.target);
+    let (helper, length) = never_read_and_no_key_without_a_yes(login, &mut bg, Told::TheField);
 
     // (Last here: filling a field may move the app's focus to it.)
     let user = |bg: &mut Bg| {
@@ -637,31 +736,163 @@ fn page(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("real_apps").join(name)
 }
 
+/// The secret word of `login.html`, the same in every browser.
+const PAGE_SECRET: &str = "s3cret-page";
+
+/// Which program draws the page, and so how the browser is started.
+enum Engine {
+    /// Edge, Chrome, Brave: the same switches.
+    Chromium,
+    /// Firefox: its own switches, and its settings in a file of the profile.
+    Gecko,
+}
+
+/// A browser that `login.html` is shown in.
+struct Browser {
+    /// As its maker calls it.
+    name: &'static str,
+    /// Short, as the test calls it in what it says.
+    what: &'static str,
+    /// Its program, below each of the folders programs are installed in.
+    program: &'static str,
+    engine: Engine,
+}
+
+const EDGE: Browser = Browser {
+    name: "Microsoft Edge",
+    what: "Edge",
+    program: r"Microsoft\Edge\Application\msedge.exe",
+    engine: Engine::Chromium,
+};
+const CHROME: Browser = Browser {
+    name: "Google Chrome",
+    what: "Chrome",
+    program: r"Google\Chrome\Application\chrome.exe",
+    engine: Engine::Chromium,
+};
+const BRAVE: Browser = Browser {
+    name: "Brave",
+    what: "Brave",
+    program: r"BraveSoftware\Brave-Browser\Application\brave.exe",
+    engine: Engine::Chromium,
+};
+const FIREFOX: Browser = Browser {
+    name: "Mozilla Firefox",
+    what: "Firefox",
+    program: r"Mozilla Firefox\firefox.exe",
+    engine: Engine::Gecko,
+};
+
+/// The version in a program's file, as "126.0.1.2"; "?" when it has none.
+fn version(program: &Path) -> String {
+    let path = windows::core::HSTRING::from(program.as_os_str());
+    // SAFETY: the size asked for is the size given; the fixed part is read
+    // from inside the block it was found in, wherever that block lies.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(&path, None);
+        let mut block = vec![0u8; size as usize];
+        if size == 0 || GetFileVersionInfoW(&path, None, size, block.as_mut_ptr().cast()).is_err() {
+            return "?".into();
+        }
+        let (mut fixed, mut length) = (std::ptr::null_mut::<core::ffi::c_void>(), 0u32);
+        let found = VerQueryValueW(block.as_ptr().cast(), w!("\\"), &mut fixed, &mut length);
+        if !found.as_bool() || fixed.is_null() || (length as usize) < size_of::<VS_FIXEDFILEINFO>() {
+            return "?".into();
+        }
+        let fixed = fixed.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        let (high, low) = (fixed.dwProductVersionMS, fixed.dwProductVersionLS);
+        format!("{}.{}.{}.{}", high >> 16, high & 0xffff, low >> 16, low & 0xffff)
+    }
+}
+
+impl Browser {
+    /// Where it is installed: for every user of the PC (64-bit or 32-bit), or
+    /// for this one only.
+    fn installed(&self) -> Option<PathBuf> {
+        ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|folder| Path::new(&folder).join(self.program))
+            .find(|program| program.is_file())
+    }
+
+    /// Started with a profile of its own in the new, empty folder `profile`:
+    /// no first-run pages, no questions, no network, and `login.html`.
+    fn command(&self, program: &Path, profile: &Path) -> Command {
+        let url = format!("file:///{}", page("login.html").display().to_string().replace('\\', "/"));
+        let mut command = Command::new(program);
+        match self.engine {
+            Engine::Chromium => command
+                .arg(format!("--app={url}"))
+                .arg(format!("--user-data-dir={}", profile.display()))
+                .args(["--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions"])
+                // No network: no name is found, and no address is reached.
+                .args(["--host-resolver-rules=MAP * ~NOTFOUND", "--proxy-server=127.0.0.1:9"])
+                .args(["--disable-background-networking", "--disable-component-update"])
+                .args(["--window-position=60,60", "--window-size=520,420"]),
+            Engine::Gecko => {
+                // Its switches for the first run and the network are settings.
+                std::fs::copy(page("firefox-user.js"), profile.join("user.js")).expect("the settings of the profile");
+                // Never the Firefox the person has open: a process of its own.
+                command.args(["-no-remote", "-profile"]).arg(profile).args(["-width", "520", "-height", "420"]).arg(url)
+            }
+        };
+        command
+    }
+
+    /// Its window with `login.html`, and the desktop for as long as the test
+    /// keeps both. None where the test does not run.
+    fn start(&self) -> Option<(MutexGuard<'static, ()>, Login)> {
+        let desktop_kept = enabled()?;
+        let Some(program) = self.installed() else {
+            // Not `gated::skip`, which fails where tests are required: see the
+            // top of this file for who reads this line.
+            eprintln!("skipped: {} is not installed", self.name);
+            return None;
+        };
+        desktop();
+        eprintln!("{}: {} {}", self.what, self.name, version(&program));
+        let profile = Folder::new(&self.what.to_ascii_lowercase());
+        let command = self.command(&program, &profile.0);
+        let copies: &[&str] = &["outside", "text"];
+        let login = Login::start(self.what, PAGE_SECRET, "secret", ["user", "show"], copies, command, Some(profile));
+        Some((desktop_kept, login))
+    }
+
+    /// The test of a browser that tells the field its focus is in: the same
+    /// for each of them.
+    fn check(&self) {
+        let Some((_desktop, login)) = self.start() else { return };
+        a_password_is_never_read_and_keys_ask_first(&login);
+    }
+}
+
 #[test]
 fn a_password_input_in_edge_is_never_read_and_keys_ask_first() {
-    let Some(_desktop) = enabled() else { return };
-    let edge = ["ProgramFiles(x86)", "ProgramFiles"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(|dir| Path::new(&dir).join("Microsoft").join("Edge").join("Application").join("msedge.exe"))
-        .find(|exe| exe.exists());
-    let Some(edge) = edge else {
-        gated::skip("Microsoft Edge is not installed");
-        return;
-    };
-    desktop();
-    let profile = Folder::new("edge");
-    let mut command = Command::new(edge);
-    command
-        .arg(format!("--app=file:///{}", page("login.html").display().to_string().replace('\\', "/")))
-        .arg(format!("--user-data-dir={}", profile.0.display()))
-        .args(["--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions"])
-        // No network: no name is found, and no address is reached.
-        .args(["--host-resolver-rules=MAP * ~NOTFOUND", "--proxy-server=127.0.0.1:9"])
-        .args(["--disable-background-networking", "--disable-component-update"])
-        .args(["--window-position=60,60", "--window-size=520,420"]);
-    let login = Login::start("Edge", "s3cret-edge", "secret", ["user", "show"], &["outside", "text"], command, Some(profile));
-    a_password_is_never_read_and_keys_ask_first(&login);
+    EDGE.check();
+}
+
+#[test]
+fn a_password_input_in_chrome_is_never_read_and_keys_ask_first() {
+    CHROME.check();
+}
+
+#[test]
+fn a_password_input_in_brave_is_never_read_and_keys_ask_first() {
+    BRAVE.check();
+}
+
+/// Firefox has no test as the three above. Firefox 127.0 told UI Automation
+/// that its page had the focus while the page's password input had it (a
+/// Windows 11 PC, 2027-01-02). SkyNet cannot name that field there, so
+/// `FIREFOX.check()` stops where it expects "password": `Firefox, Background:
+/// left: Unknown, right: Password`. What must hold there too is checked
+/// here: the password is never read, and no key is typed without a yes.
+#[test]
+fn a_password_input_in_firefox_is_never_read_and_no_key_is_typed_without_a_yes() {
+    let Some((_desktop, login)) = FIREFOX.start() else { return };
+    let mut bg = Bg::new(login.target);
+    never_read_and_no_key_without_a_yes(&login, &mut bg, Told::ThePage);
 }
 
 #[test]

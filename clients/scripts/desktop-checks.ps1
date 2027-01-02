@@ -4,9 +4,11 @@ Runs SkyNet's real-desktop tests on this PC and writes down what came out.
 
 .DESCRIPTION
 THIS MOVES THE REAL MOUSE AND PRESSES REAL KEYS. It opens and closes small
-test windows and Microsoft Edge with a test page. Save your work, close what
-you do not want touched, and leave the PC alone until it is done (about 10
-minutes, more the first time, when it builds SkyNet). It asks before it starts.
+test windows, and a test page in each of Microsoft Edge, Google Chrome, Brave
+and Mozilla Firefox that this PC has (each with a new, empty profile, never
+yours). Save your work, close what you do not want touched, and leave the PC
+alone until it is done (about 10 minutes, more the first time, when it builds
+SkyNet). It asks before it starts.
 
 It needs what "Build from source" in README.md needs, an unlocked desktop, and
 for the Drive tests a Python with SkyNet's brain in .venv (CONTRIBUTING.md).
@@ -41,7 +43,8 @@ function Test-Locked {
 
 Write-Host ''
 Write-Host 'SkyNet desktop checks' -ForegroundColor Yellow
-Write-Host 'This moves your real mouse, presses real keys, and opens and closes test windows and Microsoft Edge.'
+Write-Host 'This moves your real mouse, presses real keys, and opens and closes test windows and a test page in'
+Write-Host 'each of Edge, Chrome, Brave and Firefox that this PC has (with a new, empty profile, never yours).'
 Write-Host 'Save your work first. Then do not touch the mouse or the keyboard until it says "Done".'
 Write-Host 'To stop it, press Ctrl+C in this window.'
 $answer = Read-Host 'Type yes to start, anything else to leave'
@@ -83,14 +86,23 @@ foreach ($suite in 'capture_windows', 'e2e_background', 'e2e_windows') {
         continue
     }
     Write-Host "Running $suite. Hands off, please."
-    $lines = @(& cargo test --locked --manifest-path $manifest -p skynet-windows --test $suite -- --test-threads=1 | ForEach-Object { "$_" })
+    # --show-output: also what a test that passed said (see $absent below).
+    $lines = @(& cargo test --locked --manifest-path $manifest -p skynet-windows --test $suite -- --test-threads=1 --show-output | ForEach-Object { "$_" })
     $code = $LASTEXITCODE
     $result = @($lines -match '^test result: ')[-1]
     $passed = if ($result -match '(\d+) passed') { $Matches[1] } else { '-' }
     $failed = if ($result -match '(\d+) failed') { $Matches[1] } else { '-' }
     # Names only: what a failed test printed can hold folders of this PC.
     $names = @($lines | ForEach-Object { if ($_ -match '^test (\S+) \.\.\. FAILED') { $Matches[1] } }) -join ', '
-    $notes = if ($names) { "failed: $names" } elseif ($code -ne 0) { "ended with code $code" } else { '' }
+    # The test of a browser this PC does not have says so and passes: it did
+    # not run, and does not count as passed. (Only a browser's name is kept.)
+    $skipped = @($lines | ForEach-Object { if ($_ -match '^skipped: ([A-Za-z ]+) is not installed$') { $Matches[1] } })
+    $absent = @($skipped | Select-Object -Unique)
+    if ($skipped -and $passed -ne '-') { $passed = [string]([int]$passed - $skipped.Count) }
+    $said = @()
+    if ($names) { $said += "failed: $names" } elseif ($code -ne 0) { $said += "ended with code $code" }
+    if ($absent) { $said += "not run, because not installed: $($absent -join ', ')" }
+    $notes = $said -join '; '
     $rows += [pscustomobject]@{ Suite = $suite; Passed = $passed; Failed = $failed; Notes = $notes }
 }
 

@@ -32,10 +32,90 @@ for real, one that would skip fails, and a red check stops the merge. In the run
 | `brain_platform.rs` | 1 | the Python brain |
 
 Since pull request 87 `e2e_background` also checks a password field in a page of
-its own in Microsoft Edge and in a WPF window of its own (`tests/real_apps`).
+its own in Microsoft Edge and in a WPF window of its own (`tests/real_apps`),
+and since pull request 100 in Google Chrome and, in part, in Mozilla Firefox
+(next section). That machine has no Brave: Brave's test says so there and does
+not run, which `scripts/ci/rust_skips.py` lists with the reason.
 
 What this does not show: Windows 10 or 11, display scaling, several monitors, a
 person's apps, accounts, microphone and hand on the mouse.
+
+## Password fields in real browsers and a WPF window (2027-01-02)
+
+The tests in `clients/windows/tests/real_apps` start each browser with a new,
+empty profile folder and without network, and show it a page of their own with
+a made-up password. They check that the password is in no element, message to
+the brain, frame data, log or error; that keys into the field are refused
+without a yes, in front and behind another window; that the client state tells
+the field by its role only; and that `type #N` is refused once a shown
+password is masked again. Where each ran:
+
+| App | GitHub's Windows Server 2022 machine | A real Windows 11 PC (Pro, build 26300) on 2027-01-02 |
+|---|---|---|
+| Microsoft Edge | passed, for every pull request since 87 (Edge 159.0.4402.55 on 2027-01-02) | passed, with Edge 159.0.4402.78 |
+| Google Chrome | passed, since pull request 100 (Chrome 159.0.8154.59 on 2027-01-02) | passed, with Chrome 159.0.8154.113 |
+| Brave | never: that machine has no Brave | passed, with Brave 159.1.101.68 |
+| The test's own WPF window | passed, for every pull request since 87 | passed |
+| Mozilla Firefox | not this test: only the Firefox test below (Firefox 162.0) | **not passed** with Firefox 127.0: see below |
+
+The run on GitHub's machine is the check "Rust on Windows" of pull request
+100 on 2027-01-02: `e2e_background` passed 44 of 44 there, the Brave test among
+them without having run.
+
+On the real PC the tests were run from the code of pull request 100, one
+after the other, each browser in a window of its own, on a desktop that was
+left to the tests. The four that passed did so four times that day, and never failed: at
+about 11:20 (before the two fixes below), at about 11:38 and 11:51 (with
+them), and from 14:26 to 14:28 at commit f8545fb (what came after it in the
+pull request changed nothing these tests run: this page, one line of a Python
+test, and the Linux client's D-Bus crate from `main`); the Brave test also
+once more, at 11:17. The
+orchestrator of that day's work also ran the whole of `e2e_background` on
+that PC twice at commit 0501992, before this change: the Edge and the WPF
+test passed both times.
+
+**Firefox is not checked as the others are.** What was seen with Firefox
+127.0 on that PC, with the same page:
+
+- Firefox told UI Automation that its page had the keyboard focus while the
+  page's password input had it, in front and behind another window. SkyNet
+  took the page for an ordinary place to press keys: Background typed one key
+  into the password input without a yes, and Drive's check answered "plain"
+  too (the test sends no Drive keys). This is fixed in the same pull request:
+  in a Firefox window that holds a password field, a focus on the page is
+  "unknown", so the line is refused and the person is asked. SkyNet still
+  cannot name the field there, so the test of the other browsers stops for
+  Firefox where it expects "password" (`Firefox, Background: left: Unknown,
+  right: Password`). That test is therefore not in the repository for
+  Firefox.
+- Firefox reported the texts of the page as edit controls named by their
+  text. A copy of the password in a text nobody could see was listed by that
+  name. Also fixed: in a Firefox window a field nobody can see beside a
+  password field loses its name, as a text does in every app.
+- Wholly covered by another window, Firefox gave nothing of its page a place
+  on the screen. SkyNet then read no field of the page.
+- A Background click at the place of the password input loaded another page,
+  twice out of two tries. This was not looked into.
+
+What does hold in Firefox is checked by a test of its own,
+`a_password_input_in_firefox_is_never_read_and_no_key_is_typed_without_a_yes`:
+the password is in nothing SkyNet reads or sends, no line types without a
+yes, in front and behind another window, and a line with a yes does type into
+the field. It failed before the two fixes (at 11:35). With them, and in the
+form it has now, it passed on that PC with Firefox 127.0 three times out of
+three (at about 11:47, 11:52 and 14:28, the last at commit f8545fb); an
+earlier form of it still waited for the user name of a covered Firefox, which
+SkyNet does not read, and failed there three times. It passed on GitHub's machine
+with Firefox 162.0. There too SkyNet's check answered "unknown" with the
+password input focused and Firefox in front, in Background and in Drive, so
+the test of the other browsers would stop at the same place; it was not run
+there. Not checked in Firefox: what the client state tells of the focus
+beyond "nothing", typing by number, "show password", and a click on the
+field.
+
+Not checked anywhere: Microsoft Store (UWP) apps, a browser with a person's
+own profile, extensions or password manager, real sites, other versions of
+these browsers, other people's apps.
 
 ## The 0.2.0 setup on Windows 11 (recorded 2026-12-21 and 2026-12-22)
 
@@ -441,13 +521,13 @@ Where a test or an earlier build covers part of an item, that is said.
   against Google's servers is on record.
 - **Esc twice and the Ctrl+Space hotkey on the current build.** Both were
   checked on an earlier build (Esc twice stopped a task in 0.65 s).
-- **Password fields in real apps, on a real PC.** On GitHub's Windows Server
-  2022 runner the tests in `clients/windows/tests/real_apps` check a page of
-  the test's own in Microsoft Edge and a WPF window of the test's own: the
-  password is in no element, message to the brain, frame data, log or error,
-  keys into the field are refused without a yes, in front and behind another
-  window, and so is `type #N` once a shown password is masked again. Not
-  checked: Microsoft Store (UWP) apps, other browsers, other people's apps.
+- **Password fields in other real apps.** The section "Password fields in
+  real browsers and a WPF window" above says what was checked, and where: a
+  page of the test's own in Microsoft Edge, Google Chrome and Brave and a WPF
+  window of the test's own, on a real Windows 11 PC. Not checked: Firefox as
+  the other browsers are (only that the password is not read and that no key
+  is typed without a yes, with Firefox 127.0 and 162.0), Microsoft Store (UWP) apps, a
+  browser with a person's own profile, real sites, other people's apps.
 - **Drive beyond its consent dialog.**
 - **How far a scroll goes in real apps.** On 2026-12-26 Background `scroll`
   lines were posted to a classic multi-line edit control in a window of the

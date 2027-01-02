@@ -269,6 +269,8 @@ struct Reader {
     login: Option<[i64; 4]>,
     /// Inside a text field that cannot be seen.
     hidden: bool,
+    /// Gecko (Firefox) draws the window being read ([`uia::name_told`]).
+    gecko: bool,
     /// Handles of the fields searched for a password field inside.
     #[cfg(test)]
     searches: Vec<usize>,
@@ -582,6 +584,7 @@ impl Reader {
                 left: 0,
                 login: None,
                 hidden: false,
+                gecko: false,
                 #[cfg(test)]
                 searches: Vec::new(),
                 #[cfg(test)]
@@ -662,7 +665,7 @@ impl Reader {
             let seen = uia::can_be_seen(out.rect, offscreen, out.login);
             // What such a field holds, and a text nobody sees beside a password
             // field, may be the password: neither is told by its name.
-            if self.hidden || (control_type == control::TEXT && out.login.is_some() && !seen) {
+            if self.hidden || !uia::name_told(control_type, seen, out.login.is_some(), self.gecko) {
                 out.name.clear();
                 out.help_text.clear();
             }
@@ -841,6 +844,7 @@ impl Reader {
                     .then(|| [r.left, r.top, r.right - r.left, r.bottom - r.top].map(i64::from))
             };
             self.hidden = false;
+            self.gecko = crate::secure::gecko_class(&probe::class_name(probe::hwnd(hwnd)));
             let mut e = self.read(&root, false, Above::NoField, 0)?;
             e.window = uia::read_from(e.window, hwnd);
             map_rects(&mut e, region, frame);
