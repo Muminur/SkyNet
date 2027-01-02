@@ -643,8 +643,9 @@ enum Drawn {
 }
 
 /// The styles of the two windows one test looks at: topmost and never
-/// activated, as a [`Cover`], but no tool windows, which the older Windows
-/// takes no capture of.
+/// activated, as a [`Cover`], but no tool windows, so that a Windows that
+/// takes no capture of them does not do so for that. (Windows Server 2022
+/// takes none of the see-through one either way.)
 const PLAIN: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0);
 
 /// A topmost see-through window of this test that gives Windows its picture
