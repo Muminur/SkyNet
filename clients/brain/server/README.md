@@ -45,6 +45,14 @@ brain first (see below).
 refused. `--port 0 --print-port` prints `PORT <n>` and exits when stdin
 closes (tests).
 
+A page in a browser gets no session. A browser names the page in an `Origin`
+header on every WebSocket handshake, also one to 127.0.0.1, and the apps
+(`clients/core`, which the Windows app and the Linux client are built on, and
+the Mac app) send no such header. So a handshake that has one, whatever it
+names, is answered `403 Forbidden` before any message is read
+(`server.rs`, `connection_with`), as the Python brain answers it
+(`origins=[None]`).
+
 ## Configuration
 
 `~/.config/skynet/config.toml` (the keys of Python's config file, and

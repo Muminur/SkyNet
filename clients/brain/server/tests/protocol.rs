@@ -163,6 +163,43 @@ fn only_session_create_on_the_session_path_opens_a_session() {
     assert!(until(&mut ws, "session.created").is_none(), "drive without the brain's consent");
 }
 
+/// The head of the brain's answer to a WebSocket handshake for the session
+/// path that also carries the header lines `more`.
+fn handshake(b: &Brain, more: &str) -> String {
+    use std::io::Write;
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", b.port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let ask = format!(
+        "GET /v1/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: abcdefghijklmnopqrstuw==\r\n{more}\r\n",
+        b.port
+    );
+    stream.write_all(ask.as_bytes()).unwrap();
+    let mut head = String::new();
+    let mut lines = BufReader::new(stream);
+    while lines.read_line(&mut head).is_ok_and(|n| n > 0) && !head.ends_with("\r\n\r\n") {}
+    head
+}
+
+/// A page in the person's own browser can open a WebSocket to 127.0.0.1, and a
+/// browser names the page in `Origin` on every such handshake; the apps send
+/// no such header. The brain refuses a page before it reads a message, as the
+/// Python brain does, and the app's own client connects as before.
+#[test]
+fn a_web_page_cannot_open_a_session() {
+    let b = start(None);
+    for origin in ["https://example.invalid", "http://127.0.0.1:8765", "http://localhost", "null", ""] {
+        let head = handshake(&b, &format!("Origin: {origin}\r\n"));
+        assert!(head.starts_with("HTTP/1.1 403 "), "{origin:?}: {head:?}");
+    }
+    assert!(handshake(&b, "").starts_with("HTTP/1.1 101 "), "a program that is no browser");
+    // The client the tray app and the Linux client are built on.
+    let (backends, _h) = fakes::backends(Some(APP));
+    let t = WsTransport::connect(&b.url(), Duration::from_secs(5)).unwrap();
+    let mut c = Client::new(ClientConfig::new("skynet-test/0.1"), t, backends);
+    c.start(Duration::from_secs(5)).unwrap();
+}
+
 #[test]
 fn bad_events_get_an_error_and_the_session_stays_open() {
     let b = start(None);
