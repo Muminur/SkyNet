@@ -408,7 +408,8 @@ has the dates, builds and results; in short:
   `capture_windows`, `brain_platform`), for every pull request. A test that
   would skip fails there (the test of a browser that machine does not have,
   Brave, says so instead). The targets are the fixture, a page of the tests' own
-  in Edge and a WPF window of their own, never another program of a person.
+  in Edge, Chrome and Firefox and a WPF window of their own, never another
+  program of a person.
 - On a Windows 11 PC, on 2027-01-02: the password tests of `tests/real_apps`
   with that page in Edge, Chrome and Brave and with the WPF window passed. In
   Firefox 127.0 the test of the other browsers does not pass (Firefox does not

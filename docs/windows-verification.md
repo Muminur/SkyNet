@@ -32,7 +32,10 @@ for real, one that would skip fails, and a red check stops the merge. In the run
 | `brain_platform.rs` | 1 | the Python brain |
 
 Since pull request 87 `e2e_background` also checks a password field in a page of
-its own in Microsoft Edge and in a WPF window of its own (`tests/real_apps`).
+its own in Microsoft Edge and in a WPF window of its own (`tests/real_apps`),
+and since pull request 100 in Google Chrome and, in part, in Mozilla Firefox
+(next section). That machine has no Brave: Brave's test says so there and does
+not run, which `scripts/ci/rust_skips.py` lists with the reason.
 
 What this does not show: Windows 10 or 11, display scaling, several monitors, a
 person's apps, accounts, microphone and hand on the mouse.
@@ -49,17 +52,25 @@ password is masked again. Where each ran:
 
 | App | GitHub's Windows Server 2022 machine | A real Windows 11 PC (Pro, build 26300) on 2027-01-02 |
 |---|---|---|
-| Microsoft Edge | passed, for every pull request since 87 | passed, with Edge 159.0.4402.78 |
-| Google Chrome | not run there yet | passed, with Chrome 159.0.8154.113 |
+| Microsoft Edge | passed, for every pull request since 87 (Edge 159.0.4402.55 on 2027-01-02) | passed, with Edge 159.0.4402.78 |
+| Google Chrome | passed, since pull request 100 (Chrome 159.0.8154.59 on 2027-01-02) | passed, with Chrome 159.0.8154.113 |
 | Brave | never: that machine has no Brave | passed, with Brave 159.1.101.68 |
 | The test's own WPF window | passed, for every pull request since 87 | passed |
-| Mozilla Firefox | not run there | **not passed** with Firefox 127.0: see below |
+| Mozilla Firefox | not this test: only the Firefox test below (Firefox 162.0) | **not passed** with Firefox 127.0: see below |
 
-On the real PC the tests were run from this pull request's code, each browser
-in a window of its own on the desktop, while nobody used the PC. The
-orchestrator of that day's work also ran the whole of `e2e_background` there
-twice at commit 0501992, before this change: the Edge and the WPF test passed
-both times.
+The run on GitHub's machine is the check "Rust on Windows" of pull request
+100 on 2027-01-02: `e2e_background` passed 44 of 44 there, the Brave test among
+them without having run.
+
+On the real PC the tests were run from the code of pull request 100, one
+after the other, each browser in a window of its own, while nobody used the
+PC. The four that passed did so three times that day: at about 11:20 (before
+the two fixes below), at about 11:38 and from 11:50 to 11:52 (with them); the
+Brave test also once more, at 11:17. The desktop was locked afterwards, so
+nothing ran there on the last commit of the pull request, which only took a
+test out and changed comments. The orchestrator of that day's work also ran
+the whole of `e2e_background` on that PC twice at commit 0501992, before this
+change: the Edge and the WPF test passed both times.
 
 **Firefox is not checked as the others are.** What was seen with Firefox
 127.0 on that PC, with the same page:
@@ -88,9 +99,13 @@ What does hold in Firefox is checked by a test of its own,
 `a_password_input_in_firefox_is_never_read_and_no_key_is_typed_without_a_yes`:
 the password is in nothing SkyNet reads or sends, no line types without a
 yes, in front and behind another window, and a line with a yes does type into
-the field. It failed before the two fixes and passed after them, on that PC
-with Firefox 127.0. Not checked there: what the client state tells of the
-focus beyond "nothing", typing by number, "show password", and a click on the
+the field. It failed before the two fixes and passed after them on that PC
+with Firefox 127.0 (at about 11:47 and 11:52), and it passed on GitHub's machine
+with Firefox 162.0. There too SkyNet's check answered "unknown" with the
+password input focused and Firefox in front, in Background and in Drive, so
+the test of the other browsers would stop at the same place; it was not run
+there. Not checked in Firefox: what the client state tells of the focus
+beyond "nothing", typing by number, "show password", and a click on the
 field.
 
 Not checked anywhere: Microsoft Store (UWP) apps, a browser with a person's
@@ -506,7 +521,7 @@ Where a test or an earlier build covers part of an item, that is said.
   page of the test's own in Microsoft Edge, Google Chrome and Brave and a WPF
   window of the test's own, on a real Windows 11 PC. Not checked: Firefox as
   the other browsers are (only that the password is not read and that no key
-  is typed without a yes, with Firefox 127.0), Microsoft Store (UWP) apps, a
+  is typed without a yes, with Firefox 127.0 and 162.0), Microsoft Store (UWP) apps, a
   browser with a person's own profile, real sites, other people's apps.
 - **Drive beyond its consent dialog.**
 - **How far a scroll goes in real apps.** On 2026-12-26 Background `scroll`
