@@ -70,10 +70,14 @@ about 11:20 (before the two fixes below), at about 11:38 and 11:51 (with
 them), and from 14:26 to 14:28 at commit f8545fb (what came after it in the
 pull request changed nothing these tests run: this page, one line of a Python
 test, and the Linux client's D-Bus crate from `main`); the Brave test also
-once more, at 11:17. The
-orchestrator of that day's work also ran the whole of `e2e_background` on
-that PC twice at commit 0501992, before this change: the Edge and the WPF
-test passed both times.
+once more, at 11:17.
+
+The whole of `e2e_background` also ran on that PC three times at commit
+0501992, before this change. In the first run 8 of its 41 tests failed while
+other builds were running on the PC; in the two runs after it, with the PC
+quiet, all 41 passed, the Edge and the WPF test among them. Which of the eight
+are sensitive to load was not looked into. `e2e_windows` (Drive) passed 6 of 6
+there at the same commit, in two runs.
 
 **Firefox is not checked as the others are.** What was seen with Firefox
 127.0 on that PC, with the same page:
@@ -195,7 +199,7 @@ really does.
 | The screen before SkyNet looks (a capture of the monitor; the test window is topmost) | the main window, at a point in it and at a point under the second window | the same |
 | SkyNet's frame | the main window at both points, black where the second window is alone, nothing unknown | the same |
 | Eight more looks | each under 400 ms, no further note | the same |
-| While the window has not painted (1,000 to 1,400 looks, one every 5 to 7 ms) | the main window is whole in every frame | the same |
+| While the window has not painted (1,000 to 1,750 looks, one every 4 to 7 ms) | the main window is whole in every frame | the same |
 | After the window painted | it is in the frame, over the main window too, and on the screen; the log says "is captured now", once | it is in the frame and on the screen in the same way; still no note |
 
 `a_see_through_window_shows_the_window_below_it_as_the_screen_does` (new), for
@@ -228,8 +232,8 @@ What ran on the Windows 11 PC on 2027-01-02, local time, with
   edge, at the lower edge or in the top right corner of the screen.
 - 14:31 to 14:34, commit 2fe644d, the final code, with the pointer at the
   left of the screen: the whole file three times, 9 of 9 passed in each.
-- 14:41, the same commit: the whole file once more, run by the orchestrator
-  of this work with `cargo test` as `desktop-checks.ps1` starts it: 9 passed.
+- 14:41, the same commit: the whole file once more on that PC, with
+  `cargo test` as `desktop-checks.ps1` starts it: 9 passed.
 - `e2e_windows.rs` and `e2e_background.rs` were not run for this change.
 
 On GitHub's Windows Server 2022 machine, in the check "Rust on Windows" of the
@@ -248,9 +252,16 @@ Limits that stand:
   (`winlist::target_window_at`). Where the target is on top, Windows itself
   says which window is hit. This was so before, wherever a see-through window
   was left out of the frame.
-- A capture that is opened in the very moment in which such a window first
-  says how it looks can still get the picture with nothing in it and paint it
-  solid, for one look.
+- A see-through window can still be painted solid with nothing in its
+  picture. SkyNet asks how a window is to be painted after it has read any new
+  picture of it, and keeps the answer until the next picture. If the window
+  first says how it looks between the two (the picture can be new only because
+  the mouse pointer, which Windows draws into it, moved), the empty picture
+  counts as solid until the next picture: until the app paints, which can be
+  many looks for a slow app.
+- A see-through window that had a picture and then cannot be captured is left
+  out of the frame, and the log says so, until it can be captured again. What
+  it had drawn is missing meanwhile.
 - Below a see-through window, a window that cannot be captured any more is
   black, and that black is told as a change of the screen once.
 - Where Windows takes no capture of a see-through window, as Windows Server

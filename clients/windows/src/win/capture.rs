@@ -975,10 +975,11 @@ impl WinCapture {
                 Err(_) if !still_there(hwnd) => continue,
                 // No window's fault: the next look tries again.
                 Err(e) if self.d3d.lost() => return Err(e),
-                // A see-through window that never had a picture covers nothing
-                // on the screen as far as anyone can tell, and may be as
-                // large as the app: what is below it is shown.
-                Err(e) if see_through(hwnd) && !self.shown.iter().any(|p| p.hwnd == hwnd) => {
+                // A see-through window without a picture covers nothing on
+                // the screen as far as anyone can tell, and may be as large
+                // as the app: what is below it is shown. Also when it had one
+                // that was laid over the app, and lost it.
+                Err(e) if frame::left_out(hwnd, see_through(hwnd), &self.shown) => {
                     if self.unseen.failed(hwnd, began) {
                         self.notes.push(format!(
                             "a see-through window of the app gives no picture and is left out ({} x {}): {e}",
@@ -1370,12 +1371,13 @@ impl Capture for WinCapture {
 mod tests {
     use super::*;
     use std::sync::mpsc::{Sender, channel};
-    use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, HBRUSH};
+    use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, SIZE, WPARAM};
+    use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, BLENDFUNCTION, CreateSolidBrush, HBRUSH};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
-        SetWindowDisplayAffinity, WDA_MONITOR, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        SetLayeredWindowAttributes, SetWindowDisplayAffinity, ULW_ALPHA, UpdateLayeredWindow, WDA_MONITOR, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -1438,6 +1440,60 @@ mod tests {
 
         fn print(&self, wait: u64) -> Result<Bgra, String> {
             print_within(self.0, std::process::id(), AT, Duration::from_millis(wait))
+        }
+    }
+
+    /// Asked of real windows, without a capture: so it runs on a Windows that
+    /// takes no capture of them (Windows Server 2022) too.
+    #[test]
+    fn only_a_see_through_window_without_attributes_says_for_each_pixel_how_much_of_it_is_there() {
+        let window = |layered| {
+            let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | if layered { WS_EX_LAYERED } else { Default::default() };
+            // SAFETY: a window of this thread, of a class Windows registers; destroyed below.
+            unsafe {
+                CreateWindowExW(
+                    ex, w!("STATIC"), w!("SkyNet alpha test"), WS_POPUP | WS_VISIBLE, 20, 100, 8, 8, None, None, None, None,
+                )
+            }
+            .unwrap()
+        };
+        let own = |h: HWND| own_alpha(h.0 as isize);
+        let (plain, never, drawn, faded) = (window(false), window(true), window(true), window(true));
+        assert!(!own(plain), "not see-through");
+        assert!(own(never), "see-through, and never said how it looks");
+        // SAFETY: this test's own windows, and a bitmap of its own that is released with its DC.
+        unsafe {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 8,
+                    biHeight: -8,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dc = CreateCompatibleDC(None);
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, bitmap.into());
+            let blend = BLENDFUNCTION { SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
+            let (size, from) = (SIZE { cx: 8, cy: 8 }, POINT::default());
+            UpdateLayeredWindow(drawn, None, None, Some(&size), Some(dc), Some(&from), COLORREF(0), Some(&blend), ULW_ALPHA)
+                .expect("UpdateLayeredWindow");
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            SetLayeredWindowAttributes(faded, COLORREF(0), 128, LWA_ALPHA).unwrap();
+        }
+        assert!(own(drawn), "it gives Windows its picture itself");
+        assert!(!own(faded), "Windows itself fades it");
+        for h in [plain, never, drawn, faded] {
+            // SAFETY: windows of this thread.
+            let _ = unsafe { DestroyWindow(h) };
+            assert!(!own(h), "a window that is gone");
         }
     }
 

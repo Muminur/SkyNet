@@ -164,6 +164,15 @@ pub fn blind(before: &[Part], now: &[Part]) -> Vec<[f64; 4]> {
     out
 }
 
+/// Whether the window `hwnd`, which has no picture now, is left out of the
+/// frame, so that what is below it shows. Else it is black there. `layered`:
+/// it can be seen through. `before`: the look before, where it was painted
+/// solid or not at all, or laid over what is below it ([`Part::see_through`]):
+/// only the first stays black. What it drew is missing from the frame then.
+pub fn left_out(hwnd: isize, layered: bool, before: &[Part]) -> bool {
+    layered && !before.iter().any(|p| p.hwnd == hwnd && !p.see_through)
+}
+
 /// The parts of `r` outside `cut`, both `[x, y, w, h]`.
 fn without(r: [f64; 4], cut: [f64; 4]) -> Vec<[f64; 4]> {
     let [l, t, rr, b] = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
@@ -554,6 +563,21 @@ mod tests {
         let area = |r: &[f64; 4]| r[2] * r[3];
         assert_eq!(around.iter().map(area).sum::<f64>(), area(&AT) - area(&over));
         assert!(around.iter().all(|r| without(*r, over) == [*r]), "{around:?}");
+    }
+
+    /// Windows 11 has a picture of a see-through window that never painted,
+    /// with nothing in it: black in its place would hide the app.
+    #[test]
+    fn a_see_through_window_that_loses_its_picture_is_left_out_and_not_black() {
+        let part = |hwnd, see_through| Part { hwnd, rect: AT, keep: AT, serial: 5, see_through };
+        assert!(left_out(2, true, &[part(1, false)]), "it never had a picture");
+        assert!(left_out(2, true, &[part(1, false), part(2, true)]), "it had one that was laid over the app");
+        // One that was painted solid (Windows itself fades it) covers what is below.
+        assert!(!left_out(2, true, &[part(1, false), part(2, false)]));
+        // An ordinary window is black, whatever was there before.
+        for before in [vec![], vec![part(2, false)], vec![part(2, true)]] {
+            assert!(!left_out(2, false, &before), "{before:?}");
+        }
     }
 
     #[test]

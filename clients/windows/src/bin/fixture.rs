@@ -45,8 +45,9 @@
 //!   painted green once, and `settled` is printed.
 //! - `--unpainted=MS`: a second window, owned by the first, over its lower
 //!   right corner (200 x 200 at 500, 200). It is on screen as far as every
-//!   call can tell, but Windows has no picture of it: a layered window that
-//!   never said how it looks. After MS ms it does (white); 0: never.
+//!   call can tell, but nothing of it shows: a layered window that never said
+//!   how it looks. Windows Server 2022 has no picture of it, Windows 11 has
+//!   one with nothing in it. After MS ms it says so (white); 0: never.
 //! - `--focus=ID`: the control with this id takes the keyboard focus of the
 //!   fixture's thread (1 the Name field, 2 the Password field, 3 the button).
 //! - `--list`: a list box with two items (id 7), the first one selected.
