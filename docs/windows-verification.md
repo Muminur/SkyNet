@@ -53,7 +53,7 @@ password is masked again. Where each ran:
 | Google Chrome | not run there yet | passed, with Chrome 159.0.8154.113 |
 | Brave | never: that machine has no Brave | passed, with Brave 159.1.101.68 |
 | The test's own WPF window | passed, for every pull request since 87 | passed |
-| Mozilla Firefox | not run there yet | **not passed** with Firefox 127.0: see below |
+| Mozilla Firefox | not run there | **not passed** with Firefox 127.0: see below |
 
 On the real PC the tests were run from this pull request's code, each browser
 in a window of its own on the desktop, while nobody used the PC. The
@@ -73,7 +73,8 @@ both times.
   "unknown", so the line is refused and the person is asked. SkyNet still
   cannot name the field there, so the test of the other browsers stops for
   Firefox where it expects "password" (`Firefox, Background: left: Unknown,
-  right: Password`).
+  right: Password`). That test is therefore not in the repository for
+  Firefox.
 - Firefox reported the texts of the page as edit controls named by their
   text. A copy of the password in a text nobody could see was listed by that
   name. Also fixed: in a Firefox window a field nobody can see beside a

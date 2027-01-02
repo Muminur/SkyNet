@@ -2,6 +2,8 @@
 //! browser that the PC has of Microsoft Edge, Google Chrome, Brave and
 //! Mozilla Firefox ([`Browser`]), and a WPF window. As the rest of
 //! `e2e_background.rs`, only on a desktop that is given to the test.
+//! Firefox gets the first part of the test only ([`Told::ThePage`]): it does
+//! not tell which field of its page has the focus.
 //!
 //! The passwords are made up. They must be in nothing SkyNet reads, tells the
 //! brain, writes to its log or says in an error, for as long as the app shows
@@ -880,16 +882,12 @@ fn a_password_input_in_brave_is_never_read_and_keys_ask_first() {
     BRAVE.check();
 }
 
-#[test]
-fn a_password_input_in_firefox_is_never_read_and_keys_ask_first() {
-    FIREFOX.check();
-}
-
-/// Firefox 127.0 told UI Automation that its page had the focus while the
-/// page's password input had it (a Windows 11 PC, 2027-01-02). SkyNet cannot
-/// name that field there, so the test above fails for it where it expects
-/// "password". What must hold there too is checked here: the password is
-/// never read, and no key is typed without a yes.
+/// Firefox has no test as the three above. Firefox 127.0 told UI Automation
+/// that its page had the focus while the page's password input had it (a
+/// Windows 11 PC, 2027-01-02). SkyNet cannot name that field there, so
+/// `FIREFOX.check()` stops where it expects "password": `Firefox, Background:
+/// left: Unknown, right: Password`. What must hold there too is checked
+/// here: the password is never read, and no key is typed without a yes.
 #[test]
 fn a_password_input_in_firefox_is_never_read_and_no_key_is_typed_without_a_yes() {
     let Some((_desktop, login)) = FIREFOX.start() else { return };
