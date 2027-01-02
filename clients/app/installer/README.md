@@ -15,7 +15,7 @@ building yourself:
 
 | File | Size | What it does |
 |---|---|---|
-| `SkyNet-Setup.exe` | about 24 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 670 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
+| `SkyNet-Setup.exe` | about 25 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 670 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
 | `SkyNet-Setup-Offline.exe` | about 471 MB | The same, with the model inside: nothing is downloaded. For PCs without internet. |
 
 What a setup installs:
@@ -346,13 +346,20 @@ SkyNet installs an update from Settings only when the release's
 who takes over the GitHub account can publish files, but no SkyNet offers them
 as an update. This is not the Windows code signature above; it needs no
 certificate and costs nothing. `src/skynet/update_keys.json` holds the public
-keys that a build trusts. It is empty today, so no build can update itself yet.
+keys that a build trusts. Since 2027-01-02 it holds one, with the id `2027-01`,
+and 0.4.0 is the first release built with it. Versions up to 0.3.1 have no key
+and cannot update themselves. No update has been installed with the real key
+yet: the first can be the one from 0.4.0 to the release after it.
 
 [`scripts/update_key.py`](../../../scripts/update_key.py) makes the key and
 signs with it. It needs Python 3.11 or later and OpenSSL 3 or later (it finds
 the one in Git for Windows), and `gh`, signed in, to sign a release.
 
-**Once:**
+**Once.** Steps 2 and 4 were done on 2027-01-02 for the key `2027-01`, and
+immutable releases (step 1) was off that day: leave it off. Step 3 leaves no
+trace in the repository, so it is the owner's to check, at once (with the key
+file lost, a new key is needed, and people install the first release built
+with that one by hand again). All four are needed again only for a new key.
 
 1. In the repository's settings on GitHub, check that **immutable releases**
    is off. The signature is uploaded after the release is public, and an
@@ -367,7 +374,8 @@ the one in Git for Windows), and `gh`, signed in, to sign a release.
 3. Copy the `.pem` file to an offline place, such as a USB stick in a drawer.
    The file has no password: whoever has it can sign updates. Never commit it,
    send it or put it in a GitHub secret.
-4. Open a pull request with the changed `src/skynet/update_keys.json`. The key
+4. Open a pull request with the changed `src/skynet/update_keys.json`, and add
+   the key's id to the test of the shipped list in `tests/test_update.py`. The key
    works from the first release built with it. Older versions have no key, so
    people install that release by hand.
 

@@ -1,0 +1,116 @@
+{
+ "what": "local time per task in ms (model time left out), one value per run; before is the tag v0.3.1, after is main with the code of 0.4.0, before its version number was raised; the safety check on the PC (decider local); the runs were made in the order before, after, after, before, before, after, after, before, before, after",
+ "date": "2026-12-30",
+ "machine": "Intel Core i5-10500, Windows 11, 1920x1080",
+ "rounds": 5,
+ "before": {
+  "version": "0.3.1",
+  "commit": "7083558",
+  "mean": [
+   411.98,
+   408.98,
+   393.01,
+   418.63,
+   423.06
+  ],
+  "cases": {
+   "background-type-1turn": [
+    260.4,
+    318.6,
+    257.5,
+    315.9,
+    314.7
+   ],
+   "background-type-3turns": [
+    575.5,
+    571.7,
+    491.4,
+    575.3,
+    577.3
+   ],
+   "background-type-3turns-slowtree": [
+    1218.9,
+    1143.5,
+    1188.9,
+    1197.3,
+    1219.9
+   ],
+   "drive-notepad-3turns": [
+    372.1,
+    372.1,
+    375.3,
+    377.7,
+    379.7
+   ],
+   "dryrun-notepad": [
+    25.8,
+    25.8,
+    27.0,
+    26.1,
+    27.9
+   ],
+   "guide-format-menu": [
+    19.2,
+    22.2,
+    18.0,
+    19.6,
+    18.8
+   ]
+  }
+ },
+ "after": {
+  "version": "0.4.0",
+  "commit": "c92ffe6",
+  "mean": [
+   603.12,
+   610.55,
+   599.07,
+   603.33,
+   575.45
+  ],
+  "cases": {
+   "background-type-1turn": [
+    518.7,
+    562.8,
+    526.4,
+    558.0,
+    537.8
+   ],
+   "background-type-3turns": [
+    991.0,
+    977.8,
+    1010.3,
+    945.3,
+    919.7
+   ],
+   "background-type-3turns-slowtree": [
+    1160.1,
+    1170.5,
+    1116.3,
+    1157.2,
+    1146.8
+   ],
+   "drive-notepad-3turns": [
+    904.2,
+    901.8,
+    895.2,
+    905.7,
+    817.0
+   ],
+   "dryrun-notepad": [
+    24.6,
+    30.6,
+    27.0,
+    29.6,
+    17.2
+   ],
+   "guide-format-menu": [
+    20.1,
+    19.8,
+    19.2,
+    24.1,
+    14.2
+   ]
+  }
+ }
+}

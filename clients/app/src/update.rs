@@ -1207,7 +1207,7 @@ mod tests {
         assert!(parse_keys(r#"{"schema": 1, "keys": [{"id": "x", "ed25519": "YWJj"}]}"#).is_err(), "not 32 bytes");
         assert!(parse_keys("{nope").is_err());
         assert!(parse_keys(r#"{"schema": 1}"#).is_err());
-        // The shipped file parses (today: no keys, so no updates are verified).
+        // The shipped file parses. Which key it holds: tests/test_update.py.
         assert!(parse_keys(KEYS_JSON).is_ok());
     }
 

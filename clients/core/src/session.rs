@@ -1915,8 +1915,10 @@ impl<T: Transport> Client<T> {
                 && (e.h - el.h).abs() <= 1
         };
         let name = el.title.as_deref().unwrap_or("");
-        // Of several, as in two maximized windows, the backend takes the first
-        // too (that of the window in front), so that is the one to look at.
+        // Of several, as in two maximized windows, the first is looked at: that
+        // of the window in front. The backend acts on the one at exactly the
+        // place it is given, `current`'s. One listed in the window behind is
+        // refused here, since the first is not in its window.
         let (current, here) = now.iter().zip(&places).find(|(e, _)| same(e)).ok_or("stale_target")?;
         if !place.holds(here, name) {
             return Err("stale_target".into());

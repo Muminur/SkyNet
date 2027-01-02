@@ -126,6 +126,8 @@ pub struct Part {
     /// Which picture: no two of the process have the same number. 0: the
     /// window could not be captured and is black.
     pub serial: u64,
+    /// Its picture is laid over what is below it ([`Layer::see_through`]).
+    pub see_through: bool,
 }
 
 /// Everything that decides the pixels of a frame. Two frames with equal keys
@@ -160,6 +162,35 @@ pub fn blind(before: &[Part], now: &[Part]) -> Vec<[f64; 4]> {
         }
     }
     out
+}
+
+/// `parts` with the windows that lost their picture and are left out of the
+/// frame ([`left_out`]) put back in their places (each with how many parts
+/// are below it), for [`looked`].
+fn with_lost(parts: &[Part], lost: &[(usize, Part)]) -> Vec<Part> {
+    let mut all = parts.to_vec();
+    for (below, part) in lost.iter().rev() {
+        all.insert((*below).min(parts.len()), part.clone());
+    }
+    all
+}
+
+/// A look whose frame is made of `parts`, without the windows `lost`, after
+/// the look `before`: what of it is no change of the screen ([`blind`]), and
+/// what the next look comes after. A window that is lost now is unknown at
+/// this look only: the frame shows the app where it was, so from the next one
+/// on what happens there is a change like any other.
+pub fn looked(before: &[Part], parts: &[Part], lost: &[(usize, Part)]) -> (Vec<[f64; 4]>, Vec<Part>) {
+    (blind(before, &with_lost(parts, lost)), parts.to_vec())
+}
+
+/// Whether the window `hwnd`, which has no picture now, is left out of the
+/// frame, so that what is below it shows. Else it is black there. `layered`:
+/// it can be seen through. `before`: the look before, where it was painted
+/// solid or not at all, or laid over what is below it ([`Part::see_through`]):
+/// only the first stays black. What it drew is missing from the frame then.
+pub fn left_out(hwnd: isize, layered: bool, before: &[Part]) -> bool {
+    layered && !before.iter().any(|p| p.hwnd == hwnd && !p.see_through)
 }
 
 /// The parts of `r` outside `cut`, both `[x, y, w, h]`.
@@ -244,52 +275,96 @@ pub struct Layer<'a> {
     pub image: &'a Bgra,
     pub origin: [f64; 2],
     pub keep: [f64; 4],
+    /// A see-through window with an alpha of its own, as
+    /// Windows.Graphics.Capture gives it: each pixel says how much of the
+    /// window is there (its alpha; the colours are multiplied by it already),
+    /// and nothing of the window is where it has drawn nothing. Such a picture
+    /// is laid over the windows below, as Windows does on the screen. Any
+    /// other picture is solid, whatever its alpha says.
+    pub see_through: bool,
 }
 
 /// Private mode: a black frame of `region`, with each layer's own pixels
-/// painted inside its `keep` rect, bottom layer first. Pixels from anything
-/// but these per-window captures never enter it.
+/// painted inside its `keep` rect, bottom layer first, and a see-through
+/// layer laid over what is there ([`Layer::see_through`]). Pixels from
+/// anything but these per-window captures never enter it.
 pub fn composite(region: [f64; 4], layers: &[Layer]) -> Bgra {
     let w = region[2].round().max(1.0) as u32;
     let h = region[3].round().max(1.0) as u32;
     let mut out = Bgra::black(w, h);
+    // The frame's pixels the see-through picture at hand lies over already.
+    // A window that lies over another is in two rects of the plan, which
+    // overlap: it comes as layers that follow each other, with one picture
+    // at one place, and is laid over each pixel once.
+    let mut laid: Vec<[f64; 4]> = Vec::new();
+    let mut before: Option<&Layer> = None;
     for l in layers {
+        let again = |b: &Layer| b.see_through && l.see_through && std::ptr::eq(b.image, l.image) && b.origin == l.origin;
+        if !before.is_some_and(again) {
+            laid.clear();
+        }
+        before = Some(l);
         let local = [l.keep[0] - region[0], l.keep[1] - region[1], l.keep[2], l.keep[3]];
-        let Some([x, y, kw, kh]) = clamp_rect(local, w, h) else {
+        let Some(kept) = clamp_rect(local, w, h) else {
             continue;
         };
-        // Find contiguous source columns, then reuse each span across rows.
-        let src_x = |ox: u32| region[0] + ox as f64 - l.origin[0];
-        let mut ox = x;
-        while ox < x + kw {
-            let gx = src_x(ox);
-            if !(0.0..l.image.width as f64).contains(&gx) {
-                ox += 1;
-                continue;
-            }
-            let sx = gx as u32;
-            // Usually one run. With fractional origins the global-to-window
-            // calculation can repeat or skip a column at a rounding boundary.
-            let limit = (x + kw - ox).min(l.image.width - sx);
-            let len = (1..limit).find(|&i| src_x(ox + i) as u32 != sx + i).unwrap_or(limit);
-            let bytes = len as usize * 4;
-            for oy in y..y + kh {
-                let gy = region[1] + oy as f64 - l.origin[1];
-                if !(0.0..l.image.height as f64).contains(&gy) {
+        // Whole numbers from here on: `without` is exact.
+        let kept = kept.map(f64::from);
+        let mut rects = vec![kept];
+        for done in &laid {
+            rects = rects.into_iter().flat_map(|r| without(r, *done)).collect();
+        }
+        if l.see_through {
+            laid.push(kept);
+        }
+        for [x, y, kw, kh] in rects.into_iter().map(|r| r.map(|v| v as u32)) {
+            // Find contiguous source columns, then reuse each span across rows.
+            let src_x = |ox: u32| region[0] + ox as f64 - l.origin[0];
+            let mut ox = x;
+            while ox < x + kw {
+                let gx = src_x(ox);
+                if !(0.0..l.image.width as f64).contains(&gx) {
+                    ox += 1;
                     continue;
                 }
-                let s = (gy as usize * l.image.width as usize + sx as usize) * 4;
-                let d = (oy as usize * w as usize + ox as usize) * 4;
-                let src = &l.image.data[s..s + bytes];
-                let dst = &mut out.data[d..d + bytes];
-                for (to, from) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                    to[..3].copy_from_slice(&from[..3]); // keep the frame opaque
+                let sx = gx as u32;
+                // Usually one run. With fractional origins the global-to-window
+                // calculation can repeat or skip a column at a rounding boundary.
+                let limit = (x + kw - ox).min(l.image.width - sx);
+                let len = (1..limit).find(|&i| src_x(ox + i) as u32 != sx + i).unwrap_or(limit);
+                let bytes = len as usize * 4;
+                for oy in y..y + kh {
+                    let gy = region[1] + oy as f64 - l.origin[1];
+                    if !(0.0..l.image.height as f64).contains(&gy) {
+                        continue;
+                    }
+                    let s = (gy as usize * l.image.width as usize + sx as usize) * 4;
+                    let d = (oy as usize * w as usize + ox as usize) * 4;
+                    let src = &l.image.data[s..s + bytes];
+                    let dst = &mut out.data[d..d + bytes];
+                    let pixels = dst.chunks_exact_mut(4).zip(src.chunks_exact(4));
+                    if l.see_through {
+                        pixels.for_each(|(to, from)| lay_over(to, from));
+                    } else {
+                        pixels.for_each(|(to, from)| to[..3].copy_from_slice(&from[..3])); // keep the frame opaque
+                    }
                 }
+                ox += len;
             }
-            ox += len;
         }
     }
     out
+}
+
+/// A pixel of a see-through window (`from`, BGRA) over what the frame has
+/// there (`to`): as much of `to` stays as the alpha of `from` leaves. The
+/// colours of `from` are multiplied by its alpha already, so they are added,
+/// and the sum is capped in case a picture's are not. `to` stays opaque.
+fn lay_over(to: &mut [u8], from: &[u8]) {
+    let rest = 255 - from[3] as u32;
+    for (below, over) in to.iter_mut().zip(&from[..3]) {
+        *below = (*over as u32 + (*below as u32 * rest + 127) / 255).min(255) as u8;
+    }
 }
 
 /// Scale down to at most `max_width` wide (box filter), keeping the aspect.
@@ -421,6 +496,7 @@ mod tests {
                 rect,
                 keep: rect,
                 serial: desk.iter().find(|w| w.0 == hwnd).unwrap().3,
+                see_through: false,
             })
             .collect();
         Key {
@@ -456,6 +532,10 @@ mod tests {
         }
         let two = key(app(7), &[(2, 7, over, 6), (1, 7, AT, 5)]);
         assert_ne!(two, key(app(7), &[(1, 7, AT, 5), (2, 7, over, 6)]), "the other one comes to the top");
+        // The same picture, laid over the window below and no longer painted solid.
+        let mut through = two.clone();
+        through.parts[1].see_through = true;
+        assert_ne!(two, through, "the upper one became see-through");
     }
 
     #[test]
@@ -490,7 +570,7 @@ mod tests {
 
     #[test]
     fn a_window_going_black_is_no_change_of_the_screen_but_a_new_one_is() {
-        let part = |hwnd, serial| Part { hwnd, rect: AT, keep: AT, serial };
+        let part = |hwnd, serial| Part { hwnd, rect: AT, keep: AT, serial, see_through: false };
         assert!(blind(&[part(1, 5)], &[part(1, 6)]).is_empty(), "a new picture is a change");
         assert_eq!(blind(&[part(1, 5)], &[part(1, 0)]), [AT], "lost");
         assert_eq!(blind(&[part(1, 0)], &[part(1, 0)]), [AT], "still");
@@ -498,11 +578,71 @@ mod tests {
         assert!(blind(&[part(1, 5)], &[part(1, 5), part(2, 0)]).is_empty(), "a window opened");
         // A dialog opens over the window in the same look: it is a change.
         let over = [200.0, 150.0, 100.0, 100.0];
-        let dialog = Part { hwnd: 2, rect: over, keep: over, serial: 9 };
+        let dialog = Part { hwnd: 2, rect: over, keep: over, serial: 9, see_through: false };
         let around = blind(&[part(1, 5)], &[part(1, 0), dialog]);
         let area = |r: &[f64; 4]| r[2] * r[3];
         assert_eq!(around.iter().map(area).sum::<f64>(), area(&AT) - area(&over));
         assert!(around.iter().all(|r| without(*r, over) == [*r]), "{around:?}");
+    }
+
+    /// Windows 11 has a picture of a see-through window that never painted,
+    /// with nothing in it: black in its place would hide the app.
+    #[test]
+    fn a_see_through_window_that_loses_its_picture_is_left_out_and_not_black() {
+        let part = |hwnd, see_through| Part { hwnd, rect: AT, keep: AT, serial: 5, see_through };
+        assert!(left_out(2, true, &[part(1, false)]), "it never had a picture");
+        assert!(left_out(2, true, &[part(1, false), part(2, true)]), "it had one that was laid over the app");
+        // One that was painted solid (Windows itself fades it) covers what is below.
+        assert!(!left_out(2, true, &[part(1, false), part(2, false)]));
+        // An ordinary window is black, whatever was there before.
+        for before in [vec![], vec![part(2, false)], vec![part(2, true)]] {
+            assert!(!left_out(2, false, &before), "{before:?}");
+        }
+    }
+
+    /// The app below comes into view where it was: nothing the person sees.
+    #[test]
+    fn a_window_that_is_left_out_is_no_change_of_the_screen_at_the_look_it_is_lost_at_only() {
+        let part = |hwnd, serial, keep, see_through| Part { hwnd, rect: keep, keep, serial, see_through };
+        let over = [200.0, 150.0, 100.0, 100.0];
+        let (app, above) = (part(1, 5, AT, false), part(3, 7, [200.0, 150.0, 100.0, 40.0], false));
+        let lost = [(1, part(2, 0, over, true))];
+        let shown = [app.clone(), above.clone()];
+        let in_place = with_lost(&shown, &lost);
+        assert_eq!(in_place.iter().map(|p| p.hwnd).collect::<Vec<_>>(), [1, 2, 3], "in its place");
+        let was = [app.clone(), part(2, 6, over, true), above.clone()];
+        let (unknown, next) = looked(&was, &shown, &lost);
+        assert_eq!(unknown, [[200.0, 190.0, 100.0, 60.0]], "but for what another window covers");
+        assert!(left_out(2, true, &next), "at the next look it is still left out, not black");
+        let (unknown, next) = looked(&next, &shown, &lost);
+        assert!(unknown.is_empty(), "still lost: the app is seen there");
+        assert!(looked(&next, &was, &[]).0.is_empty(), "seen again");
+        assert!(looked(std::slice::from_ref(&app), &shown, &lost).0.is_empty(), "it never had a picture");
+        assert_eq!(with_lost(std::slice::from_ref(&app), &[]), [app]);
+    }
+
+    /// An empty see-through window covers the whole app and its capture keeps
+    /// failing: what the app does meanwhile is told.
+    #[test]
+    fn a_change_of_the_app_below_a_window_that_stays_lost_is_reported() {
+        use skynet_client_core::frame_gate::{COLS, FrameGate, ROWS};
+        let part = |hwnd, serial, see_through| Part { hwnd, rect: AT, keep: AT, serial, see_through };
+        let mut gate = FrameGate::new(6);
+        let page = |luma: u8| vec![luma; COLS * ROWS];
+        let feed = |gate: &mut FrameGate, at: f64, grid: &[u8], unknown: &[[f64; 4]]| {
+            gate.feed_at(grid, 400, 300, at, &FrameGate::cells_in(AT, unknown))
+        };
+        let (app, lost) = (part(1, 5, false), [(1, part(2, 0, true))]);
+        let shown = [app.clone(), part(2, 6, true)];
+        assert!(feed(&mut gate, 0.0, &page(80), &[]).is_some(), "the first frame");
+        let (unknown, shown) = looked(&shown, &[app], &lost);
+        assert_eq!(unknown, [AT]);
+        assert_eq!(feed(&mut gate, 1.0, &page(80), &unknown), None, "lost: no change");
+        let (unknown, shown) = looked(&shown, &[part(1, 6, false)], &lost);
+        assert_eq!(feed(&mut gate, 2.0, &page(80), &unknown), None, "nothing happened");
+        // A page opens below it.
+        let (unknown, _) = looked(&shown, &[part(1, 7, false)], &lost);
+        assert_eq!(feed(&mut gate, 3.0, &page(200), &unknown), Some([0, 0, 400, 300]), "a change");
     }
 
     #[test]
@@ -561,11 +701,13 @@ mod tests {
                 image: &red,
                 origin: [101.0, 101.0],
                 keep: [101.0, 101.0, 4.0, 4.0],
+                see_through: false,
             },
             Layer {
                 image: &blue,
                 origin: [104.0, 102.0],
                 keep: [104.0, 102.0, 4.0, 4.0],
+                see_through: false,
             },
         ];
         let out = composite([100.0, 100.0, 10.0, 6.0], &layers);
@@ -583,6 +725,7 @@ mod tests {
                 image: &small,
                 origin: [0.0, 0.0],
                 keep: [0.0, 0.0, 3.0, 1.0],
+                see_through: false,
             }],
         );
         assert_eq!(&out.data[..3], &[9, 9, 9]);
@@ -604,17 +747,99 @@ mod tests {
                 image: &lower,
                 origin: [-3.0, -1.0],
                 keep: region,
+                see_through: false,
             },
             Layer {
                 image: &upper,
                 origin: [-2.0, -1.0],
                 keep: region,
+                see_through: false,
             },
         ];
         let out = composite(region, &layers);
         let expected = [9, 1, 2, 3, 9, 9, 4, 5, 6, 9, 9, 9, 9, 9, 9];
         let pixels: Vec<_> = expected.into_iter().flat_map(|blue| [blue, 7, 8, 255]).collect();
         assert_eq!(out.data, pixels);
+    }
+
+    /// The pictures are Windows 11's (build 26300) of a layered window that
+    /// never painted: [0, 0, 0, 0] all over, and the pointer Windows draws
+    /// into it. The edge of that pointer was [11, 1, 0, 189] and
+    /// [12, 0, 0, 231], which Windows itself showed as [77, 67, 66] and
+    /// [36, 24, 24] once the window below them was white.
+    #[test]
+    fn composite_lays_a_see_through_window_over_the_windows_below() {
+        let region = [0.0, 0.0, 7.0, 1.0];
+        let white = solid(5, 1, [255, 255, 255]);
+        // From x = 1: nothing, the pointer's edge twice, a solid pixel, then
+        // beside the window below: the pointer's edge and nothing.
+        let upper = Bgra {
+            width: 6,
+            height: 1,
+            data: [[0, 0, 0, 0], [11, 1, 0, 189], [12, 0, 0, 231], [30, 20, 10, 255], [11, 1, 0, 189], [0, 0, 0, 0]].concat(),
+        };
+        let frame = |see_through: bool| {
+            let layers = [
+                Layer { image: &white, origin: [0.0, 0.0], keep: region, see_through: false },
+                Layer { image: &upper, origin: [1.0, 0.0], keep: region, see_through },
+            ];
+            let out = composite(region, &layers);
+            assert!(out.data.chunks_exact(4).all(|p| p[3] == 255), "the frame is solid");
+            out.data.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>()
+        };
+        const WHITE: [u8; 3] = [255, 255, 255];
+        assert_eq!(
+            frame(true),
+            [WHITE, WHITE, [77, 67, 66], [36, 24, 24], [30, 20, 10], [11, 1, 0], [0, 0, 0]],
+            "as on the screen: the window below shows where the upper one has drawn nothing"
+        );
+        // A picture whose alpha says nothing (a printed window, a window
+        // that is not see-through) covers what is below it.
+        assert_eq!(frame(false), [WHITE, [0, 0, 0], [11, 1, 0], [12, 0, 0], [30, 20, 10], [11, 1, 0], [0, 0, 0]]);
+
+        // Colours brighter than their alpha allows never wrap around to dark.
+        let odd = Bgra { width: 1, height: 1, data: vec![200, 100, 0, 0] };
+        let layers = [
+            Layer { image: &white, origin: [0.0, 0.0], keep: region, see_through: false },
+            Layer { image: &odd, origin: [0.0, 0.0], keep: region, see_through: true },
+        ];
+        assert_eq!(composite(region, &layers).data[..4], [255, 255, 255, 255]);
+    }
+
+    /// A window that lies over another is in two rects of the plan, its own
+    /// and the other's, so it comes as two layers that overlap.
+    #[test]
+    fn a_see_through_window_is_laid_over_once_where_rects_of_the_plan_meet() {
+        const EDGE: [u8; 4] = [11, 1, 0, 189];
+        let white = solid(8, 2, [255, 255, 255]);
+        let upper = Bgra { width: 8, height: 2, data: EDGE.repeat(16) };
+        // Whole pixels, as on Windows, and rects that meet inside a pixel.
+        for (first, second) in [
+            ([2.0, 0.0, 3.0, 2.0], [0.0, 0.0, 8.0, 2.0]),
+            ([0.0, 0.0, 8.0, 2.0], [2.0, 0.0, 3.0, 1.0]),
+            ([0.0, 0.0, 4.5, 2.0], [4.5, 0.0, 3.5, 2.0]),
+            ([0.25, 0.0, 4.5, 1.5], [3.75, 0.5, 4.25, 1.5]),
+        ] {
+            for origin in [[0.0, 0.0], [0.1, 0.0]] {
+                let region = [origin[0], origin[1], 8.0, 2.0];
+                let layer = |keep| Layer { image: &upper, origin, keep, see_through: true };
+                let layers =
+                    [Layer { image: &white, origin, keep: region, see_through: false }, layer(first), layer(second)];
+                let out = composite(region, &layers);
+                assert!(
+                    out.data.chunks_exact(4).all(|p| p == [77, 67, 66, 255]),
+                    "{first:?} and {second:?} at {origin:?}: {:?}",
+                    out.data
+                );
+            }
+        }
+        // Another window with a picture that looks the same is laid over it once more.
+        let other = upper.clone();
+        let region = [0.0, 0.0, 8.0, 2.0];
+        let layer = |image| Layer { image, origin: [0.0, 0.0], keep: region, see_through: true };
+        let layers =
+            [Layer { image: &white, origin: [0.0, 0.0], keep: region, see_through: false }, layer(&upper), layer(&other)];
+        assert_eq!(composite(region, &layers).data[..4], [31, 18, 17, 255]);
     }
 
     #[test]
@@ -627,6 +852,7 @@ mod tests {
             image: &image,
             origin: [0.1, 0.0],
             keep: [1.1, 0.0, 5.0, 1.0],
+            see_through: false,
         };
         // At x=4, (0.1 + 4) - 0.1 rounds just below 4, repeating column 3.
         let out = composite([0.1, 0.0, 7.0, 1.0], &[layer]);
@@ -635,12 +861,21 @@ mod tests {
     }
 
     /// The per-pixel compositor `composite` replaced: one window lookup per
-    /// pixel. The column runs must give the same bytes.
+    /// pixel. The column runs must give the same bytes, also where a
+    /// see-through window is laid over another, once for each pixel.
     fn composite_per_pixel(region: [f64; 4], layers: &[Layer]) -> Bgra {
         let w = region[2].round().max(1.0) as u32;
         let h = region[3].round().max(1.0) as u32;
         let mut out = Bgra::black(w, h);
+        // The pixels the see-through picture at hand was laid over already.
+        let mut laid = vec![false; w as usize * h as usize];
+        let mut before: Option<&Layer> = None;
         for l in layers {
+            let again = |b: &Layer| b.see_through && l.see_through && std::ptr::eq(b.image, l.image) && b.origin == l.origin;
+            if !before.is_some_and(again) {
+                laid.fill(false);
+            }
+            before = Some(l);
             let local = [l.keep[0] - region[0], l.keep[1] - region[1], l.keep[2], l.keep[3]];
             let Some([x, y, kw, kh]) = clamp_rect(local, w, h) else {
                 continue;
@@ -654,7 +889,13 @@ mod tests {
                     }
                     let src = l.image.px(gx as u32, gy as u32);
                     let i = (oy as usize * w as usize + ox as usize) * 4;
-                    out.data[i..i + 3].copy_from_slice(&src[..3]);
+                    if l.see_through && std::mem::replace(&mut laid[i / 4], true) {
+                        continue;
+                    }
+                    for c in 0..3 {
+                        let below = if l.see_through { out.data[i + c] as u32 * (255 - src[3] as u32) } else { 0 };
+                        out.data[i + c] = (src[c] as u32 + (below + 127) / 255).min(255) as u8;
+                    }
                 }
             }
         }
@@ -684,10 +925,13 @@ mod tests {
     #[test]
     fn composite_matches_the_per_pixel_mapping_on_random_layouts() {
         let mut r = Rng(0x9e37_79b9_7f4a_7c15);
-        for _ in 0..2_000 {
+        let mut overlaps = 0;
+        for round in 0..4_000 {
+            // The second half: all close together, so the windows lie over each other.
+            let near = |span: u64| if round < 2_000 { span } else { span / 8 };
             let region = [
-                r.coord(50),
-                r.coord(50),
+                r.coord(near(50)),
+                r.coord(near(50)),
                 r.coord(30).abs() + 1.0,
                 r.coord(20).abs() + 1.0,
             ];
@@ -702,20 +946,22 @@ mod tests {
                     }
                 })
                 .collect();
-            let layers: Vec<Layer> = images
-                .iter()
-                .map(|image| Layer {
-                    image,
-                    origin: [r.coord(60), r.coord(60)],
-                    keep: [r.coord(60), r.coord(60), r.coord(45).abs(), r.coord(45).abs()],
-                })
-                .collect();
-            assert_eq!(
-                composite(region, &layers).data,
-                composite_per_pixel(region, &layers).data,
-                "region {region:?}"
-            );
+            let mut layers: Vec<Layer> = Vec::new();
+            for image in &images {
+                let (origin, see_through) = ([r.coord(near(60)), r.coord(near(60))], r.next() % 3 == 0);
+                // Often in two rects of the plan, as a window that lies over another is.
+                for _ in 0..1 + r.next() % 2 {
+                    let keep = [r.coord(near(60)), r.coord(near(60)), r.coord(45).abs(), r.coord(45).abs()];
+                    layers.push(Layer { image, origin, keep, see_through });
+                }
+            }
+            let made = composite(region, &layers);
+            assert_eq!(made.data, composite_per_pixel(region, &layers).data, "region {region:?}");
+            let solid: Vec<Layer> =
+                layers.iter().map(|l| Layer { image: l.image, origin: l.origin, keep: l.keep, see_through: false }).collect();
+            overlaps += u32::from(made != composite(region, &solid));
         }
+        assert!(overlaps > 100, "a see-through window lay over another in {overlaps} rounds only");
     }
 
     #[test]

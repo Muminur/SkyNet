@@ -28,6 +28,17 @@ def test_the_download_section_names_the_version_in_pyproject():
     assert f"version {VERSION}." in LLMS.split("\nRepository:")[0]
 
 
+def test_the_notes_of_this_version_have_no_open_mark():
+    # release.yml publishes this file as it is.
+    notes = (ROOT / f"docs/release-notes/v{VERSION}.md").read_text(encoding="utf-8")
+    marks = [
+        f"line {n}: {line}"
+        for n, line in enumerate(notes.splitlines(), 1)
+        if re.search(r"\b(BENCHMARK|SIZE|TODO)\b", line)
+    ]
+    assert not marks and "<!--" not in notes, "\n".join(marks)
+
+
 def test_nothing_that_is_released_is_called_newer_than_a_release():
     owner = OWNER.read_text(encoding="utf-8")
     for name, text in (("README.md", README), ("docs/llms.txt", LLMS), ("docs/owner-checks.md", owner)):
@@ -79,6 +90,10 @@ GONE = {
     "a value is dropped when the field is a password field after the read": "between the check and the read can still be read",
     "Live ends when a Mac is locked": "Live stays on when the Mac is locked",
     "the Mac merges a file another program changed": "each save replaces it, also when another",
+    "the Linux client asks": "It cannot ask you anything",
+    "a run lasts until its task ends": "A run stops after 30 seconds unless",
+    "0.4.0 has an update key": "because this version has no update key",
+    "a build with a key asks GitHub when it is told to": "like this one, never contacts GitHub",
     "Clear history deletes the renamed copies": "delete History's by hand",
 }
 
@@ -139,6 +154,32 @@ def test_the_desktop_script_warns_and_asks_before_it_does_anything():
     # The installed SkyNet and the person's settings are not its business.
     for path in (r"Programs\SkyNet", "APPDATA", ".config", "USERPROFILE", "USERNAME"):
         assert path not in code, path
+
+
+def test_the_desktop_script_says_which_browsers_tests_did_not_run():
+    # Where a PC lacks a browser, that browser's test says so and passes.
+    tests = (ROOT / "clients/windows/tests/real_apps/mod.rs").read_text(encoding="utf-8")
+    assert 'eprintln!("skipped: {} is not installed", self.name);' in tests
+    names = re.findall(r'^    name: "([^"]+)",$', tests, re.M)
+    assert len(names) >= 3 and "Brave" in names, names
+    code = SCRIPT.read_text(encoding="utf-8")
+    runs = [line for line in code.splitlines() if "& cargo test" in line]
+    assert len(runs) == 1 and "--show-output" in runs[0], runs
+    found = re.search(r"\$_ -match '(\^skipped: [^']+\$)'", code)
+    assert found, "the script does not look for the tests that did not run"
+    for name in names:
+        said = re.fullmatch(found.group(1), f"skipped: {name} is not installed")
+        assert said and said.group(1) == name, name
+    # Nothing else a test may say goes into the table: it could be a folder of the PC.
+    for line in (
+        r"skipped: C:\Users\me is not installed",
+        "skipped: set SKYNET_PYTHON",
+        "x skipped: Brave is not installed",
+    ):
+        assert not re.fullmatch(found.group(1), line), line
+    notes = code[found.end() :]
+    # Not counted as passed, each of them (a browser can have two tests).
+    assert "not run, because not installed:" in notes and "[int]$passed - $skipped.Count" in notes
 
 
 def test_no_workflow_or_makefile_runs_the_desktop_script():

@@ -70,15 +70,15 @@
 
 | System | File | State |
 |---|---|---|
-| **Windows** 10 or 11, x64 | [`SkyNet-Setup.exe`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe) (about 24 MB) | The main version. Not signed yet. |
-| **macOS** 14 or later, Apple silicon only | [`SkyNet-macOS.dmg`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg) (about 150 MB) | **Preview**, unsigned |
+| **Windows** 10 or 11, x64 | [`SkyNet-Setup.exe`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe) (about 25 MB) | The main version. Not signed yet. |
+| **macOS** 14 or later, Apple silicon only | [`SkyNet-macOS.dmg`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg) (about 140 MB) | **Preview**, unsigned |
 | **Linux**, x86_64, glibc 2.39 or newer | [`SkyNet-linux-x86_64.AppImage`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-linux-x86_64.AppImage) (about 78 MB) | **Preview**, command line only |
 
 **macOS and Linux are a preview: built and checked on GitHub's machines, not yet run on a real Mac or Linux desktop.**
 
-These links lead to the latest release, 0.3.1. [Release notes and all files](https://github.com/Muminur/SkyNet/releases/latest) · [`SHA256SUMS.txt`](https://github.com/Muminur/SkyNet/releases/latest/download/SHA256SUMS.txt) · [Check the download](#check-the-download)
+These links lead to the latest release, 0.4.0. [Release notes and all files](https://github.com/Muminur/SkyNet/releases/latest) · [`SHA256SUMS.txt`](https://github.com/Muminur/SkyNet/releases/latest/download/SHA256SUMS.txt) · [Check the download](#check-the-download)
 
-SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. Version 0.3.0 fixes two faults of 0.2.0: it could request the text of a masked field inside an editable combo box, and it could overwrite a history or memory file that it could not read. In 0.3.1, a stop in Live also drops the actions that had not started yet. The new code in 0.3.0 and 0.3.1 passed the automated tests, but has not been run with real apps, a real microphone or real providers yet. What was and was not checked: [0.3.1](docs/release-notes/v0.3.1.md#what-was-and-was-not-checked), [0.3.0](docs/release-notes/v0.3.0.md#what-was-and-was-not-checked), [0.2.0](docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc).
+SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. Version 0.3.0 fixes two faults of 0.2.0: it could request the text of a masked field inside an editable combo box, and it could overwrite a history or memory file that it could not read. In 0.3.1, a stop in Live also drops the actions that had not started yet. Version 0.4.0 closes a privacy gap on Windows: every version before it could read the hidden copy of a password that some login windows keep ([what to do](docs/release-notes/v0.4.0.md#privacy-hidden-password-boxes-windows-all-versions-up-to-031)); [some copies remain](docs/release-notes/v0.4.0.md#known-limits) that it cannot tell from ordinary text. The new code since 0.2.0 passed the automated tests, but nobody has run it with everyday apps, a real microphone or real providers yet. What was and was not checked: [0.4.0](docs/release-notes/v0.4.0.md#what-was-and-was-not-checked), [0.3.1](docs/release-notes/v0.3.1.md#what-was-and-was-not-checked), [0.3.0](docs/release-notes/v0.3.0.md#what-was-and-was-not-checked), [0.2.0](docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc).
 
 ### 🪟 Download for Windows
 
@@ -102,7 +102,7 @@ You need macOS 14 or later on Apple silicon. The app is unsigned and Apple has n
 3. **Allow it.** Open **System Settings > Privacy & Security**, scroll down, and click **Open Anyway** next to the message about SkyNet. If the button is not there, try to open SkyNet again first.
 4. **Confirm** that you want to open it. macOS may ask for your password. After that it opens like any other app.
 
-Setup then asks for the macOS permissions SkyNet needs and lets you pick a model. **On a Mac, SkyNet shares the whole screen by default while it runs.** A new install starts in Dry-run: it plans, and clicks nothing until you pick another mode. Version 0.3.1 and older start in Background mode, which acts: choose Dry-run there if you only want to see a plan. An update does not change the mode you use.
+Setup then asks for the macOS permissions SkyNet needs and lets you pick a model. **On a Mac, SkyNet shares the whole screen by default while it runs.** A new install starts in Dry-run: it plans, and clicks nothing until you pick another mode. An update does not change the mode you use: older versions started in Background mode, which acts, so choose Dry-run if you only want to see a plan.
 
 ### 🐧 Download for Linux (preview)
 
@@ -117,7 +117,7 @@ This runs the scripted Demo model, which needs no key and clicks nothing. Dry-ru
 
 On Wayland, your desktop first asks to share the screen. Sharing the whole screen is tested in Dry-run on a virtual screen of Mutter, GNOME's compositor, on GitHub's machine, with a stand-in for the dialog that asks you. A full GNOME, KDE or wlroots desktop has not been run, nor has `--private` on Wayland. X11 is tested more widely, also on a virtual screen.
 
-The client shares your whole screen with the model you set, unless you name one app with `--private NAME`. Started in a terminal, it asks there before a step that needs your yes: type `yes` and Enter within 30 seconds. Anything else is a no, and so is a run without a terminal (a pipe, a script in the background). A run lasts until the task ends. `--seconds N` sets a limit; the time a question waits does not count. Ctrl+C in the terminal stops it, and so does Esc twice on X11.
+The client shares your whole screen with the model you set, unless you name one app with `--private NAME`. Started in a terminal, it asks there before a step that needs your yes: type `yes` and Enter within 30 seconds. Anything else is a no. A run whose input or error output is not that terminal (input from a pipe or a file, for example), or that runs in the background, is not asked: there such a step is refused. A run lasts until the task ends. `--seconds N` sets a limit; the time a question waits does not count. Ctrl+C in the terminal stops it, and so does Esc twice on X11.
 
 ### Check the download
 
@@ -140,7 +140,7 @@ gh attestation verify SkyNet-Setup.exe --repo Muminur/SkyNet
 
 ### Update, uninstall, install without a window (Windows)
 
-- **Update:** SkyNet cannot update itself yet, because this version has no update key. Download the newer `SkyNet-Setup.exe` and run it. It replaces the installed version and keeps your settings, history and keys.
+- **Update:** 0.4.0 is the first version with an update key. Versions up to 0.3.1 have none and cannot update themselves: download the newer `SkyNet-Setup.exe` and run it. It replaces the installed version and keeps your settings, history and keys. From 0.4.0 on, **Settings > General > Updates > Check now** asks GitHub for a newer release, and **Install update** installs it once that release is signed with SkyNet's update key. A release is signed after it is published, on the owner's own PC (the private key is not on GitHub); until then SkyNet names the new release with its link and does not offer to install it. Nobody has installed an update this way yet: the first will be the one from 0.4.0 to the release after it.
 - **Uninstall:** open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10) and select **SkyNet > Uninstall**. Your settings, history and API keys stay unless you tick **Remove my data too**, which deletes them for good (the last page names a list of what was removed and of any file that was in use and stays).
 - **Without a window:** this installs everything by default, the speech model included. Add `InstallSpeechModel=0` to leave the model out.
 
@@ -155,7 +155,7 @@ To build SkyNet yourself, see [Build from source](#-build-from-source).
 This section and the ones below describe the Windows app. The macOS and Linux previews [differ](#macos-and-linux).
 
 - **🎙️ Talk, it clicks.** Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere and say it, or type in the popover. A dry run with Claude Haiku planned *"Open the Start menu and find Notepad"* (`press win`, `type "notepad"`, `wait`, `done`) in about **2 seconds**.
-- **🦀 Small, native, written in Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 24 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
+- **🦀 Small, native, written in Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 25 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
 - **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working. Typing into a classic Windows text field by its element number (`type #N`) goes by window messages and normally leaves that app where it is (tried on Windows' plain edit control only). Other kinds of fields, and buttons pressed by their number (`press #N`), go through UI Automation, and that can bring the app to the front: in SkyNet's own test it did with Microsoft Edge and with a WPF window.
 - **🔒 Your voice stays on your PC.** On-device speech (Parakeet, a one-click download in Settings): a spoken request became text in about **0.9 s** once the model was loaded, on a 4-core laptop. The model starts to load when you first push to talk, not when SkyNet starts, so that first request is slower (27.7 s in one early measurement on that laptop, not repeated on this build; [details](docs/windows-verification.md)).
 - **🛡️ Safety in code, not in a prompt.** Every command passes a safety gate. Sending, deleting, paying and passwords wait for a confirm pill, and waiting it out means no. **Esc twice** or Stop ends a running task (about **0.6 s** on a real PC, with an earlier build).
@@ -213,8 +213,9 @@ Then type a request and press Enter. Dry-run is the default, so the first thing 
   (a browser, a WPF or Store app) is asked through UI Automation. If the focus
   is in a password field, or SkyNet cannot tell (the window holds a password
   field and the focused element is unknown, a browser does not show its page
-  to UI Automation yet, or UI Automation fails or times
-  out), it counts as a password field and asks you, even with confirmations
+  to UI Automation yet, Firefox says only that its page, or a part of it that
+  takes no keys, has the focus while the page holds a password field, or UI
+  Automation fails or times out), it counts as a password field and asks you, even with confirmations
   turned off. Waiting out the countdown means no. When SkyNet cannot check the
   field, you approve text you cannot read, and only the hard deny rules have
   run on it. What you type is shown as dots in the pill, in History and in the
@@ -365,8 +366,8 @@ And the rest:
 - **The confirm pill.** Sending, deleting, paying and entering credentials ask first. Hovering pauses it, Esc is Cancel, no key ever confirms, and running out of time means no.
 - **Esc twice, or Stop.** Ends everything in every mode, and lets go of any key or button the agent holds. Measured on a real PC with an earlier build: about 0.6 s. On the macOS preview, stopping the screen sharing does the same: the running task and Live end, and SkyNet acts again only after you choose "Share again" in its menu and ask for something.
 - **Your input wins in Drive.** Moving the mouse, a click or a key press takes over, also between two steps and while the model thinks (in the Windows and Linux app, in the first second after your request only a click or a key does, so your hand can leave the mouse; the macOS preview has no such pause). Whatever the model had already sent is refused. With Live on it is the same between two of Live's steps, once it has clicked, typed or done anything else for your request (not when it only drew: you can click what it shows you), until its model ends its turn, you say something new, or ten seconds pass without a sign of it (a move of the mouse then stops nothing, because nothing runs). If Live is on it stays on, but it should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet). What you type after a stop goes to the Live model (Gemini, OpenAI), which may act to answer it; at any other time typing starts a normal task.
-- **No telemetry.** SkyNet has no analytics and no phone-home. It connects only to the model provider you pick, to Hugging Face when it downloads a speech model, and to GitHub when you check for updates (off by default, and updates must be signed). A version without an update key, like this one, never contacts GitHub: it could not verify an update. History, memory and run logs stay on your PC. A local model keeps everything on your machine.
-- **Loopback only.** The brain listens on 127.0.0.1. Its MCP HTTP server needs a bearer token. A page in your browser gets nothing from either: a request that names a web page (an `Origin` header) is refused.
+- **No telemetry.** SkyNet has no analytics and no phone-home. It connects only to the model provider you pick, to Hugging Face when it downloads a speech model, and to GitHub when you check for updates: when you choose **Check now** (on a Mac, **Check for Updates…**), or once a day if you turn that on (it is off by default). A check sends no cookies, no sign-in and no id, and SkyNet offers to install only a release that is signed with its update key. A version without an update key (0.3.1 and older) never contacts GitHub: it could not verify an update. History, memory and run logs stay on your PC. A local model keeps everything on your machine.
+- **Loopback only.** The brain listens on 127.0.0.1. Its MCP HTTP server needs a bearer token. After version 0.4.0, a page in your browser gets nothing from either: a request that names a web page (an `Origin` header) is refused.
 
 Report vulnerabilities privately: [SECURITY.md](SECURITY.md).
 
@@ -381,8 +382,8 @@ The model step in setup offers **OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek
 | `gemini:<model>` | Google Gemini, streamed |
 | `openrouter:<model id>` | any model on OpenRouter |
 | `deepseek:<model>` | DeepSeek, streamed |
-| `groq:<model>` | Groq's OpenAI-compatible endpoint (up to version 0.3.1 on Windows only). Its one vision model open to everyone, `qwen/qwen3.8-27b`, is a preview at Groq: it may change or go at short notice |
-| `mistral:<model>` | Mistral, for example `mistral:mistral-small-latest` (after version 0.3.1). Tested with stand-ins only, not yet with a Mistral account, so setup and the model list do not offer it: choose Custom in Settings > Models and type it |
+| `groq:<model>` | Groq's OpenAI-compatible endpoint. Its one vision model open to everyone, `qwen/qwen3.8-27b`, is a preview at Groq: it may change or go at short notice |
+| `mistral:<model>` | Mistral, for example `mistral:mistral-small-latest`. Tested with stand-ins only, not yet with a Mistral account, so setup and the model list do not offer it: choose Custom in Settings > Models and type it |
 | `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:` | local or self-hosted servers, no key needed. At an `http://` address, a model gets up to 5 minutes to load before its first word |
 | `vercel:<model>` | Vercel AI Gateway |
 | `chatgpt:` | your ChatGPT plan, no API key, through the Codex CLI you signed in with; locked down to one tool that returns command lines. Codex starts when SkyNet opens a session (also for `structured:chatgpt:` as the decision model), and a later `codex login` counts from the next task on |
@@ -403,18 +404,18 @@ claude mcp add skynet -- "$env:LOCALAPPDATA\Programs\SkyNet\skynet-brain.exe" mc
 
 Codex (`~/.codex/config.toml`) or Cursor (`.cursor/mcp.json`): point `command` at the same `skynet-brain.exe` with `args = ["mcp"]`.
 
-HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `skynet-brain mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` on every request to `/mcp`. A request from a page in a browser, or one sent to another name than `127.0.0.1` or `localhost`, is refused: a tunnel or a proxy you put in front must send one of these names as `Host`.
+HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `skynet-brain mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` on every request to `/mcp`. After version 0.4.0, a request from a page in a browser, or one sent to another name than `127.0.0.1` or `localhost`, is refused: a tunnel or a proxy you put in front must send one of these names as `Host`.
 
-Both ways serve a program that starts with MCP's handshake (the revisions up to 2025-11-25) and one that speaks revision 2026-07-28, which has none. Details: [`clients/brain/server/README.md`](clients/brain/server/README.md).
+Both ways serve a program that starts with MCP's handshake (the revisions up to 2025-11-25) and, after version 0.4.0, one that speaks revision 2026-07-28, which has none. Details: [`clients/brain/server/README.md`](clients/brain/server/README.md).
 
 | Tool | What it does |
 |---|---|
 | `skynet_observe` | Latest screen frame plus mode and tasks |
 | `skynet_run_task` | Start a task; returns a task id |
 | `skynet_task_status`, `skynet_tasks` | Follow one task or list them |
-| `skynet_elements` | (after version 0.3.1) What is in the app you chose in SkyNet, as numbered lines (`#3 button "Save" @120,40`): the same list the model gets, without password fields. No app chosen, no list |
-| `skynet_act` | Send command lines, through the safety gate. With the `table` that `skynet_elements` gave (after version 0.3.1), lines such as `press #3` are sent only if those numbers still hold when the call begins; else nothing is sent. That is checked once, not again before each line of the call; each `#N` is still used only in the same window and dialog |
-| `skynet_wait` | (after version 0.3.1) Wait up to 50 seconds until a task ends or SkyNet asks you something ("Waiting for you"). The other program is told that you are asked; only you can answer, in SkyNet |
+| `skynet_elements` | What is in the app you chose in SkyNet, as numbered lines (`#3 button "Save" @120,40`): the same list the model gets, without password fields. No app chosen, no list |
+| `skynet_act` | Send command lines, through the safety gate. With the `table` that `skynet_elements` gave, lines such as `press #3` are sent only if those numbers still hold when the call begins; else nothing is sent. That is checked once, not again before each line of the call; each `#N` is still used only in the same window and dialog |
+| `skynet_wait` | Wait up to 50 seconds until a task ends or SkyNet asks you something ("Waiting for you"). The other program is told that you are asked; only you can answer, in SkyNet |
 | `skynet_decide` | Ask the decision model typed questions about the frame |
 | `skynet_point` | Hand one pointer step to the optional pointer lane |
 | `skynet_stop` | Stop the planner and cancel pending commands, at once even while another call still runs. Live stays on, but should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet) |
@@ -543,17 +544,19 @@ The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET
 
 - [x] More providers: `mistral:` in both brains, and `groq:` on macOS and Linux too (tested with stand-ins only)
 - [x] More MCP tools: `skynet_elements` and `skynet_wait` (tested with a scripted app, a stand-in for yours)
+- [x] The Linux client asks in the terminal before a step that needs a yes, and a run lasts until its task ends (on GitHub's machine, with a stand-in for the person)
+- [x] An update key, from 0.4.0: SkyNet can install a later release that is signed with it (tested with keys of the tests and a stand-in for GitHub; no real update has been installed yet)
 
 **Next**
 
 Most of what is left needs a person at a real desk. [`docs/owner-checks.md`](docs/owner-checks.md) lists it step by step, the quick checks first: anybody can help.
 
-- [ ] The new code since 0.3.0 run on a real Windows desktop with real apps, a real microphone and real providers ([checklist](docs/owner-checks.md#windows-quick-5-minutes-each))
+- [ ] The new code since 0.2.0 run on a real Windows desktop with real apps, a real microphone and real providers. So far only the project's automated desktop tests have run there, on a Windows 11 PC on 2027-01-02, with test windows and a test page of their own; the last changes of 0.4.0 came after that ([checklist](docs/owner-checks.md#windows-quick-5-minutes-each))
 - [ ] The macOS and Linux previews run on a [real Mac](docs/owner-checks.md#a-mac-about-30-minutes) and a [real Linux desktop](docs/owner-checks.md#a-linux-desktop-about-30-minutes)
-- [ ] The Linux client asks before a step that needs a yes, and runs until its task is done ([checklist](docs/owner-checks.md#a-linux-desktop-about-30-minutes))
-- [ ] Drive mode and several monitors checked on a [real desk](docs/owner-checks.md#windows-with-one-of-your-apps-about-10-minutes-each) (today: fakes, and on GitHub's machine the project's own test window on one monitor)
-- [ ] Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in UWP apps and in other browsers and apps than the test's own page in Microsoft Edge and its own WPF window (both checked on GitHub's Windows machine only), checked on a real PC ([checklist](docs/owner-checks.md#with-an-account-at-a-provider-about-15-minutes-each), and the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
-- [ ] Code-signed Windows setup, signed and notarized macOS app, and a public update key, so signed updates install in one click. Prepared: the tool that makes the update key and signs a release with it, and the places in the build where the Windows files get their signature (tried with a test certificate), and separate jobs that sign and notarize the macOS app once there is a certificate. To do by the owner: the key and the certificates ([checklist](docs/owner-checks.md#only-the-owner-of-the-repository-about-60-minutes-each-once))
+- [ ] Drive mode and several monitors checked on a [real desk](docs/owner-checks.md#windows-with-one-of-your-apps-about-10-minutes-each) (today: fakes, and the project's own test window on one monitor, on GitHub's machine and on a real Windows 11 PC on 2027-01-02)
+- [ ] Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in UWP apps, in Firefox, and in a person's own pages and apps, checked on a real PC. Checked so far, with a page and a WPF window of the test's own: Microsoft Edge, Google Chrome, Brave and the WPF window on a real Windows 11 PC on 2027-01-02, and Edge, Chrome and the WPF window on GitHub's Windows machine too. UWP apps are not checked at all. In Firefox only this is checked, with version 127.0 on that PC and 162.0 on GitHub's machine: the password is not read and no key is typed without a yes ([checklist](docs/owner-checks.md#with-an-account-at-a-provider-about-15-minutes-each), and the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
+- [ ] The first update installed from the app, from 0.4.0 to the release after it, once the owner has signed that release with the update key ([checklist](docs/owner-checks.md#only-the-owner-of-the-repository-about-60-minutes-each-once))
+- [ ] Code-signed Windows setup, and a signed and notarized macOS app. Prepared: the places in the build where the Windows files get their signature (tried with a test certificate), and separate jobs that sign and notarize the macOS app once there is a certificate. To do by the owner: the certificates ([checklist](docs/owner-checks.md#only-the-owner-of-the-repository-about-60-minutes-each-once))
 - [ ] `mistral:` tried with a real Mistral account, then offered in setup ([checklist](docs/owner-checks.md#with-an-account-at-a-provider-about-15-minutes-each))
 
 ## 🤝 Contributing
