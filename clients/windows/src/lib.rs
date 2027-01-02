@@ -45,6 +45,7 @@ pub mod win;
 
 use skynet_client_core::fakes;
 use skynet_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
+use skynet_client_core::safety::StopFlag;
 
 pub const CLIENT_NAME: &str = "skynet-windows/0.1";
 
@@ -58,7 +59,7 @@ pub fn disclosure(a: &Args) -> String {
         "SkyNet is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
          Esc twice may not reach SkyNet while a window running as administrator has focus; \
-         click another window first, or close this terminal to stop.",
+         click another window first, or press Ctrl+C in this terminal.",
         a.brain
     )
 }
@@ -74,19 +75,27 @@ pub fn main() -> i32 {
             return 2;
         }
     };
-    let print = |line: String| println!("{line}");
+    #[cfg(windows)]
+    let stop = win::console::stop_flag(); // Ctrl+C
+    #[cfg(not(windows))]
+    let stop = StopFlag::default();
+    let closed = StopFlag::default();
+    let print = runner::to_stdout(closed.clone(), stop.clone());
     let result = if a.fake {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
-        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
+        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks { stop, ..RunHooks::fake() }, print)
     } else {
         eprintln!("{}", disclosure(&a));
-        real(&a, print)
+        real(&a, stop, print)
     };
+    if closed.raised() && result == Ok(runner::Ended::ByPerson) {
+        return runner::NOT_READ;
+    }
     runner::exit_code(result)
 }
 
 #[cfg(windows)]
-fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, stop: StopFlag, output: impl FnMut(String)) -> runner::Outcome {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == skynet_client_core::protocol::Mode::Background)?;
@@ -96,15 +105,17 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || monitor.drain()),
+        stop,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
 
 #[cfg(not(windows))]
-fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
+fn real(_: &Args, stop: StopFlag, _: impl FnMut(String)) -> runner::Outcome {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
+        stop,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }
@@ -130,8 +141,9 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), |_| {})
+            real(&runner::parse_args(&[]).unwrap(), StopFlag::default(), |_| {})
                 .unwrap_err()
+                .why
                 .contains("Windows only")
         );
     }

@@ -795,7 +795,7 @@ pub fn confirm_live(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<(), 
     }
 }
 
-/// `run --text T [--live [--yes-live] [--private APP]]`: this brain
+/// `run --text T [--live --private APP [--yes-live]]`: this brain
 /// in-process on a free loopback port and the client against it. Dry-run
 /// unless --live; --live is Background mode (the client refuses Drive
 /// until the app's consent flow exists) and needs the typed confirmation.
@@ -811,6 +811,11 @@ pub fn run(mut cfg: Config, a: RunArgs, input: &mut dyn BufRead, out: &mut dyn W
              Pick a real model for --live.",
             cfg.provider
         );
+        return 2;
+    }
+    if a.live && a.private.is_none() {
+        // The client refuses it too; before the person types `live`.
+        let _ = writeln!(out, "--live is Background mode, which needs one app: add --private APP");
         return 2;
     }
     let Some(client) = find_client(a.client.as_deref()) else {

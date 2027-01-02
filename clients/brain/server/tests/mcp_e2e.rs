@@ -1040,8 +1040,12 @@ fn doctor_and_run_refusals() {
     let (code, out) = run(&["--text", "hi", "--live"], "");
     assert_eq!(code, Some(2));
     assert!(out.contains("refusing --live: fake:demo is a scripted model"), "{out}");
-    let (code, out) = run(&["--text", "hi", "--live", "--provider", "ollama:x", "--client", "D:/nowhere/client.exe"], "nope\n");
+    let (code, out) = run(&["--text", "hi", "--live", "--private", "App", "--provider", "ollama:x", "--client", "D:/nowhere/client.exe"], "nope\n");
     assert_eq!(code, Some(2));
     assert!(out.contains("Type 'live' to continue: aborted"), "{out}");
+    // A mistyped limit is not "no limit".
+    for wrong in [&["--text", "hi", "--seconds", "60s"][..], &["--text", "hi", "--seconds"]] {
+        assert_eq!(run(wrong, "").0, Some(2), "{wrong:?}");
+    }
     let _ = std::fs::remove_dir_all(home);
 }
