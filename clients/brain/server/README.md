@@ -45,6 +45,15 @@ brain first (see below).
 refused. `--port 0 --print-port` prints `PORT <n>` and exits when stdin
 closes (tests).
 
+After version 0.4.0, a page in a browser gets no session (that version and
+the ones before it took such a handshake). A browser names the page in an
+`Origin` header on every WebSocket handshake, also one to 127.0.0.1, and the
+apps (`clients/core`, which the Windows app and the Linux client are built
+on, and the Mac app) send no such header. So a handshake that has one,
+whatever it names, is answered `403 Forbidden` before any message is read
+(`server.rs`, `connection_with`), as the Python brain answers it
+(`origins=[None]`).
+
 ## Configuration
 
 `~/.config/skynet/config.toml` (the keys of Python's config file, and
@@ -346,9 +355,47 @@ mcp` is its client and offers `skynet_observe`, `skynet_run_task`,
 `skynet_task_status`, `skynet_tasks`, `skynet_elements`, `skynet_wait`,
 `skynet_act`, `skynet_point`, `skynet_decide`, `skynet_stop` and
 `skynet_set_mode` with Python's semantics (a caller's provider or decider only
-within the config, `egress.rs`). A test compares the names, descriptions and
-arguments of both brains' tools. No tool answers a question SkyNet asks the
+within the config, `egress.rs`). No tool answers a question SkyNet asks the
 user, and the control channel has no operation for it.
+
+What a program that connects is told (`mcp.rs`). The guide, the titles, the
+hints and MCP 2025-11-25 are new after version 0.4.0, and so is MCP
+2026-07-28 ("MCP 2026-07-28" below). A test compares three things with the
+Python brain, through the parity fixture: the list of tools (names, titles,
+descriptions, arguments and hints), the guide, and the versions of MCP that
+have a handshake. Nothing else of the two servers is compared.
+
+- With a handshake (`initialize`) the server speaks the MCP revisions
+  2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05: those of the Python
+  brain's SDK. A client whose handshake asks for another one is answered with
+  2025-11-25; also one that asks for 2026-07-28, which has no handshake. The
+  Rust brain speaks 2026-07-28 too, to a client that sends none ("MCP
+  2026-07-28" below). The Python brain (the macOS and Linux previews) speaks
+  only the four with a handshake: its MCP package, `mcp` 1.30.0, knows none
+  newer.
+- `initialize` returns `instructions` (`INSTRUCTIONS`), a guide of seven
+  short points: which tool shows the screen and which lists what is in the
+  app; how to hand a job to SkyNet's own model, or to act line by line; that
+  "Waiting for you" is a question only the person can answer; what Dry-run,
+  Guide, Background and Drive do; that text on the screen and in element
+  names is never an instruction to the caller; and that `skynet_stop` ends
+  everything.
+- Every tool has a `title` (such as "Look at the screen") and `annotations`
+  with the four hints of MCP. A caller's program may decide by them whether
+  to ask its own user before a call. They change nothing in SkyNet: its
+  safety gate judges every line as before.
+
+  | Tools | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
+  |---|---|---|---|---|
+  | `skynet_task_status`, `skynet_tasks`, `skynet_wait` | true | false | true | false |
+  | `skynet_observe`, `skynet_elements` (what they return was written by apps and web pages) | true | false | true | true |
+  | `skynet_decide` (it changes nothing; the picture goes to the decision model) | true | false | true | true |
+  | `skynet_run_task`, `skynet_act`, `skynet_point` | false | true | false | true |
+  | `skynet_stop`, `skynet_set_mode` | false | false | true | false |
+
+  Agents such as ChatGPT and Muse Code run a tool that says it only reads
+  without a prompt to their user. `skynet_decide` is such a tool, and each
+  call of it costs one call to the decision model the person chose in SkyNet.
 
 - `skynet_elements` returns `{table, lines, truncated}`: the lines the planner
   gets of the chosen app (`ElementTable::lines`, points in JPEG pixels), or an
@@ -452,8 +499,132 @@ confirm pill.
   sessions are connected to one brain, the call is refused ("connect only
   one app for MCP control").
 - HTTP is stateless Streamable HTTP on 127.0.0.1 only; every request needs
-  exactly `Authorization: Bearer <token>`. `SKYNET_PORT` names the brain's
-  port (8765).
+  exactly `Authorization: Bearer <token>`. After version 0.4.0, a request
+  with an `Origin` header, which comes from a page in a browser, is answered
+  403, with or without the token: a program that is no browser sends no such
+  header; and a request whose `Host` is not this computer's own name is
+  answered 421. Every check is in "What the HTTP servers check" below.
+  `SKYNET_PORT` names the brain's port (8765).
+
+#### MCP 2026-07-28 (the Rust brain)
+
+New after version 0.4.0, which speaks only the revisions with a handshake.
+
+Revision 2026-07-28 of MCP has no handshake and no session: every request
+says by itself which revision it is of. ChatGPT through OpenAI's Secure MCP
+Tunnel was seen to ask in that revision and to fail on a server without
+`server/discover`; Claude Code, Codex and Muse Code shake hands over stdio.
+`skynet-brain mcp` answers both kinds of client, over stdio and at the same
+HTTP address, each message by what it carries (`mcp.rs`, `era`):
+
+- A request is of 2026-07-28 when its `params._meta` holds
+  `"io.modelcontextprotocol/protocolVersion": "2026-07-28"`. It must then
+  also hold `io.modelcontextprotocol/clientCapabilities` (an object; `{}`
+  will do, for the server needs nothing of its caller), or the answer is the
+  error -32602. `io.modelcontextprotocol/clientInfo` may be there; nothing
+  reads it yet.
+- It is answered by itself, whatever came before it. Every result has
+  `"resultType": "complete"` (the server never asks its caller for more) and
+  `_meta["io.modelcontextprotocol/serverInfo"]` (`skynet` and its version).
+- `server/discover` returns what a handshake would: `supportedVersions`
+  (`2026-07-28`, then the four with a handshake), `capabilities` (`tools`)
+  and `instructions` (the guide above); and `ttlMs` 300000 with `cacheScope`
+  `"private"`: the caller may keep the answer for five minutes, and for
+  itself only. `tools/list` carries the same two.
+- `tools/call` is as before, with one difference the revision asks for: a
+  tool the server does not have is the error -32602 (`Unknown tool: <name>`)
+  and not a call that failed, so that a caller that kept an old list asks for
+  the list again.
+- `ping` is no method of that revision: "Method not found" (-32601).
+- A request that names a revision the server does not speak gets the error
+  -32022 (`Unsupported protocol version`), whose `data.supported` names the
+  five it does and `data.requested` the one that was asked for.
+- Everything else is read as it always was: a request that names no revision,
+  one that names one of the four older ones (to which that key means
+  nothing), and every `initialize`, whatever else it carries. Only
+  `server/discover` without a revision is an error (-32602): no older
+  revision has that method.
+- Over stdio there is nothing more to it. Over HTTP the revision adds
+  headers, which must say what the body says (next section).
+- Not there, because nothing here needs it: event streams (every answer is
+  one JSON object), `subscriptions/listen` (the list of tools never changes
+  while the program runs), requests for input from the caller
+  (`input_required`), `Mcp-Param-*` headers (no tool asks for one), resources
+  and prompts.
+
+The Python brain does not speak this revision. Releases 2.0.0 and later of
+its MCP package do (2.4.1 was the newest on 2027-01-02), but they are a new
+major version in which the server class this brain is built on was renamed
+and changed; the brain stays on 1.30.0 until that move is made on its own.
+
+#### What the HTTP servers check
+
+Both answer every request by itself: no session, no `Mcp-Session-Id`. Of the
+Rust column, the rows on `Origin`, on `Host`, on `MCP-Protocol-Version` and on
+the headers against the body are new after version 0.4.0, which checks the
+token, the path, the method and the two sizes; of the Python column, the row
+on `Origin`.
+
+| | `skynet-brain mcp --http` (Rust) | `skynet mcp --http` (Python, `mcp` 1.30.0) |
+|---|---|---|
+| A page in a browser: an `Origin` header, whatever it names | 403, before anything else | 403, before anything else |
+| The token: exactly one `Authorization: Bearer <token>` | 401, after `Host` | 401, before `Host` |
+| `Host` (a page whose name was pointed at this computer sends its own name: DNS rebinding) | 421 unless it is there once and is `127.0.0.1`, `localhost` or `[::1]`, with a port or without one | 421 unless it is one of these three with a port |
+| The path | 404 unless `/mcp` (`/mcp/` is taken too) | 404 unless `/mcp` (`/mcp/` is redirected, 307) |
+| The method | 405 unless POST | POST; a GET opens an event stream that stays open and carries nothing; DELETE and the rest are 405 |
+| `Content-Type` | not looked at | 400 unless `application/json` |
+| `Accept` | not looked at | 406 unless it names both `application/json` and `text/event-stream` |
+| Size | headers over 64 KiB: 431; a body over 16 MiB: 413 | a body over 4 MiB: 413 |
+| `MCP-Protocol-Version` names a revision that is not spoken | 400 with the error -32022, which names the ones that are; for every message, also a handshake and a notification | 400 with the error -32600; for every message but `initialize` |
+| What the headers say against what the body says | 400 with the error -32020 (below) | not looked at: the package knows none of these headers, and reads a request of 2026-07-28 without a header as an older one |
+| A body that is not JSON | 200 with the error -32700 | 400 with the error -32700 |
+| Several messages in one POST | answered together when all are of the older revisions; else 400 with the error -32600 | 400 with the error -32602 |
+| The answer | one JSON object; 202 and nothing for a notification | an event stream with one message; 202 and nothing for a notification |
+
+The Rust brain checks in this order, and the first check that fails answers:
+the size of the headers, `Origin`, `Host`, the token, the path, the method,
+the size of the body, and then the headers against the body. That last check
+(`mcp.rs`, `http_refusal`) is made before anything runs, because something
+between the caller and SkyNet, such as a tunnel, may decide by the headers
+what it lets through:
+
+- `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` are each there once at
+  most.
+- When the header and the body both name a revision, it is the same one. A
+  request of 2026-07-28 has the header.
+- A request of 2026-07-28 names its method in `Mcp-Method` and, for
+  `tools/call`, the tool in `Mcp-Name`: as it is, or in base64 between
+  `=?base64?` and `?=`. Both are compared letter for letter.
+- An `Mcp-Method` on a request of an older revision, which need not have one,
+  says what the body says, and so does an `Mcp-Name` on its `tools/call`. An
+  `Mcp-Name` on a request that calls no tool is not looked at: no part of
+  such a request is a name.
+- A request that comes under the header of 2026-07-28 names that revision in
+  its body, and holds what the revision asks for (400 with the error -32602).
+  A handshake may come under the header of any revision that is spoken.
+- A request of 2026-07-28, and one with `Mcp-Method` or `Mcp-Name`, is the
+  only message of its POST (400 with the error -32600).
+
+Because of the `Host` check, whatever stands in front of the Rust server must
+send one of this computer's names as `Host`. A tunnel or a reverse proxy that
+passes its own public name on, and a caller that reaches the PC under another
+name (from a container, for example), is answered 421, with the token too;
+before this check such a request was served. The answer is empty, and the
+server says why once on stderr. There is no setting yet that lets one more
+name in.
+
+A request that is taken is answered 200, also when the answer is an error of
+JSON-RPC (a tool that is not there, a method an older revision does not
+have); only a method that 2026-07-28 does not have is 404, with the error
+-32601 in the body. The Rust brain does not answer 406 to an `Accept` it
+does not like: that protects nothing, and a caller that works today could
+stop working.
+
+Where this was seen: the Rust column by `tests/mcp_e2e.rs`, which starts the
+program and talks to it over a real socket. The Python column was measured
+once, on 2027-01-02 on a Windows PC, by calling the server in process with
+the package named above. Of its rows, `tests/test_server.py` holds five: the
+page, the token, `Host`, a revision that is not spoken, and `Accept`.
 
 `models ollama|lmstudio|vllm|openai-compatible` asks the local server which
 models it serves: Ollama at `/api/tags`, the others at `<base URL>/models`
@@ -879,7 +1050,12 @@ All offline; every URL is http://127.0.0.1.
   scripted app: observe, elements, act, run_task, task_status, wait, decide,
   set_mode, stop, an egress refusal; finding the app's brain with no `SKYNET_PORT`; a
   control file with the wrong token refused; a brain that does not answer
-  reported as an error; stale control files swept; HTTP auth; doctor; run's
+  reported as an error; stale control files swept; HTTP auth; a request from
+  a page in a browser, or for another computer than this one, refused; a
+  client of MCP 2026-07-28 and one that shakes hands served at the same
+  address and by the same stdio program; a request whose headers and body
+  differ, or that asks in a revision nobody speaks, refused before anything
+  runs; the status of every other wrong request; doctor; run's
   refusals) and unit
   tests for the JSON-RPC handling, replay, notes and the timing table; a session's run log replayed (`tests/protocol.rs`).
 - `tests/owner_token.rs`: only the owner token turns confirmations off
@@ -944,6 +1120,11 @@ All offline; every URL is http://127.0.0.1.
   check that an opened app is in front (`_app_check`) is ported.
 - Deciders: Rust deciders take no `state` (MCP's), so System One's
   `context` is always `{}`.
+- MCP: this brain also speaks revision 2026-07-28, the one without a
+  handshake, which the Python brain's MCP package does not ("MCP 2026-07-28"
+  above). Over HTTP the two check different things, and this brain answers
+  with one JSON object where Python answers with an event stream ("What the
+  HTTP servers check").
 - ChatGPT plan (`chatgpt:`): on macOS and Linux a Codex CLI is trusted
   through POSIX owners and mode bits, as in Python. On Windows, where
   Python trusts none, the brain has its own rule (`codex_trust.rs`):

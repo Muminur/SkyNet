@@ -1,5 +1,6 @@
 //! The WebSocket listener (`server/__init__.py` Hub): loopback only, one
-//! session per connection at `/v1/session`. A connection has two threads: one
+//! session per connection at `/v1/session`, and none for a page in a browser
+//! (a handshake with an `Origin` header). A connection has two threads: one
 //! waits for the client's events, the other sends what the session queues, as
 //! soon as it is queued.
 
@@ -11,7 +12,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use skynet_protocol::SESSION_PATH;
-use tungstenite::handshake::server::{Request, Response};
+use tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tungstenite::http::StatusCode;
 use tungstenite::protocol::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Message, WebSocket};
@@ -154,6 +156,15 @@ fn connection_with(stream: TcpStream, cfg: Config, hub: Arc<Hub>, write_timeout:
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut path = String::new();
     let callback = |req: &Request, resp: Response| {
+        // A browser names the page that opens a WebSocket, in `Origin`, on
+        // every handshake; the apps send no such header. A page in the
+        // person's own browser can reach 127.0.0.1: it gets no session, as in
+        // the Python brain (`origins=[None]`).
+        if req.headers().contains_key("origin") {
+            let mut refused = ErrorResponse::new(None);
+            *refused.status_mut() = StatusCode::FORBIDDEN;
+            return Err(refused);
+        }
         path = req.uri().path().to_string();
         Ok(resp)
     };
@@ -264,7 +275,7 @@ fn pump(ws: &Mutex<WebSocket<TcpStream>>, socket: &TcpStream, session: &Arc<Sess
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::io::{BufRead, BufReader, Write};
 
     use serde_json::{Value, json};
 
@@ -400,6 +411,51 @@ mod tests {
             let _ = ended.send(());
         });
         end.recv_timeout(Duration::from_secs(10)).expect("it still waits for the client");
+    }
+
+    /// The head of the brain's answer to a WebSocket handshake that also
+    /// carries the header lines `more`; the brain's sessions; and its
+    /// connection thread, which tells when it ends. The socket stays open and
+    /// says nothing more.
+    fn handshake(more: &str) -> (String, Arc<Hub>, Receiver<()>, TcpStream) {
+        let (listener, hub) = (bind("127.0.0.1", 0).unwrap(), Arc::new(Hub::default()));
+        let addr = listener.local_addr().unwrap();
+        let (ended, end) = channel();
+        let h = hub.clone();
+        std::thread::spawn(move || {
+            connection_with(listener.accept().unwrap().0, Config::default(), h, LONG);
+            let _ = ended.send(());
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(LONG)).unwrap();
+        let ask = format!(
+            "GET {SESSION_PATH} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: abcdefghijklmnopqrstuw==\r\n{more}\r\n"
+        );
+        stream.write_all(ask.as_bytes()).unwrap();
+        let mut head = String::new();
+        let mut lines = BufReader::new(stream.try_clone().unwrap());
+        while lines.read_line(&mut head).is_ok_and(|n| n > 0) && !head.ends_with("\r\n\r\n") {}
+        (head, hub, end, stream)
+    }
+
+    /// A page in the person's own browser can open a WebSocket to 127.0.0.1,
+    /// and a browser names the page in `Origin` on every such handshake. The
+    /// apps (`clients/core`, the Mac app) send no such header. A page is
+    /// refused at the handshake: no session is made and no message is read.
+    #[test]
+    fn a_handshake_that_names_a_web_page_is_refused() {
+        // Also a page on this computer, and a page that hides its address.
+        for origin in ["https://example.invalid", "http://127.0.0.1:8765", "http://localhost", "null", ""] {
+            let (head, hub, end, _open) = handshake(&format!("Origin: {origin}\r\n"));
+            assert!(head.starts_with("HTTP/1.1 403 "), "{origin:?}: {head:?}");
+            // At once: it does not wait for a session.create that the page may send.
+            end.recv_timeout(Duration::from_secs(5)).expect("the connection ends with the refusal");
+            assert!(hub.sessions.lock().unwrap().is_empty(), "{origin:?}");
+        }
+        // A program that is no browser is taken as before.
+        let (head, _hub, _end, _open) = handshake("");
+        assert!(head.starts_with("HTTP/1.1 101 "), "{head:?}");
     }
 
     #[test]
