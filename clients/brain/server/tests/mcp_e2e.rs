@@ -1016,12 +1016,13 @@ fn http(port: u16, method: &str, auth: Option<&str>, body: &str) -> (u16, String
 fn http_with(port: u16, method: &str, auth: Option<&str>, more: &str, body: &str) -> (u16, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let auth = auth.map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
-    write!(
-        s,
+    let request = format!(
         "{method} /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{auth}{more}Content-Length: {}\r\n\r\n{body}",
         body.len()
-    )
-    .unwrap();
+    );
+    // In one piece: a server that refuses on the headers alone closes at once,
+    // and a body that came after that would cost this side the answer.
+    s.write_all(request.as_bytes()).unwrap();
     let mut resp = String::new();
     s.read_to_string(&mut resp).unwrap();
     let status = resp.split_whitespace().nth(1).unwrap().parse().unwrap();
