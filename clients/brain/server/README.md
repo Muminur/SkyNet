@@ -376,7 +376,7 @@ each agent can then do is in `docs/other-agents.md`.
 | Agent | Its own command | Its settings file, and what goes into it |
 |---|---|---|
 | `claude-code` | `claude mcp add --scope user skynet -- <exe> mcp` | none |
-| `codex` (the ChatGPT desktop app reads the same file) | `codex mcp add skynet -- <exe> mcp` | `~/.codex/config.toml`: `[mcp_servers.skynet]` with `command`, `args` and `tool_timeout_sec = 300` (Codex's own limit is 60 s; a `skynet_decide`, or one line of `skynet_act`, may take 300 s) |
+| `codex` (the ChatGPT desktop app reads the same file) | `codex mcp add skynet -- <exe> mcp` | `~/.codex/config.toml` (`config.toml` in `CODEX_HOME` when that is set): `[mcp_servers.skynet]` with `command`, `args` and `tool_timeout_sec = 300` (Codex's own limit is 60 s) |
 | `muse-code` | none: Meta documents no command that adds a server | `~/.config/muse/settings.json`: `"schema_version": 1` and `mcp_servers.skynet` with `transport` `stdio`, `command`, `args` and `mode` `optional` |
 | `cursor` | none | `.cursor/mcp.json`: `mcpServers.skynet` with `type` `stdio`, `command` and `args` |
 
@@ -385,6 +385,14 @@ each agent can then do is in `docs/other-agents.md`.
   backtick before a backtick, a `$`, and each character PowerShell takes for a
   double quote). Built for another system, it is one POSIX shell word in
   single quotes. A path that is not Unicode is an error.
+- The TOML and the JSON are ASCII: a character outside it is written by its
+  number (`\u00fc`), because Windows PowerShell reads a program's output
+  through a pipe or into a file in the console's code page. A command line
+  cannot be written that way, so one with such a character is followed by a
+  line that says to copy it from the window.
+- `tool_timeout_sec = 300` is the brain's own limit for a `skynet_decide` and
+  for a `skynet_act` with one line. A call with more lines may run longer
+  (60 s and 240 s a line, `control.rs`): Codex then gives up first.
 - `--json` prints one line of ASCII: a list with one object per agent (one
   object when an agent is named), each `{"agent", "command", "file",
   "snippet"}`. The last three are a string, or null where the agent has none.

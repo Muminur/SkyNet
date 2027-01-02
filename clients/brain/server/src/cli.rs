@@ -922,15 +922,19 @@ impl Shell {
     }
 }
 
-/// `text` as a TOML basic string.
+/// `text` as a TOML basic string, in ASCII. A character outside ASCII is
+/// written by its number (as `ascii_json` does for JSON): Windows PowerShell
+/// reads a program's output through a pipe, or into a file, in the console's
+/// code page, and would change it.
 fn toml_string(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => out.push_str(&format!("\\u{:04X}", c as u32)),
-            c => out.push(c),
+            ' '..='~' => out.push(c),
+            c if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push_str(&format!("\\U{:08x}", c as u32)),
         }
     }
     out + "\""
@@ -966,7 +970,8 @@ fn setups(agent: Option<&str>, exe: &Path, shell: Shell) -> Result<Vec<AgentSetu
         format!("this program's path is not valid Unicode, so no agent's settings can name it: {}", exe.display())
     })?;
     let word = shell.quote(path);
-    let json = Value::String(path.to_string());
+    // In ASCII, like the TOML: see `toml_string`.
+    let json = ascii_json(&Value::String(path.to_string()));
     let entry = |nth: usize, command, file, snippet, notes| {
         let (agent, name) = SETUP_AGENTS[nth];
         AgentSetup { agent, name, command, file, snippet, notes }
@@ -988,7 +993,8 @@ fn setups(agent: Option<&str>, exe: &Path, shell: Shell) -> Result<Vec<AgentSetu
                 toml_string(path)
             )),
             &[
-                "The ChatGPT desktop app and Codex's IDE extension read the same file.",
+                "The ChatGPT desktop app and Codex's IDE extension read the same file. With CODEX_HOME set, it is \
+                 config.toml in that folder.",
                 "The command does not write tool_timeout_sec: add that line yourself. Without it Codex ends a tool call \
                  after 60 seconds, and some of SkyNet's take longer.",
             ],
@@ -1033,6 +1039,13 @@ fn setup_text(list: &[AgentSetup], shell: Shell) -> String {
         out.push_str(&format!("\n{} (skynet-brain mcp setup {})\n", s.name, s.agent));
         if let Some(command) = &s.command {
             out.push_str(&format!("  Run in {}:\n    {command}\n", shell.name()));
+            // The settings blocks are ASCII; a command line cannot be.
+            if shell == Shell::PowerShell && !command.is_ascii() {
+                out.push_str(
+                    "  Copy that line from this window. Sent through a pipe or into a file, PowerShell may change its \
+                     characters that are not ASCII.\n",
+                );
+            }
         }
         if let (Some(file), Some(snippet)) = (s.file, &s.snippet) {
             let lead = if s.command.is_some() { "Or write into" } else { "Write into" };
@@ -1109,7 +1122,7 @@ mod tests {
     // ------------------------------------------------------------ mcp setup
 
     /// Where the installer puts this program for a made-up person.
-    const INSTALLED: &str = r"C:\Users\sam\AppData\Local\Programs\SkyNet\skynet-brain.exe";
+    const INSTALLED: &str = r"C:\Users\ana\AppData\Local\Programs\SkyNet\skynet-brain.exe";
 
     /// What PowerShell passes for a word in double quotes. A backtick keeps
     /// the character after it. A `$` or a quote without one would be read
@@ -1231,10 +1244,11 @@ mod tests {
         for path in [
             INSTALLED,
             r"C:\Program Files\Sky Net\skynet-brain.exe",
-            r"C:\Users\O'Brien\it's here\skynet-brain.exe",
-            r#"/home/sam/a "quoted" dir/back\slash/skynet-brain"#,
+            r"C:\Users\a\O'Brien\it's here\skynet-brain.exe",
+            r#"/opt/sky net/a "quoted" dir/back\slash/skynet-brain"#,
             r"C:\Users\a$b\$env:TEMP\$(whoami)\back`tick\`n\skynet-brain.exe",
-            "C:\\Users\\J\u{fc}rgen \u{201c}J\u{201d} \u{201e}x \u{2018}y\u{2019}\\skynet-brain.exe",
+            "C:\\Users\\a\\J\u{fc}rgen \u{201c}J\u{201d} \u{201e}x \u{2018}y\u{2019}\\skynet-brain.exe",
+            "/opt/\u{65e5}\u{672c}\u{8a9e} \u{1f600}/skynet-brain",
             r"\\server\share\Sky Net\skynet-brain.exe",
             "/tmp/a\ttab and a\u{7f}delete/skynet-brain",
         ] {
@@ -1255,6 +1269,11 @@ mod tests {
                 assert_eq!(muse["mcp_servers"]["skynet"]["command"], json!(path));
                 let cursor: Value = serde_json::from_str(setup_of(&list, "cursor").snippet.as_deref().unwrap()).unwrap();
                 assert_eq!(cursor["mcpServers"]["skynet"]["command"], json!(path));
+                // What goes into a settings file is ASCII, whatever the path holds:
+                // a pipe or a file keeps it whole in any code page.
+                for s in &list {
+                    assert!(s.snippet.as_deref().is_none_or(str::is_ascii), "{}: {:?}", s.agent, s.snippet);
+                }
                 // The command lines: the path is one word, and the shell changes nothing in it.
                 for (agent, before) in
                     [("claude-code", "claude mcp add --scope user skynet -- "), ("codex", "codex mcp add skynet -- ")]
@@ -1282,6 +1301,24 @@ mod tests {
         // The two model shells above read what they should.
         assert_eq!(powershell_reads("\"a`$b``c`\"d\""), "a$b`c\"d");
         assert_eq!(posix_reads(r"'it'\''s'"), "it's");
+    }
+
+    /// A settings block is written in ASCII. A command line cannot be, so
+    /// there a path with other characters comes with a word of warning.
+    #[test]
+    fn a_path_outside_ascii_is_whole_in_the_blocks_and_flagged_at_the_command_lines() {
+        let path = "C:\\Users\\a\\J\u{fc}rgen \u{1f600}\\skynet-brain.exe";
+        let text = setup_text(&setups(None, Path::new(path), Shell::PowerShell).unwrap(), Shell::PowerShell);
+        assert!(text.contains(r#"command = "C:\\Users\\a\\J\u00fcrgen \U0001f600\\skynet-brain.exe""#), "{text}");
+        assert!(text.contains(r#""command": "C:\\Users\\a\\J\u00fcrgen \ud83d\ude00\\skynet-brain.exe","#), "{text}");
+        assert_eq!(text.matches("Copy that line from this window.").count(), 2, "once for each command line: {text}");
+        // A plain path has no such line, and neither has a command line for a POSIX shell.
+        let plain = setup_text(&setups(None, Path::new(INSTALLED), Shell::PowerShell).unwrap(), Shell::PowerShell);
+        assert!(!plain.contains("Copy that line"), "{plain}");
+        let posix = setup_text(&setups(None, Path::new(path), Shell::Posix).unwrap(), Shell::Posix);
+        assert!(!posix.contains("Copy that line"), "{posix}");
+        // Codex's other place for its file is named.
+        assert!(plain.contains("With CODEX_HOME set, it is config.toml in that folder."), "{plain}");
     }
 
     #[test]
@@ -1312,7 +1349,7 @@ mod tests {
         let one: Value = serde_json::from_str(&mcp_setup_json(Some("muse-code"), exe).unwrap()).unwrap();
         assert_eq!(one, json!([list[2]]));
         // A name that is not ASCII stays whole.
-        let path = "C:\\Users\\J\u{fc}rgen\\skynet-brain.exe";
+        let path = "C:\\Users\\a\\J\u{fc}rgen\\skynet-brain.exe";
         let text = mcp_setup_json(Some("cursor"), Path::new(path)).unwrap();
         assert!(text.is_ascii(), "{text}");
         let told: Value = serde_json::from_str(&text).unwrap();

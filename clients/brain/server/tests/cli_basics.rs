@@ -643,12 +643,12 @@ foreach ($line in [System.IO.File]::ReadAllLines($env:SKYNET_TEST_LINES, [System
 #[test]
 fn powershell_takes_the_printed_path_as_one_word() {
     let paths = [
-        r"C:\Users\sam\AppData\Local\Programs\SkyNet\skynet-brain.exe",
+        r"C:\Users\ana\AppData\Local\Programs\SkyNet\skynet-brain.exe",
         r"C:\Program Files\Sky Net\skynet-brain.exe",
-        r"C:\Users\O'Brien\it's here\skynet-brain.exe",
+        r"C:\Users\a\O'Brien\it's here\skynet-brain.exe",
         r"C:\Users\a$b\$env:TEMP\$(whoami)\skynet-brain.exe",
-        r"C:\Users\back`tick\`n`0\skynet-brain.exe",
-        "C:\\Users\\J\u{fc}rgen \u{201c}J\u{201d} \u{201e}x \u{2018}y\u{2019}\\skynet-brain.exe",
+        r"C:\Users\a\back`tick\`n`0\skynet-brain.exe",
+        "C:\\Users\\a\\J\u{fc}rgen \u{201c}J\u{201d} \u{201e}x \u{2018}y\u{2019}\\skynet-brain.exe",
         r"C:\Users\a;b&c(d)e,f{g}@h#i %TEMP% ^ !\skynet-brain.exe",
         r"\\server\share\Sky Net\skynet-brain.exe",
     ];

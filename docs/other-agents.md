@@ -23,14 +23,14 @@ If PowerShell does not find `skynet-brain`, write the whole path: `& "$env:LOCAL
 
 A `skynet-brain` up to version 0.3.1 does not know `mcp setup`. It starts the MCP server instead and waits: end it with Ctrl+C, and use the lines on this page.
 
-The examples below use the path of a made-up person, `C:\Users\sam`. `mcp setup` prints yours.
+The examples below use the path of a made-up person, `C:\Users\ana`. `mcp setup` prints yours. In a settings block it writes a character that is not ASCII by its number, such as `\u00fc` for `ü`: the file means the same character, and the block stays whole when you send it through a pipe or into a file. A command line cannot be written that way. If your path has such characters, copy the command line from the window.
 
 ## Claude Code
 
 **Connect.** `skynet-brain mcp setup claude-code` prints this line with your path. Run it in PowerShell:
 
 ```powershell
-claude mcp add --scope user skynet -- "C:\Users\sam\AppData\Local\Programs\SkyNet\skynet-brain.exe" mcp
+claude mcp add --scope user skynet -- "C:\Users\ana\AppData\Local\Programs\SkyNet\skynet-brain.exe" mcp
 ```
 
 - `--scope user` is for all your projects. Without it Claude Code adds SkyNet for the current folder only.
@@ -54,26 +54,26 @@ Source: Anthropic's pages for Claude Code, [MCP](https://code.claude.com/docs/en
 
 ## Codex, and the ChatGPT desktop app
 
-Codex, the ChatGPT desktop app and Codex's IDE extension read the same settings file, `~/.codex/config.toml`. One setup serves all three.
+Codex, the ChatGPT desktop app and Codex's IDE extension read the same settings file, `~/.codex/config.toml`. One setup serves all three. With `CODEX_HOME` set, the file is `config.toml` in that folder.
 
 **Connect.** `skynet-brain mcp setup codex` prints both ways with your path. Either run the command:
 
 ```powershell
-codex mcp add skynet -- "C:\Users\sam\AppData\Local\Programs\SkyNet\skynet-brain.exe" mcp
+codex mcp add skynet -- "C:\Users\ana\AppData\Local\Programs\SkyNet\skynet-brain.exe" mcp
 ```
 
 and then add the line `tool_timeout_sec = 300` under `[mcp_servers.skynet]` in `~/.codex/config.toml`. Or write the whole block into that file yourself:
 
 ```toml
 [mcp_servers.skynet]
-command = "C:\\Users\\sam\\AppData\\Local\\Programs\\SkyNet\\skynet-brain.exe"
+command = "C:\\Users\\ana\\AppData\\Local\\Programs\\SkyNet\\skynet-brain.exe"
 args = ["mcp"]
 tool_timeout_sec = 300
 ```
 
 - In this file a backslash inside double quotes is written twice.
-- `tool_timeout_sec` is how long Codex waits for one tool call. Without the line it is 60 seconds. `skynet_wait` alone may wait 50 seconds, and `skynet_act` with several lines, `skynet_decide` and `skynet_stop` can take longer. The command does not write this line.
-- A call that takes longer than that ends in Codex. SkyNet may still be running it: ask with `skynet_tasks`, or stop it with `skynet_stop`.
+- `tool_timeout_sec` is how long Codex waits for one tool call. Without the line it is 60 seconds. `skynet_wait` alone may wait 50 seconds, and `skynet_stop`, `skynet_decide` and `skynet_act` can take longer. The command does not write this line.
+- 300 seconds is as long as SkyNet itself waits for `skynet_decide` and for a `skynet_act` with one line. A `skynet_act` with more lines may take longer, when you are asked about several of them: SkyNet allows 60 seconds and 240 more for each line. Then Codex gives up on the call at 300 seconds while SkyNet goes on. Look with `skynet_observe`, or end it with `skynet_stop`. Send few lines in one call, or set a larger number.
 
 **Check that it worked.** `codex mcp list` names `skynet`. In Codex, `/mcp` shows the servers that are connected. In the ChatGPT desktop app, type `/mcp` where you write your message.
 
@@ -96,7 +96,7 @@ Muse Code is Meta's agent for the terminal (the command `muse`).
   "mcp_servers": {
     "skynet": {
       "transport": "stdio",
-      "command": "C:\\Users\\sam\\AppData\\Local\\Programs\\SkyNet\\skynet-brain.exe",
+      "command": "C:\\Users\\ana\\AppData\\Local\\Programs\\SkyNet\\skynet-brain.exe",
       "args": ["mcp"],
       "mode": "optional"
     }
@@ -130,7 +130,7 @@ Source: Meta's pages for Muse Code, [extending](https://dev.meta.ai/docs/muse-co
   "mcpServers": {
     "skynet": {
       "type": "stdio",
-      "command": "C:\\Users\\sam\\AppData\\Local\\Programs\\SkyNet\\skynet-brain.exe",
+      "command": "C:\\Users\\ana\\AppData\\Local\\Programs\\SkyNet\\skynet-brain.exe",
       "args": ["mcp"]
     }
   }
@@ -195,5 +195,5 @@ The rules are the same as for your own requests.
 
 - The commands and settings on this page come from each agent's own documentation, read on 2 January 2027. The links are in each section.
 - Tests check what `mcp setup` prints: the TOML and the JSON are read back and give the same path, also for a path with spaces, quotes and backslashes, and Windows PowerShell's own parser reads the two command lines and takes the path as one word. They ran on a real PC and on GitHub's machine.
-- On the real PC the program was also run once from a folder with a space, a quote, a `$` and a backtick in its name. Python's own TOML and JSON readers gave that path back, and PowerShell passed it to a program as one argument, unchanged.
+- On the real PC the program was also run from a folder with a space, a quote, a `$` and a backtick in its name, and from one with characters that are not ASCII. Both times Python's own TOML and JSON readers gave that path back, also from text that PowerShell had read through a pipe, and PowerShell passed the path to a program as one argument, unchanged.
 - No test starts a real agent. Nobody has run these steps with Codex, the ChatGPT desktop app, Muse Code or Cursor for this page. The check a person does with Claude Code is a row in [owner-checks.md](owner-checks.md): "Another program uses SkyNet (MCP)".
