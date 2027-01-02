@@ -739,7 +739,7 @@ fn powershell_takes_the_printed_path_as_one_word() {
         "C:\\Users\\a\\J\u{fc}rgen \u{201c}J\u{201d} \u{201e}x \u{2018}y\u{2019}\\skynet-brain.exe",
         r"C:\Users\a;b&c(d)e,f{g}@h#i %TEMP% ^ !\skynet-brain.exe",
         r"\\server\share\Sky Net\skynet-brain.exe",
-        r"C:\Users\R&D\AppData\Local\Programs\SkyNet\skynet-brain.exe",
+        r"C:\Users\r&d\AppData\Local\Programs\SkyNet\skynet-brain.exe",
         r"C:\Users\%OS%\skynet-brain.exe",
     ];
     let agents: [(&str, &[&str]); 2] =
