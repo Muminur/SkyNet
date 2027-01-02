@@ -16,7 +16,7 @@
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="The SkyNet logo and the words: You talk. It clicks. Open-source desktop automation agent.">
-<meta property="article:modified_time" content="2026-12-24">
+<meta property="article:modified_time" content="2027-01-02">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://muminur.github.io/SkyNet/og.png">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
@@ -32,7 +32,7 @@
       "@id": "https://muminur.github.io/SkyNet/what-leaves-your-computer/",
       "url": "https://muminur.github.io/SkyNet/what-leaves-your-computer/",
       "datePublished": "2026-12-16",
-      "dateModified": "2026-12-24",
+      "dateModified": "2027-01-02",
       "image": "https://muminur.github.io/SkyNet/og.png",
       "author": {
         "@type": "Person",
@@ -56,7 +56,7 @@
           "name": "Does SkyNet have telemetry?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "No. SkyNet sends nothing to its authors. Timing logs stay on your computer. Your screen, voice and requests go only to the model providers you configure. On Windows, SkyNet also connects to Hugging Face when it downloads a speech model, and to GitHub when you check for updates."
+            "text": "No. SkyNet sends nothing to its authors. Timing logs stay on your computer. Your screen, voice and requests go only to the model providers you configure. On Windows and on a Mac, SkyNet also connects to Hugging Face when it downloads a speech model, and to GitHub to check for an update or download one. It checks only when you choose it, or once a day if you turn that on, and downloads an update only when you say so."
           }
         },
         {
@@ -100,14 +100,14 @@
 <main>
 <article class="wrap">
   <h1>What leaves your computer</h1>
-  <p class="dateline">Updated 29 Dec 2026. The notes for Windows come first; the rest describes the macOS app, from the code on the main branch.</p>
+  <p class="dateline">Updated 2 Jan 2027. The notes for Windows come first; the rest describes the macOS app, from the code on the main branch.</p>
 
   <div class="verdict">
     <strong>Short answer</strong>
-    <p>SkyNet sends your request and three kinds of data, and only to the model providers you pick: <b>screen frames</b>, <b>your voice</b> while you talk to it, and <b>accessibility text</b> (button and field names) of the app it works in. There is no telemetry: nothing goes to SkyNet's authors, and timing logs stay on your computer. With a local planner, the offline decision model and typed requests, nothing leaves your machine (<a href="#local">how</a>).</p>
+    <p>SkyNet sends your request and three kinds of data, and only to the model providers you pick: <b>screen frames</b>, <b>your voice</b> while you talk to it, and <b>accessibility text</b> (the names of buttons and fields, and the text in fields) of the app it works in. There is no telemetry: nothing goes to SkyNet's authors, and timing logs stay on your computer. With a local planner, the offline decision model and typed requests, nothing leaves your machine (<a href="#local">how</a>).</p>
   </div>
 
-  <p><b>On Windows,</b> the main platform, some details differ. SkyNet shares your screen (or, in Background, only the app you pick) only while a request runs or Live is on. Your API keys are in Windows Credential Manager. With on-device speech (Parakeet), your voice is turned into text on your PC. SkyNet also connects to Hugging Face when it downloads a speech model, and to GitHub when you check for updates. More in the README: <a href="https://github.com/Muminur/SkyNet#-safety-and-privacy">Safety and privacy</a>.</p>
+  <p><b>On Windows,</b> the main platform, some details differ. SkyNet shares your screen (or, in Background, only the app you pick) only while a request runs or Live is on. Your API keys are in Windows Credential Manager. With on-device speech (Parakeet), your voice is turned into text on your PC. On Windows and on a Mac, SkyNet also connects to Hugging Face when it downloads a speech model, and to GitHub to check for an update or download one. It checks only when you choose it, or once a day if you turn that on, and downloads an update only when you say so. More in the README: <a href="https://github.com/Muminur/SkyNet#-safety-and-privacy">Safety and privacy</a>.</p>
 
   <p><b>On Linux,</b> the command-line client (a preview) shares the whole screen by default while it runs, or only one app with <code>--private NAME</code>.</p>
 
@@ -125,7 +125,7 @@
   <p>In the app, the microphone is open only while you hold the talk shortcut (Control+Space by default). The clip goes to a speech-to-text provider, by default OpenAI (<code>gpt-4o-mini-transcribe</code>); Gemini or any OpenAI-compatible transcription server can be set instead. In Live mode (a preview, off by default) the Live model hears you continuously while Live is on.</p>
 
   <h3>Accessibility text</h3>
-  <p>When a target app is set, SkyNet reads that app's accessibility tree into a numbered list of on-screen elements (role, name, a short value, position) so the model can press a button by number instead of guessing pixels. Only that app's process is read, password fields are never listed, and elements outside the captured frame are dropped, so nothing the screenshot does not show reaches a model this way. In Live mode, the <code>find</code> tool reads the target app (or, with no target, the frontmost app) to match the thing you described.</p>
+  <p>When a target app is set, SkyNet reads that app's accessibility tree into a numbered list of on-screen elements (role, name, a short value, position) so the model can press a button by number instead of guessing pixels. Only that app's process is read, a field that the system reports as a password field is never listed, and elements outside the captured frame are dropped. Text that the screenshot does not show (a field that is scrolled away or covered, or a hidden copy of a password) can still be in this list: see <a href="https://github.com/Muminur/SkyNet/blob/main/SECURITY.md#what-the-project-guarantees">the security policy</a>. In Live mode, the <code>find</code> tool reads the target app (or, with no target, the frontmost app) to match the thing you described.</p>
 
   <h2>Per role</h2>
   <p>SkyNet uses up to six model roles. Each one is a separate setting, so each can be a different provider or a local model.</p>
@@ -155,7 +155,7 @@
       <tr><th>OpenRouter</th><td>Planner (default route), decision model</td><td>Yes</td><td>No</td><td>Yes, as planner</td></tr>
       <tr><th>DeepSeek</th><td>Planner, and speech to text if you set it</td><td>Yes</td><td>Yes, for speech to text</td><td>Yes, as planner</td></tr>
       <tr><th>Groq</th><td>Planner, speech to text</td><td>Yes, as planner</td><td>Yes, for speech to text</td><td>Yes, as planner</td></tr>
-      <tr><th>Mistral</th><td>Planner, only if you pick it (after version 0.3.1)</td><td>Yes</td><td>No</td><td>Yes</td></tr>
+      <tr><th>Mistral</th><td>Planner, only if you pick it</td><td>Yes</td><td>No</td><td>Yes</td></tr>
       <tr><th>TypeSafe (Jev)</th><td>Decision model, only if you pick it</td><td>Yes, the current frame</td><td>No</td><td>No</td></tr>
       <tr><th>Local: Ollama, LM Studio, vLLM</th><td>Planner</td><td colspan="3">Stays on your machine</td></tr>
     </tbody>
@@ -179,7 +179,7 @@
   <section class="faq">
   <h2>FAQ</h2>
   <h3>Does SkyNet have telemetry?</h3>
-  <p>No. SkyNet sends nothing to its authors. Timing logs stay on your computer. Your screen, voice and requests go only to the model providers you configure. On Windows, SkyNet also connects to Hugging Face when it downloads a speech model, and to GitHub when you check for updates.</p>
+  <p>No. SkyNet sends nothing to its authors. Timing logs stay on your computer. Your screen, voice and requests go only to the model providers you configure. On Windows and on a Mac, SkyNet also connects to Hugging Face when it downloads a speech model, and to GitHub to check for an update or download one. It checks only when you choose it, or once a day if you turn that on, and downloads an update only when you say so.</p>
   <h3>Can SkyNet run with nothing leaving my Mac?</h3>
   <p>Yes: use a local planner model, the offline <code>local</code> decision model, type your requests instead of speaking, and leave Live mode off. Voice is transcribed by a speech-to-text provider, OpenAI by default in the macOS app; on Windows, on-device speech keeps it on your PC.</p>
   <h3>Where are my API keys stored?</h3>

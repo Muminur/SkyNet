@@ -447,9 +447,12 @@ once its progress window closes (or at the next sign-in with
 launch at login on). Older downloads are removed at the next start.
 `update.rs` decides everything (tested with a fake GitHub, offline);
 `update_win.rs` is WinHTTP, CNG SHA-256, starting the setup and the card. Signatures
-are verified with Ed25519 (`ed25519-dalek`). `update_keys.json` has no
-public key yet, so until one ships the card says this build cannot verify
-updates and no update is offered.
+are verified with Ed25519 (`ed25519-dalek`). `update_keys.json` has one
+public key since 0.4.0, the first release built with it. A build without a
+key (0.3.1 and older) says on the card that it cannot verify updates, asks
+GitHub nothing and offers no update. No update has been installed with the
+real key yet; the owner signs each release after it is published
+([the update key](installer/README.md#the-update-key)).
 
 **Closing for an installer.** When the setup (through Windows' Restart
 Manager), a sign-out or a shutdown asks SkyNet to close, it does what Quit
@@ -471,7 +474,7 @@ MSI upgrades in place. Uninstalling (Settings > Apps) removes the program,
 the shortcut and the launch at login item, and keeps the settings
 (`%APPDATA%\SkyNet`), the log and the API keys in Credential Manager.
 
-`SkyNet-Setup.exe` (about 24 MB) chains that MSI with the optional
+`SkyNet-Setup.exe` (about 25 MB) chains that MSI with the optional
 Parakeet v3 speech model (about 670 MB, downloaded and checked file by
 file); it is the one Windows file a release has. `build-setup.ps1` can also
 build `SkyNet-Setup-Offline.exe` (about 471 MB), which carries the model inside
@@ -554,7 +557,7 @@ with fakes; `cargo test -p skynet-windows --test capture_check -- --ignored
 SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models
 from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks
 that it finished (2026-12-22); which features that used was not
-recorded. The code that is new in 0.3.0 and 0.3.1 has not been run with real
+recorded. The code that is new since 0.2.0 has not been run with real
 apps, a real microphone or real providers. Before the author's own run, the 0.2.0
 setup was installed, started and looked through on Windows 11 (by 2026-12-21). Every other recorded real-PC result is
 from an earlier build (the installed app, on Windows 10) or from the repo's

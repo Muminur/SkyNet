@@ -171,8 +171,15 @@ def test_empty_or_missing_key_list_means_no_verified_updates_and_no_request(gh, 
         update.download("0.2.0", tmp_path / "dl", "macos-arm64", feed(gh, keys))
 
 
-def test_shipped_key_file_is_valid():
-    assert isinstance(update.load_keys(), list)
+def test_the_shipped_key_list_holds_the_update_key():
+    """A build with an empty list can never update itself, and nothing else
+    would notice: no key is a valid state of the code.
+
+    When a key is added or retired, change the ids here in the same pull
+    request, in the order of the file (clients/app/installer/README.md, "The update key")."""
+    entries = json.loads(update.KEYS_FILE.read_text(encoding="utf-8"))["keys"]
+    assert [e["id"] for e in entries] == ["2027-01"]
+    assert [len(k) for k in update.load_keys()] == [32]  # one length for each id
 
 
 def test_damaged_key_file_refused(tmp_path):
