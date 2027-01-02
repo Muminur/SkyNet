@@ -333,6 +333,7 @@ interrupted.
 skynet-brain --version                    # prints "skynet-brain <version>" (-V); --help or <command> --help prints the usage (-h)
 skynet-brain mcp                          # stdio
 SKYNET_MCP_TOKEN=<32+ chars> skynet-brain mcp --http 127.0.0.1:8766   # POST /mcp, Bearer token
+skynet-brain mcp setup [claude-code|codex|muse-code|cursor] [--json]  # prints how to connect an agent; changes no file, starts no program
 skynet-brain models openrouter|vercel [--refresh] [--all] [--json]    # a public model catalog
 skynet-brain models ollama|lmstudio|vllm|openai-compatible [--json]   # what a local server serves
 skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]
@@ -413,6 +414,48 @@ have a handshake. Nothing else of the two servers is compared.
   away (over stdio: a `notifications/cancelled`, or stdin closed). A task whose plan still runs
   is active, whatever the model called it. At most 8 calls wait at a time; one more is refused at once. Over stdio
   the calls after it wait their turn, `skynet_stop` excepted.
+
+`mcp setup` (`cli.rs`, `mcp_setup`) prints what makes an agent on this
+computer start this very program (`std::env::current_exe`) with `mcp`, for
+one agent or for all four. It writes no file and starts no program; what
+each agent can then do is in `docs/other-agents.md`.
+
+| Agent | Its own command | Its settings file, and what goes into it |
+|---|---|---|
+| `claude-code` | `claude mcp add --scope user skynet -- <exe> mcp` | none |
+| `codex` (the ChatGPT desktop app reads the same file) | `codex mcp add skynet -- <exe> mcp` | `~/.codex/config.toml` (`config.toml` in `CODEX_HOME` when that is set): `[mcp_servers.skynet]` with `command`, `args` and `tool_timeout_sec = 300` (Codex's own limit is 60 s) |
+| `muse-code` | none: Meta documents no command that adds a server | `~/.config/muse/settings.json`: `"schema_version": 1` and `mcp_servers.skynet` with `transport` `stdio`, `command`, `args` and `mode` `optional` |
+| `cursor` | none | `.cursor/mcp.json`: `mcpServers.skynet` with `type` `stdio`, `command` and `args` |
+
+- The path is written as each format needs it: a TOML basic string, a JSON
+  string, and in a command line one PowerShell word (double quotes, with a
+  backtick before a backtick, a `$`, and each character PowerShell takes for a
+  double quote). Built for another system, it is one POSIX shell word in
+  single quotes. A path that is not Unicode is an error.
+- The TOML and the JSON are ASCII: a character outside it is written by its
+  number (`\u00fc`), because Windows PowerShell reads a program's output
+  through a pipe or into a file in the console's code page. A command line
+  cannot be written that way, so one with such a character is followed by a
+  line that says to copy it from the window.
+- `tool_timeout_sec = 300` is the brain's own limit for a `skynet_decide` and
+  for a `skynet_act` with one line. A call with more lines may run longer
+  (60 s and 240 s a line, `control.rs`): Codex then gives up first.
+- Where `claude` or `codex` is a batch file (npm installs `claude.cmd`), cmd
+  reads the line once more after PowerShell. A path with one of
+  `& | < > ^ % !` may be cut or changed there, and a part of it may run as a
+  command. We know no quoting that is right for a batch file and a real program
+  alike, so for such a path both command lines come with a warning, and Claude Code gets
+  a block for a project's `.mcp.json` too.
+- `--json` prints one line of ASCII: a list with one object per agent (one
+  object when an agent is named), each `{"agent", "command", "command_note",
+  "file", "snippet"}`. The last four are a string, or null where the agent has
+  none. `command_note` is the warning above: with it `command` is null, and
+  `file` and `snippet` are there instead. The app's Settings are to read this:
+  the shape stays.
+- Exit 0; 2 for an agent it does not know (the error lists the four) or an
+  argument it does not take. No setting is read, so a config that cannot be
+  read does not matter here.
+- The Python brain has no `mcp setup`.
 
 Which brain it talks to: with `SKYNET_PORT` set, the one on that port.
 Without it (the `claude mcp add` setup in the repository README) it
@@ -942,7 +985,7 @@ desktop is on record (see `docs/windows-verification.md`).
 | `wsclient.rs` | `websockets` client (ws:// and wss://) |
 | `egress.rs` | `safety/egress.py` |
 | `control.rs`, `mcp.rs` | `server/__init__.py` control channel, `mcp/__init__.py` |
-| `cli.rs` | `cli.py` (doctor, notes, replay, bench, run) |
+| `cli.rs` | `cli.py` (doctor, notes, replay, bench, run); `mcp setup` is here only |
 | `speech.rs`, `speech_onnx.rs` | onnx-asr's front ends and decoders (on-device speech) |
 
 ## Tests
@@ -1036,6 +1079,11 @@ All offline; every URL is http://127.0.0.1.
 - `tests/cli_basics.rs`: `--version` and `--help`, `doctor` (the voice the
   app saved, the Live lines), `run` without a client, and `models` for a
   server on this computer (a loopback mock or a port nothing listens on).
+  `mcp setup` in an empty home and an empty working folder leaves both
+  empty, and on Windows PowerShell's own parser reads the command lines it
+  prints (as data, never run) and takes the path as one word, also a path
+  with spaces, quotes, `$` or a backtick. A batch file that stands in for
+  npm's `claude.cmd` gets each path that comes without a warning whole.
 - `tests/notes_lock.rs`: the lock file of the per-app notes: one writer at a
   time, none left behind. `tests/version_info.rs`: `skynet-brain.exe` carries
   a version resource.

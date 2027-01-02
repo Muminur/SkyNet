@@ -1,6 +1,7 @@
 //! The command line of `skynet-brain`: `--version` and `--help`, `doctor` (the
 //! voice the SkyNet app saved, and the on-device model it suggests), `run`
-//! without a client, and `models` of a server running on this computer.
+//! without a client, `models` of a server running on this computer, and
+//! `mcp setup`, which prints, reads no settings and changes nothing.
 //! The brain runs as a child process with a temporary home (and a temporary
 //! %APPDATA%: the app's settings read here are made up); every server it
 //! asks is a loopback mock or a port nothing listens on.
@@ -484,4 +485,291 @@ fn the_public_catalogs_and_unknown_vendors_are_as_they_were() {
     assert_eq!(code, Some(2), "{out}");
     assert!(err.starts_with("usage: skynet-brain"), "{err}");
     let _ = std::fs::remove_dir_all(home);
+}
+
+// ------------------------------------------------------------ mcp setup
+
+/// `mcp setup` in a home and a working folder that are both empty, with every
+/// place an agent keeps its settings pointed into that home.
+fn setup(home: &Path, work: &Path, a: &[&str]) -> (Option<i32>, String, String) {
+    let mut c = brain(home);
+    c.args(["mcp", "setup"]).args(a).current_dir(work);
+    for (name, folder) in [("XDG_CONFIG_HOME", ".config"), ("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude")] {
+        c.env(name, home.join(folder));
+    }
+    run(c)
+}
+
+#[test]
+fn mcp_setup_changes_no_file() {
+    let (home, work) = (home(), home());
+    let me = std::fs::canonicalize(env!("CARGO_BIN_EXE_skynet-brain")).unwrap();
+    let same_file = |told: &Value| std::fs::canonicalize(told.as_str().unwrap()).ok() == Some(me.clone());
+
+    // For a person: every agent, with the place of this very program.
+    let (code, text, err) = setup(&home, &work, &[]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{text}");
+    for agent in ["claude-code", "codex", "muse-code", "cursor"] {
+        assert!(text.contains(&format!("(skynet-brain mcp setup {agent})")), "{agent}: {text}");
+    }
+    assert!(text.contains("claude mcp add --scope user skynet -- "), "{text}");
+    assert!(text.contains("[mcp_servers.skynet]") && text.contains("\"mcpServers\""), "{text}");
+
+    // For a program: the same, and each file's text names this program.
+    let (code, out, err) = setup(&home, &work, &["--json"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    let all: Value = serde_json::from_str(&out).unwrap();
+    let list = all.as_array().unwrap();
+    assert_eq!(list.len(), 4, "{all}");
+    let muse: Value = serde_json::from_str(list[2]["snippet"].as_str().unwrap()).unwrap();
+    assert!(same_file(&muse["mcp_servers"]["skynet"]["command"]), "{muse}");
+    let cursor: Value = serde_json::from_str(list[3]["snippet"].as_str().unwrap()).unwrap();
+    assert!(same_file(&cursor["mcpServers"]["skynet"]["command"]), "{cursor}");
+    for told in list {
+        let mut keys: Vec<&str> = told.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["agent", "command", "command_note", "file", "snippet"], "{told}");
+    }
+
+    // One agent, an agent it does not know, and its usage.
+    for agent in ["claude-code", "codex", "muse-code", "cursor"] {
+        let (code, one, _) = setup(&home, &work, &[agent]);
+        assert_eq!(code, Some(0), "{agent}");
+        assert!(one.contains(&format!("(skynet-brain mcp setup {agent})")), "{one}");
+        assert_eq!(one.matches("(skynet-brain mcp setup ").count(), 1, "{agent} alone:\n{one}");
+        for line in one.lines() {
+            assert!(text.lines().any(|l| l == line), "{agent} alone is its part of the whole: {line}");
+        }
+        let (code, one, _) = setup(&home, &work, &[agent, "--json"]);
+        assert_eq!(code, Some(0), "{agent}");
+        let one: Value = serde_json::from_str(&one).unwrap();
+        assert_eq!(one.as_array().map(Vec::len), Some(1), "{one}");
+        assert_eq!(one[0]["agent"], json!(agent));
+    }
+    let (code, out, err) = setup(&home, &work, &["copilot"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert_eq!(err.trim(), "no setup for \"copilot\"; pick one of: claude-code, codex, muse-code, cursor");
+    let (code, out, _) = setup(&home, &work, &["--help"]);
+    assert_eq!(
+        (code, out.trim()),
+        (Some(0), "usage: skynet-brain mcp setup [claude-code|codex|muse-code|cursor] [--json]")
+    );
+    let (_, help, _) = args(&home, &["--help"]);
+    assert!(help.contains("skynet-brain mcp setup [claude-code|codex|muse-code|cursor] [--json]"), "{help}");
+
+    // Nothing was written: not where the agents keep their settings, not where it ran.
+    for (name, folder) in [("the home folder", &home), ("the working folder", &work)] {
+        let left: Vec<PathBuf> = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()).collect();
+        assert!(left.is_empty(), "{name} is no longer empty: {left:?}");
+    }
+    let _ = std::fs::remove_dir_all(home);
+    let _ = std::fs::remove_dir_all(work);
+}
+
+/// `mcp setup` needs no setting, so none is read: one that is wrong does not
+/// keep a person, or the app's Settings, from an answer.
+#[test]
+fn mcp_setup_answers_whatever_the_settings_are() {
+    let (home, work) = (home(), home());
+    let user = home.join(".config").join("skynet").join("config.toml");
+    let local = work.join("skynet.toml");
+    std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+    std::fs::write(&user, "x = [").unwrap();
+    std::fs::write(&local, "provider = ").unwrap();
+    let with = |a: &[&str]| {
+        let mut c = brain(&home);
+        c.args(a).current_dir(&work).env("SKYNET_RING_SIZE", "0");
+        run(c)
+    };
+    let (code, _, err) = with(&["notes", "list"]);
+    assert_eq!(code, Some(2), "these settings stop a command that reads them: {err}");
+
+    let (code, out, err) = with(&["mcp", "setup", "--json"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    let all: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(all.as_array().map(Vec::len), Some(4), "{all}");
+    let (code, out, err) = with(&["mcp", "setup", "codex"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(out.contains("[mcp_servers.skynet]"), "{out}");
+
+    // Both folders hold what they held.
+    let names = |dir: &Path| -> Vec<_> { std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect() };
+    assert_eq!((names(&home), names(&home.join(".config"))), (vec![".config".into()], vec!["skynet".into()]));
+    assert_eq!((names(user.parent().unwrap()), names(&work)), (vec!["config.toml".into()], vec!["skynet.toml".into()]));
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), "x = [");
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "provider = ");
+    let _ = std::fs::remove_dir_all(home);
+    let _ = std::fs::remove_dir_all(work);
+}
+
+/// The line that adds SkyNet to `agent` (`claude` or `codex`), as a person sees it.
+#[cfg(windows)]
+fn command_line(text: &str, agent: &str) -> String {
+    let start = format!("{agent} mcp add ");
+    text.lines().map(str::trim).find(|l| l.starts_with(&start)).unwrap_or_else(|| panic!("{agent}: {text}")).to_string()
+}
+
+/// What a `claude.cmd` gets when Windows PowerShell runs each printed line:
+/// PowerShell reads the line, and then cmd reads it again. The batch file
+/// stands in for the one npm makes, which hands `%*` on to a program.
+#[cfg(windows)]
+#[test]
+fn a_path_without_a_warning_reaches_a_batch_file_whole() {
+    let dir = home();
+    std::fs::write(dir.join("claude.cmd"), "@echo %*\r\n").unwrap();
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let told = |path: &str| {
+        let one: Value = serde_json::from_str(&skynet_brain::cli::mcp_setup_json(Some("claude-code"), Path::new(path)).unwrap()).unwrap();
+        one[0]["command_note"].is_string()
+    };
+    let arrives = |path: &str| {
+        let text = skynet_brain::cli::mcp_setup(Some("claude-code"), Path::new(path)).unwrap();
+        let done = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Invoke-Expression $env:SKYNET_TEST_LINE"])
+            .env("SKYNET_TEST_LINE", command_line(&text, "claude"))
+            // No real `claude` can be found.
+            .env("PATH", std::env::join_paths([&dir, &system]).unwrap())
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let got = String::from_utf8_lossy(&done.stdout).trim().replace('"', "");
+        assert!(got.starts_with("mcp add --scope user skynet -- "), "{path}: {got}{}", String::from_utf8_lossy(&done.stderr));
+        got == format!("mcp add --scope user skynet -- {path} mcp")
+    };
+    // Every other sign of ASCII that a Windows name may hold, without a space and with one.
+    for path in [
+        r"C:\Users\ana\AppData\Local\Programs\SkyNet\skynet-brain.exe",
+        r"C:\Users\a;b,c=d(e)f'g{h}i@j#k~l+m[n]o-p_q$r`s\skynet-brain.exe",
+        r"C:\Users\a ;b,c=d(e)f'g{h}i@j#k~l+m[n]o-p_q$r`s\skynet-brain.exe",
+    ] {
+        assert!(!told(path), "{path}");
+        assert!(arrives(path), "{path}");
+    }
+    // Two that do no harm here and do not arrive: the warning is about a real thing.
+    for path in [r"C:\Users\a^b\skynet-brain.exe", r"C:\Users\%OS%\skynet-brain.exe", r"C:\Users\a %OS%\skynet-brain.exe"] {
+        assert!(!arrives(path), "{path}");
+        assert!(told(path), "{path}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// One line as Windows PowerShell's own parser read it.
+#[cfg(windows)]
+struct Parsed {
+    /// Parse errors.
+    errors: usize,
+    /// Commands in the line.
+    commands: usize,
+    /// Each word of the first command: its kind and its text. Kind `s` is a
+    /// constant word, in which PowerShell expands nothing.
+    words: Vec<(char, String)>,
+}
+
+/// What Windows PowerShell's own parser makes of each line. The lines are
+/// parsed as data and never run.
+#[cfg(windows)]
+fn powershell_words(lines: &[String]) -> Vec<Parsed> {
+    let dir = home();
+    let file = dir.join("lines.txt");
+    std::fs::write(&file, lines.join("\n")).unwrap();
+    // One argument of powershell.exe: no double quote in it. Its answer is
+    // digits only (UTF-16 numbers), whatever the console's code page is.
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+foreach ($line in [System.IO.File]::ReadAllLines($env:SKYNET_TEST_LINES, [System.Text.Encoding]::UTF8)) {
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($line, [ref]$tokens, [ref]$errors)
+    $commands = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true))
+    $words = foreach ($element in $commands[0].CommandElements) {
+        if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+            $kind = 's'
+            $text = $element.Value
+        } else {
+            $kind = 'o'
+            $text = $element.Extent.Text
+        }
+        $kind + (([int[]]$text.ToCharArray()) -join ',')
+    }
+    [Console]::Out.WriteLine(('' + @($errors).Count + ' ' + $commands.Count + ' ' + ($words -join ' ')))
+}
+"#;
+    let done = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("SKYNET_TEST_LINES", &file)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let (out, err) = (String::from_utf8_lossy(&done.stdout).into_owned(), String::from_utf8_lossy(&done.stderr).into_owned());
+    assert!(done.status.success(), "{out}{err}");
+    let _ = std::fs::remove_dir_all(dir);
+    let read: Vec<_> = out
+        .lines()
+        .map(|row| {
+            let mut parts = row.split(' ');
+            let mut count = || parts.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or_else(|| panic!("{row}"));
+            let (errors, commands) = (count(), count());
+            let words = parts
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    let units: Vec<u16> = w[1..].split(',').filter(|n| !n.is_empty()).map(|n| n.parse().unwrap()).collect();
+                    (w.chars().next().unwrap(), String::from_utf16(&units).unwrap())
+                })
+                .collect();
+            Parsed { errors, commands, words }
+        })
+        .collect();
+    assert_eq!(read.len(), lines.len(), "{out}{err}");
+    read
+}
+
+/// The command lines `mcp setup` prints on Windows are for PowerShell: it
+/// must take this program's path as one word and change nothing in it,
+/// whatever the folder is called.
+#[cfg(windows)]
+#[test]
+fn powershell_takes_the_printed_path_as_one_word() {
+    let paths = [
+        r"C:\Users\ana\AppData\Local\Programs\SkyNet\skynet-brain.exe",
+        r"C:\Program Files\Sky Net\skynet-brain.exe",
+        r"C:\Users\a\O'Brien\it's here\skynet-brain.exe",
+        r"C:\Users\a$b\$env:TEMP\$(whoami)\skynet-brain.exe",
+        r"C:\Users\a\back`tick\`n`0\skynet-brain.exe",
+        "C:\\Users\\a\\J\u{fc}rgen \u{201c}J\u{201d} \u{201e}x \u{2018}y\u{2019}\\skynet-brain.exe",
+        r"C:\Users\a;b&c(d)e,f{g}@h#i %TEMP% ^ !\skynet-brain.exe",
+        r"\\server\share\Sky Net\skynet-brain.exe",
+        r"C:\Users\r&d\AppData\Local\Programs\SkyNet\skynet-brain.exe",
+        r"C:\Users\%OS%\skynet-brain.exe",
+    ];
+    let agents: [(&str, &[&str]); 2] =
+        [("claude-code", &["claude", "mcp", "add", "--scope", "user", "skynet", "--"]), ("codex", &["codex", "mcp", "add", "skynet", "--"])];
+    let (mut lines, mut wanted) = (vec![], vec![]);
+    for path in paths {
+        for (agent, before) in agents {
+            lines.push(command_line(&skynet_brain::cli::mcp_setup(Some(agent), Path::new(path)).unwrap(), before[0]));
+            let mut words: Vec<String> = before.iter().map(|w| w.to_string()).collect();
+            words.extend([path.to_string(), "mcp".to_string()]);
+            wanted.push(words);
+        }
+    }
+    // The line the real program prints for its own place, too.
+    let (home, work) = (home(), home());
+    let (code, out, _) = setup(&home, &work, &["claude-code", "--json"]);
+    assert_eq!(code, Some(0));
+    let told: Value = serde_json::from_str(&out).unwrap();
+    lines.push(told[0]["command"].as_str().unwrap().to_string());
+
+    let read = powershell_words(&lines);
+    for ((line, want), got) in lines.iter().zip(&wanted).zip(&read) {
+        assert_eq!((got.errors, got.commands), (0, 1), "{line}");
+        assert_eq!(&got.words.iter().map(|(_, text)| text.clone()).collect::<Vec<_>>(), want, "{line}");
+        assert_eq!(got.words[want.len() - 2].0, 's', "PowerShell would expand something in the path: {line}");
+    }
+    let own = read.last().unwrap();
+    assert_eq!((own.errors, own.commands, own.words.len()), (0, 1, 9), "{:?}", own.words);
+    let me = std::fs::canonicalize(env!("CARGO_BIN_EXE_skynet-brain")).unwrap();
+    assert_eq!(std::fs::canonicalize(&own.words[7].1).ok(), Some(me), "{:?}", own.words);
+    let _ = std::fs::remove_dir_all(home);
+    let _ = std::fs::remove_dir_all(work);
 }

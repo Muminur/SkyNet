@@ -19,6 +19,8 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 LLMS = (ROOT / "docs/llms.txt").read_text(encoding="utf-8")
 OWNER = ROOT / "docs/owner-checks.md"
 SCRIPT = ROOT / "clients/scripts/desktop-checks.ps1"
+# How to connect other agents, and what they can do. Not `agents.md`: see the test below.
+AGENTS_PAGE = "docs/other-agents.md"
 VERSION = re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
 
 
@@ -83,6 +85,35 @@ def test_the_mcp_table_names_the_tools_of_both_brains():
     assert told <= set(re.findall(r"\b(skynet_[a-z_]+)\b", python))
 
 
+def test_the_agents_page_names_every_agent_that_setup_knows():
+    # `skynet-brain mcp setup` and the page about agents know the same agents.
+    rust = (ROOT / "clients/brain/server/src/cli.rs").read_text(encoding="utf-8")
+    agents = re.findall(r'\("([a-z-]+)", "([^"]+)"\)', rust.split("pub const SETUP_AGENTS")[1].split("];")[0])
+    assert len(agents) >= 4
+    page = (ROOT / AGENTS_PAGE).read_text(encoding="utf-8")
+    heads = re.findall(r"^## (.+)$", page, re.M)
+    for agent, name in agents:
+        assert any(head.startswith(name) for head in heads), f"{name}: no section of its own"
+        assert f"skynet-brain mcp setup {agent}" in page, agent
+    assert set(re.findall(r"skynet-brain mcp setup ([a-z][a-z-]*)", page)) == {agent for agent, _ in agents}
+    # A later change rewrites what is under this heading, and looks for it by name.
+    assert "What SkyNet asks you when an agent drives it" in heads
+    # The README's short block and llms.txt lead to the page.
+    block = README.split("Use it from other agents (MCP)")[1].split("</details>")[0]
+    assert f"]({AGENTS_PAGE}" in block
+    assert f"/{AGENTS_PAGE}" in LLMS
+    assert f"/{AGENTS_PAGE}" in rust, "`mcp setup` ends with the page's address"
+
+
+def test_no_page_in_docs_is_named_like_an_agents_instruction_file():
+    # A coding agent reads a file called AGENTS.md in the folder it works in as
+    # instructions for itself (Codex: learn.chatgpt.com/docs/agent-configuration/agents-md),
+    # and on Windows and macOS `agents.md` is that file. The page about agents
+    # is a page for people, so it has another name.
+    named = [str(path.relative_to(ROOT)) for path in (ROOT / "docs").rglob("*") if path.name.lower() == "agents.md"]
+    assert not named, f"{named}: the page about agents is {AGENTS_PAGE}"
+
+
 # Sentences about limits that are gone, as README.md once had them.
 GONE = {
     "a new Mac install starts in Dry-run": "SkyNet starts in Background mode, not in Dry-run",
@@ -114,7 +145,7 @@ def anchors(text: str) -> set[str]:
 
 
 @pytest.mark.parametrize(
-    "page", ["README.md", "CONTRIBUTING.md", "docs/owner-checks.md", "docs/windows-verification.md"]
+    "page", ["README.md", "CONTRIBUTING.md", AGENTS_PAGE, "docs/owner-checks.md", "docs/windows-verification.md"]
 )
 def test_links_to_files_of_the_repository_lead_somewhere(page):
     text = (ROOT / page).read_text(encoding="utf-8")

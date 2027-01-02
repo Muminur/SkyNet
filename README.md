@@ -394,19 +394,17 @@ The model step in setup offers **OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek
 <details>
 <summary><b>🔌 Use it from other agents (MCP)</b></summary>
 
-`skynet-brain mcp` serves MCP over stdio, and over HTTP with a bearer token. It finds the running SkyNet app by itself: the app's brain writes `control-<port>.json` in `%USERPROFILE%\.skynet`, and `skynet-brain mcp` uses the brain whose port proves it holds that file's token (the app's own brain first). So the setup below reaches the app you have open, with the same brain and the same safety gate: a line that types into a password field asks you in the app, like any other risky step. With the app not running (or no app connected), it answers in dry-run with no screen: a task ends with a message that no app is connected, and nothing is clicked. A brain that is running but does not answer is reported as an error; it never falls back to a local dry-run. So is a brain run as administrator when `skynet-brain mcp` is not, if it is the one that would be used: it cannot be checked as yours, nothing is sent to it, and the error says to run both as administrator, or neither.
+`skynet-brain mcp` is an MCP server. An agent that starts it reaches the SkyNet app you have open, with the same brain and the same safety gate: a risky step asks you in the app, and no tool can answer for you. With the app not running it answers in dry-run with no screen, and nothing is clicked.
 
-Claude Code:
+Claude Code, in PowerShell:
 
 ```powershell
-claude mcp add skynet -- "$env:LOCALAPPDATA\Programs\SkyNet\skynet-brain.exe" mcp
+claude mcp add --scope user skynet -- "$env:LOCALAPPDATA\Programs\SkyNet\skynet-brain.exe" mcp
 ```
 
-Codex (`~/.codex/config.toml`) or Cursor (`.cursor/mcp.json`): point `command` at the same `skynet-brain.exe` with `args = ["mcp"]`.
+If your Windows user name holds an `&` or a `%`, read the page below first: that line may not be safe.
 
-HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `skynet-brain mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` on every request to `/mcp`. After version 0.4.0, a request from a page in a browser, or one sent to another name than `127.0.0.1` or `localhost`, is refused: a tunnel or a proxy you put in front must send one of these names as `Host`.
-
-Both ways serve a program that starts with MCP's handshake (the revisions up to 2025-11-25) and, after version 0.4.0, one that speaks revision 2026-07-28, which has none. Details: [`clients/brain/server/README.md`](clients/brain/server/README.md).
+**[docs/other-agents.md](docs/other-agents.md)** has the rest: Codex and the ChatGPT desktop app, Muse Code, Cursor, MCP over HTTP, how to check that an agent is connected, what an agent can and cannot do, and what SkyNet asks you meanwhile. `skynet-brain mcp setup` (after version 0.4.0) prints the command or the settings for each of these agents with your own path. It only prints: it changes no file and starts no program.
 
 | Tool | What it does |
 |---|---|
@@ -433,6 +431,7 @@ skynet-brain --version                                      # the version (--hel
 skynet-brain doctor --ping                                  # keys (names only), local servers, voice, Live (and whether its company is allowed); pings each keyed vendor
 skynet-brain models openrouter                              # list a provider's models (also vercel)
 skynet-brain models ollama                                  # what a local server serves (also lmstudio, vllm, openai-compatible; --json)
+skynet-brain mcp setup                                      # (after version 0.4.0) how to connect Claude Code, Codex, Muse Code or Cursor; it only prints (one agent: mcp setup codex; --json)
 skynet-brain notes list                                     # per-app notes (also: add APP TEXT, replace APP OLD [NEW], remove APP, clear; replace without NEW removes that note, an empty NEW is an error)
 skynet-brain speech-model install parakeet:v3               # download an on-device speech model (status, remove)
 skynet-brain replay runs/                                   # timing table of a run log (--runs-dir DIR writes them)
