@@ -13,7 +13,8 @@ real-desktop tests of the final code did when they were started again (every
 start stopped at a locked desktop, so none of those starts ran them), and the
 last section lists what has not been confirmed on a real PC. "The final
 code" there means the code of 2026-12-20: it has changed since, and no
-run of the real-desktop tests on the later code is on record for a person's PC.
+run of the real-desktop tests on the later code is on record for a person's PC,
+except the capture tests on 2027-01-02 (the section after the next one).
 GitHub's machine runs them for every pull request (next section). The steps for
 a person are in [`owner-checks.md`](owner-checks.md).
 
@@ -36,6 +37,72 @@ its own in Microsoft Edge and in a WPF window of its own (`tests/real_apps`).
 
 What this does not show: Windows 10 or 11, display scaling, several monitors, a
 person's apps, accounts, microphone and hand on the mouse.
+
+## A window that never painted, on Windows 11 (2027-01-02)
+
+`clients/scripts/desktop-checks.ps1` ran on a Windows 11 Pro PC (build 26300,
+one monitor of 1920 x 1080, display scaling 100 %, an unlocked desktop), on
+commit 0501992. Of the 8 tests of `capture_windows.rs`, 7 passed and
+`a_window_that_never_painted_covers_nothing_and_holds_nothing_up` failed, the
+same way in two runs. On GitHub's Windows Server 2022 machine it passes.
+
+The test's second window is see-through (`WS_EX_LAYERED`), has an owner and
+never said how it looks, so the screen shows what is below it. A probe on the
+same PC read what Windows.Graphics.Capture sent for it, the screen (with
+`GetPixel` and with a capture of the monitor, which agreed) and SkyNet's
+Private frame. The Windows Server 2022 column is from the log of the CI run of
+2026-12-30 on commit c92ffe6.
+
+| | Windows Server 2022 (the CI job) | Windows 11 build 26300 (that PC) |
+|---|---|---|
+| A capture of that window | refused at once (`window item: The parameter is incorrect. (0x80070057)`), and it cannot be printed either (`print: it is see-through`) | taken; its first picture came 11 to 38 ms after the capture started |
+| What is in the picture | there is none | nothing: 39,856 of its 40,000 pixels were `[0, 0, 0, 0]` (blue, green, red, alpha), and the other 144 were the mouse pointer, which Windows draws into it |
+| The screen, where that window lies over the main window | not read before this change | the main window, white; nothing of the second one |
+| SkyNet's Private frame there, before the change | the main window; the second one is left out, and the log says so once | black: a block over the corner of the main window that is not on the screen, and no note |
+| The first look at the app | 79 ms | 57 to 118 ms |
+
+So the frame was wrong on Windows 11: SkyNet copied the colours of each
+window's picture and dropped how see-through they are. The picture of a
+see-through window is now laid over the app's windows below it as Windows lays
+it over them on the screen (the colours in such a picture are already
+multiplied by their alpha). Where it has drawn nothing, the window below
+shows; where the app has no other window, the frame stays black. A window
+that is not see-through, and one that had to be printed, are painted solid as
+before. No look was held up on either Windows.
+
+The test was changed with the code. It asks Windows itself, with a capture of
+its own on a test window of the same kind, whether this Windows has a picture
+of such a window, and then checks what that Windows really does:
+
+| Check | Windows has no picture of it | Windows has a picture of it |
+|---|---|---|
+| The log after the first look | "gives no picture and is left out", once | no note |
+| The first look | under 3.5 s | under 2 s, the time SkyNet waits for a first picture |
+| The screen before SkyNet looks (a capture of the monitor; the test window is topmost) | the main window, at a point in it and at a point under the second window | the same |
+| SkyNet's frame | the main window at both points, black where the second window is alone, nothing unknown | the same |
+| Eight more looks | each under 400 ms, no further note | the same |
+| After the window painted | it is in the frame within 8 s, over the main window too, and on the screen; the log says "is captured now", once | it is in the frame and on the screen in the same way; still no note |
+
+The points are chosen away from the mouse pointer, which Windows draws into
+its pictures. On that PC the pointer was inside the second window in every run.
+
+What ran, on that PC, with `SKYNET_WINDOWS_E2E=1` and `SKYNET_REQUIRE_E2E=1`
+and `--test-threads=1`, started directly and not through
+`desktop-checks.ps1`:
+
+- The changed test on the unchanged code: failed, with `[0, 0, 0]` in the
+  frame where the screen showed `[255, 255, 255]`.
+- The changed code: all 8 tests of `capture_windows.rs` passed, in three
+  runs in a row.
+- `e2e_windows.rs` and `e2e_background.rs` were not run for this change.
+
+Not checked: another build of Windows 11, Windows 10, display scaling above
+100 %, several monitors, and a see-through window of a real app. A see-through
+window that has drawn something half see-through is checked only in a test
+without a screen (`frame.rs`), with the pixels of the pointer's edge from that
+PC: `[11, 1, 0, 189]` over white has to give `[77, 67, 66]`, which is what
+Windows itself showed once the window below the pointer was white. A window
+that is see-through without `WS_EX_LAYERED` is painted solid as before.
 
 ## The 0.2.0 setup on Windows 11 (recorded 2026-12-21 and 2026-12-22)
 
