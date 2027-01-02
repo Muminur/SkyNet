@@ -67,26 +67,33 @@ window's picture and dropped its alpha, which says how much of the window is
 there. No look was held up on either Windows.
 
 It was wrong in the same way for a see-through window that has drawn
-something. A window of the test itself that draws with `UpdateLayeredWindow`
-in three bands (nothing, green that lets half through, solid green), over a
-magenta window, on the same PC:
+something. A window of the test itself gives Windows its picture with
+`UpdateLayeredWindow`, in three bands (nothing, green that lets half through,
+solid green), over a magenta window. It draws in three ways. On the same PC:
 
-| Where the upper window lies over the magenta one | The screen | SkyNet's frame before the change | SkyNet's frame now |
+| Way of drawing, and band | The screen | SkyNet's frame before the change | SkyNet's frame now |
 |---|---|---|---|
-| It has drawn nothing | `[255, 0, 255]` | `[0, 0, 0]` | `[255, 0, 255]` |
-| Half see-through green | `[127, 128, 127]` | `[0, 128, 0]` | `[127, 128, 127]` |
-| Solid green | `[0, 255, 0]` | `[0, 255, 0]` | `[0, 255, 0]` |
+| By the alpha of each pixel: nothing | `[255, 0, 255]` | `[0, 0, 0]` | `[255, 0, 255]` |
+| By the alpha of each pixel: half see-through green | `[127, 128, 127]` | `[0, 128, 0]` | `[127, 128, 127]` |
+| By the alpha of each pixel: solid green | `[0, 255, 0]` | `[0, 255, 0]` | `[0, 255, 0]` |
+| All solid, whatever the alpha says (`ULW_OPAQUE`) | `[0, 0, 0]`, `[0, 128, 0]`, `[0, 255, 0]` | not run | what the screen shows |
+| Black cut out (`ULW_COLORKEY`) | `[255, 0, 255]`, `[0, 128, 0]`, `[0, 255, 0]` | not run | what the screen shows |
 
 What changed: the picture of a see-through window with an alpha of its own is
 laid over the app's windows below it as Windows lays it over them on the
 screen (the colours in such a picture are already multiplied by the alpha).
 That is a window with `WS_EX_LAYERED` and without `SetLayeredWindowAttributes`:
-it draws with `UpdateLayeredWindow`, or it has not drawn yet. Where the app has
-no other window below it, the frame stays black. A window that is not
-see-through, one that had to be printed, and a see-through one that Windows
-itself fades or cuts a colour out of (`SetLayeredWindowAttributes`) are painted
-solid as before: what the alpha of that last kind's picture says was not
-looked into.
+it gives Windows its picture with `UpdateLayeredWindow`, or it has not drawn
+yet. Where the app has no other window below it, the frame stays black. A
+window that is not see-through, one that had to be printed, and a see-through
+one that Windows itself fades or cuts a colour out of
+(`SetLayeredWindowAttributes`) are painted solid as before: what the alpha of
+that last kind's picture says was not looked into.
+
+A window that never painted says how it looks a moment before Windows sends
+its next picture. SkyNet asks once for each picture how it is to be painted,
+so that the picture with nothing in it does not turn into a black block for
+that moment.
 
 Each of the two tests asks Windows itself, with a capture of its own, whether
 this Windows has a picture of such a window, and then checks what that Windows
@@ -101,15 +108,17 @@ really does.
 | The screen before SkyNet looks (a capture of the monitor; the test window is topmost) | the main window, at a point in it and at a point under the second window | the same |
 | SkyNet's frame | the main window at both points, black where the second window is alone, nothing unknown | the same |
 | Eight more looks | each under 400 ms, no further note | the same |
-| After the window painted | it is in the frame within 8 s, over the main window too, and on the screen; the log says "is captured now", once | it is in the frame and on the screen in the same way; still no note |
+| While the window has not painted (about 1,000 looks, one every 7 ms or so) | the main window is whole in every frame | the same |
+| After the window painted | it is in the frame, over the main window too, and on the screen; the log says "is captured now", once | it is in the frame and on the screen in the same way; still no note |
 
-`a_see_through_window_shows_the_window_below_it_as_the_screen_does` (new):
+`a_see_through_window_shows_the_window_below_it_as_the_screen_does` (new), for
+each of the three ways of drawing:
 
 | Check | Windows has no picture of it | Windows has a picture of it |
 |---|---|---|
-| The screen before SkyNet looks | magenta, the mix and green in the three bands | the same |
+| The screen before SkyNet looks | the colours of the table above in the three bands | the same |
 | The log | "gives no picture and is left out", once | no note |
-| SkyNet's frame where it lies over the magenta window | magenta in all three bands: the window below is whole | what the screen shows in each band, to two steps of a colour |
+| SkyNet's frame where it lies over the magenta window | magenta in all three bands: the window below is whole, which is not what the screen shows | what the screen shows in each band, to two steps of a colour |
 | SkyNet's frame where it is alone | black | its own colours on black |
 
 The points are chosen away from the mouse pointer, which Windows draws into
@@ -118,21 +127,36 @@ its pictures.
 What ran on that PC, with `SKYNET_WINDOWS_E2E=1`, `SKYNET_REQUIRE_E2E=1` and
 `--test-threads=1`, started directly and not through `desktop-checks.ps1`:
 
-- Each of the two tests was seen to fail before the code it checks was there:
-  the first with `[0, 0, 0]` in the frame where the screen showed
-  `[255, 255, 255]`, the second with the frame "before the change" of the
-  table above.
-- An earlier stage of the change, which laid every `WS_EX_LAYERED` window
-  over the ones below (8 tests): all 8 passed in three runs in a row. In a
-  fourth run 7 passed, and `the_badge_and_the_drawings_are_on_screen_but_in_no_frame`
-  stopped at its own check "too near the edge of the screen". That test puts
-  its window at the mouse pointer, and the pointer was at the right edge of
-  the screen then.
-- The final code (9 tests): two runs, 8 passed in each, and the same test
-  stopped at the same check, with the pointer at the bottom edge. The two
-  see-through tests passed in both runs. No run of all 9 with the pointer
-  away from the edges is on record for that PC.
+- Each test was seen to fail before the code it checks was there. The first:
+  `[0, 0, 0]` in the frame where the screen showed `[255, 255, 255]`, and
+  later, in three runs of three, the same at the look after the window
+  painted. The second: the frame "before the change" of the table above.
+- The final code (9 tests): two runs, 8 passed in each. The two see-through
+  tests passed in both, and in three more runs of those two alone.
+  `the_badge_and_the_drawings_are_on_screen_but_in_no_frame` stopped at its
+  own check "too near the edge of the screen" in both: that test puts its
+  window at the mouse pointer, and the pointer was in the top right corner of
+  the screen. No run of all 9 with the pointer away from the edges is on
+  record for that PC.
+- Earlier stages of the change: three runs in which all 8 tests of that stage
+  passed, the one about the badge too, with the pointer in the middle of the
+  screen, and three runs with the pointer at an edge, in which that one test
+  stopped at the same check and all others passed.
 - `e2e_windows.rs` and `e2e_background.rs` were not run for this change.
+
+Limits that stand:
+
+- In Background, a click on a point where the frame shows the window below
+  through a see-through window goes to the app's topmost window at that
+  point, the see-through one, whenever another app covers the target
+  (`winlist::target_window_at`). Where the target is on top, Windows itself
+  says which window is hit. This was so before, wherever a see-through window
+  was left out of the frame.
+- A capture that is opened in the very moment in which such a window first
+  says how it looks can still get the picture with nothing in it and paint it
+  solid, for one look.
+- Below a see-through window, a window that cannot be captured any more is
+  black, and that black is told as a change of the screen once.
 
 Not checked: another build of Windows 11, Windows 10, display scaling above
 100 %, several monitors, and a see-through window of a real app. A window

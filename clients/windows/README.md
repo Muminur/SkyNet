@@ -371,10 +371,12 @@ and in no frame, a Private frame holds the app alone at its place and is whole
 after the window grew, a see-through window that never painted covers nothing
 and holds nothing up (the frame shows the window below it, as the screen does,
 whether this Windows has no picture of such a window or one with nothing in
-it: the test asks Windows which, and reads the screen too), a see-through
-window that draws with its own alpha shows the window below it as the screen
-does (nothing, half and all of it; where Windows has no picture of such a
-window it has to be left out and the log has to say so), no frame is older
+it: the test asks Windows which, reads the screen too, and looks all the while
+until the window paints), a see-through window that gives Windows its picture
+itself shows the window below it as the screen does (drawn by the alpha of
+each pixel, all solid, and with one colour cut out; where Windows has no
+picture of such a window it has to be left out and the log has to say so), no
+frame is older
 than it says, and an unchanged app is neither put
 together nor encoded again (with the times before and after). Run it with
 `--test capture_windows -- --test-threads=1 --nocapture`.
@@ -415,8 +417,9 @@ has the dates, builds and results; in short:
   black block over the window below. With that put right, and a ninth test
   for a see-through window that has drawn something, 8 of the 9 passed there
   in two runs. The one about the badge stopped at its own check, because the
-  mouse pointer was at the edge of the screen; it had passed in three runs
-  before, at an earlier stage of the change.
+  mouse pointer was in a corner of the screen; it had passed in three runs
+  before, at an earlier stage of the change. `docs/windows-verification.md`
+  has the pixels and the limits that stand.
 - On a Windows 11 PC the 0.2.0 setup was installed, started and looked
   through (by 2026-12-21), and a newer build installed (2026-12-22).
 - SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with
