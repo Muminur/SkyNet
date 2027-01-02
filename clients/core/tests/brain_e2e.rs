@@ -7,7 +7,7 @@
 //! SKYNET_REQUIRE_E2E=1 (CI sets both).
 
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,11 @@ fn repo() -> PathBuf {
 }
 
 fn brain() -> Option<FakeBrain> {
+    brain_with("fake:demo", None)
+}
+
+/// `script`: a file with what the model says, one reply a turn.
+fn brain_with(provider: &str, script: Option<&Path>) -> Option<FakeBrain> {
     let Ok(python) = std::env::var("SKYNET_PYTHON") else {
         gated::skip("set SKYNET_PYTHON to a Python with the brain installed");
         return None;
@@ -58,10 +63,19 @@ fn brain() -> Option<FakeBrain> {
     let root = repo();
     let data = root.join(".scratch/fake-brain");
     std::fs::create_dir_all(&data).unwrap();
-    let mut child = Command::new(python)
+    let mut command = Command::new(python);
+    if let Some(script) = script {
+        command.env("SKYNET_FAKE_SCRIPT_FILE", script);
+        // A home of its own: one agent acts at a time for each home, and another
+        // test here may be acting.
+        command.env("HOME", &data).env("USERPROFILE", &data);
+    }
+    let mut child = command
         .arg(root.join("clients/scripts/fake_brain.py"))
         .arg("--data-dir")
         .arg(&data)
+        .arg("--provider")
+        .arg(provider)
         .current_dir(&root)
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
@@ -262,4 +276,48 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
     assert!(posted.iter().all(|(m, _)| *m == Mode::Background));
     assert!(h.ax_reads.borrow().iter().all(|r| *r == APP));
     assert!(!c.log.iter().any(|l| l.starts_with("brain error")), "{:?}", c.log);
+}
+
+/// The question the brain puts reaches the person with what the step acts on,
+/// and only their yes lets the line run.
+#[test]
+fn a_yes_runs_the_line_and_a_no_refuses_it() {
+    use skynet_client_core::runner::{FAKE_TARGET, RunHooks, parse_args, run_asking};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let script = repo().join(".scratch").join(format!("ask-script-{}.txt", std::process::id()));
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "press #1\n---\npress #1\n---\ndone \"finished\"\n").unwrap();
+    let started = brain_with("fake:script", Some(&script));
+    let Some(b) = started else { return };
+    let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+    h.tree.borrow_mut().push(AxNode {
+        role: "button".into(),
+        title: Some("Send".into()),
+        enabled: true,
+        owner: Some(FAKE_TARGET),
+        rect: [600, 300, 80, 30],
+        ..Default::default()
+    });
+    let args = ["--fake", "--brain", &b.url, "--text", "please finish my letter", "--mode", "background"];
+    let args: Vec<String> = args.iter().chain(&["--private", "FixtureApp", "--seconds", "20"]).map(|s| s.to_string()).collect();
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let seen = asked.clone();
+    let confirmer = move |r: &skynet_client_core::protocol::ConfirmRequest, _: &mut dyn FnMut() -> bool| {
+        seen.borrow_mut().push((r.summary.clone(), r.reason.clone()));
+        seen.borrow().len() == 1
+    };
+    let mut out = Vec::new();
+    let hooks = RunHooks::fake();
+    let ran = run_asking("skynet-linux/0.1", &parse_args(&args).unwrap(), backends, hooks, Some(Box::new(confirmer)), |l| out.push(l));
+    std::fs::remove_file(&script).unwrap();
+    let asked = asked.borrow();
+    assert_eq!(asked.len(), 2, "{ran:?} {asked:?} {out:?}");
+    assert!(asked[0].0.contains("button \"Send\""), "{asked:?}");
+    assert!(asked[0].1.as_deref().is_some_and(|why| why.contains("Send")), "{asked:?}");
+    assert_eq!(h.acted.borrow().len(), 1, "the yes ran once, the no never: {:?} {out:?}", h.acted.borrow());
+    assert_eq!(h.acted.borrow()[0].0, "Send");
+    assert!(h.posted.borrow().is_empty(), "no pointer, no keys");
+    assert_eq!(out.iter().filter(|l| l.contains("ok=true")).count(), 1, "{out:?}");
 }

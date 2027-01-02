@@ -33,7 +33,15 @@ zbus = { version = "=6.10.0", default-features = false, features = ["default-rt"
 # The `Stream` trait of zbus's message streams.
 futures-core = { version = "=0.3.34", default-features = false }
 pipewire = { version = "=0.9.2", optional = true }
+# The terminal calls of the yes/no question (ask.rs): discard typed-ahead keys,
+# wait for a line, foreground group. Already in the lock file through zbus.
+rustix = { version = "=1.1.6", features = ["event", "process", "termios"] }
 serde.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+# tests/ask_tty.rs: a pseudo-terminal, and a stand-in for the brain.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "=1.1.6", features = ["pty"] }
+tungstenite.workspace = true
