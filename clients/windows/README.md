@@ -127,6 +127,16 @@ capability), so the brain asks the user first, with confirmations off too.
   in the tree, or the focus is the browser's window, its pane or an empty
   document, SkyNet asks again for up to 1.5 s, and then the focus is unknown.
   With the page there, its body is an ordinary place to press keys.
+- Not so in Firefox. Firefox 127.0 said that its page had the focus while the
+  page's password input had it, and a key sent then went into that input
+  (`tests/real_apps`). So in a Firefox window (class `Mozilla*`, or elements
+  of the framework `Gecko`) that holds a password field, a focus on the page
+  is unknown, in Background and in Drive: the line is refused and the person
+  is asked, also where the keys would only have scrolled the page. Without a
+  password field in the window the page is an ordinary place there too.
+  Firefox also reports a text of a page as an edit control named by the
+  text, so in its windows a field nobody can see beside a password field
+  loses its name, as a text does in every app.
 - Drive looks again right after each check, before the keys go out: a key or
   click of the user, a held modifier or another window in front since the
   check began stops the line.
@@ -365,6 +375,17 @@ $env:SKYNET_WINDOWS_E2E='1'; $env:SKYNET_BRAIN_EXE='<path to skynet-brain.exe>'
 cargo test --locked --manifest-path clients/Cargo.toml -p skynet-windows --test e2e_background -- --test-threads=1
 ```
 
+Its `real_apps` tests make the password checks again in apps that are not the
+fixture: a WPF window, and a page of their own in each of Microsoft Edge,
+Google Chrome, Brave and Mozilla Firefox that the PC has. Each browser is
+started with a new, empty profile folder, without first-run pages and without
+network, and is ended with everything it started. A browser that is not
+installed is no failure: its test prints "skipped: ... is not installed" and
+passes, also with `SKYNET_REQUIRE_E2E=1`. CI fails for every such line that
+`scripts/ci/rust_skips.py` does not list with its reason (GitHub's runner has
+no Brave), and `clients/scripts/desktop-checks.ps1` names those browsers in its
+table.
+
 `tests/capture_windows.rs` (same variables, same rules; it sends no input)
 reads the pixels of real captures: the badge and the drawings are on screen
 and in no frame, a Private frame holds the app alone at its place and is whole
@@ -385,8 +406,14 @@ has the dates, builds and results; in short:
 - On GitHub's Windows Server 2022 runner, which has a real, unlocked desktop
   with one monitor: every gated test (`e2e_background`, `e2e_windows`,
   `capture_windows`, `brain_platform`), for every pull request. A test that
-  would skip fails there. The targets are the fixture, a page of the tests' own
+  would skip fails there (the test of a browser that machine does not have,
+  Brave, says so instead). The targets are the fixture, a page of the tests' own
   in Edge and a WPF window of their own, never another program of a person.
+- On a Windows 11 PC, on 2027-01-02: the password tests of `tests/real_apps`
+  with that page in Edge, Chrome and Brave and with the WPF window passed. In
+  Firefox 127.0 the test of the other browsers does not pass (Firefox does not
+  tell which field has the focus); a test of its own, that the password is not
+  read and no key is typed without a yes, passed.
 - On a Windows 10 PC, with the installed app (earlier builds): capture of the
   full screen and of one app's windows (Private mode, with Windows' yellow
   border), JPEG frames, UI Automation reads, Background messages posted into

@@ -213,7 +213,8 @@ Then type a request and press Enter. Dry-run is the default, so the first thing 
   (a browser, a WPF or Store app) is asked through UI Automation. If the focus
   is in a password field, or SkyNet cannot tell (the window holds a password
   field and the focused element is unknown, a browser does not show its page
-  to UI Automation yet, or UI Automation fails or times
+  to UI Automation yet, Firefox says only that its page has the focus while
+  the page holds a password field, or UI Automation fails or times
   out), it counts as a password field and asks you, even with confirmations
   turned off. Waiting out the countdown means no. When SkyNet cannot check the
   field, you approve text you cannot read, and only the hard deny rules have
@@ -550,7 +551,7 @@ Most of what is left needs a person at a real desk. [`docs/owner-checks.md`](doc
 - [ ] The macOS and Linux previews run on a [real Mac](docs/owner-checks.md#a-mac-about-30-minutes) and a [real Linux desktop](docs/owner-checks.md#a-linux-desktop-about-30-minutes)
 - [ ] The Linux client asks before a step that needs a yes, and runs until its task is done ([checklist](docs/owner-checks.md#a-linux-desktop-about-30-minutes))
 - [ ] Drive mode and several monitors checked on a [real desk](docs/owner-checks.md#windows-with-one-of-your-apps-about-10-minutes-each) (today: fakes, and on GitHub's machine the project's own test window on one monitor)
-- [ ] Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in UWP apps and in other browsers and apps than the test's own page in Microsoft Edge and its own WPF window (both checked on GitHub's Windows machine only), checked on a real PC ([checklist](docs/owner-checks.md#with-an-account-at-a-provider-about-15-minutes-each), and the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
+- [ ] Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in UWP apps, in Firefox, and in a person's own pages and apps, checked on a real PC. Checked so far, with a page and a WPF window of the test's own: Microsoft Edge, Google Chrome, Brave and the WPF window on a real Windows 11 PC on 2027-01-02, and Edge and the WPF window on GitHub's Windows machine too. UWP apps are not checked at all. In Firefox only this is checked, with version 127.0 on that PC: the password is not read and no key is typed without a yes ([checklist](docs/owner-checks.md#with-an-account-at-a-provider-about-15-minutes-each), and the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
 - [ ] Code-signed Windows setup, signed and notarized macOS app, and a public update key, so signed updates install in one click. Prepared: the tool that makes the update key and signs a release with it, and the places in the build where the Windows files get their signature (tried with a test certificate), and separate jobs that sign and notarize the macOS app once there is a certificate. To do by the owner: the key and the certificates ([checklist](docs/owner-checks.md#only-the-owner-of-the-repository-about-60-minutes-each-once))
 - [ ] `mistral:` tried with a real Mistral account, then offered in setup ([checklist](docs/owner-checks.md#with-an-account-at-a-provider-about-15-minutes-each))
 

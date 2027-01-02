@@ -566,8 +566,10 @@ tests, and tests with a real brain for the refusal), Live against a real
 Gemini or OpenAI account (the ask-first question's Use and Cancel buttons,
 and Live starting again after the restart that agreeing causes, are tested
 in pieces only), a Gemini `AQ.` key against Google, Esc twice, the Ctrl+Space
-hotkey, a spoken request through a real microphone, password fields in real
-browsers, UWP and WPF apps, the error for a brain run as administrator (unit
+hotkey, a spoken request through a real microphone, password fields in UWP
+apps, in Firefox as in the other browsers, and in a person's own pages and
+apps (a page and a WPF window of the tests' own were checked on a real PC on
+2027-01-02, in Edge, Chrome and Brave), the error for a brain run as administrator (unit
 tests only), **Remove my data too** in the uninstaller, and the real-desktop
 tests for Background and password fields on the final code (started 12
 times, and each time 22 of the 23 stopped at a locked desktop). What was and
