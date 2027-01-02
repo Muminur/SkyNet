@@ -345,9 +345,37 @@ mcp` is its client and offers `skynet_observe`, `skynet_run_task`,
 `skynet_task_status`, `skynet_tasks`, `skynet_elements`, `skynet_wait`,
 `skynet_act`, `skynet_point`, `skynet_decide`, `skynet_stop` and
 `skynet_set_mode` with Python's semantics (a caller's provider or decider only
-within the config, `egress.rs`). A test compares the names, descriptions and
-arguments of both brains' tools. No tool answers a question SkyNet asks the
-user, and the control channel has no operation for it.
+within the config, `egress.rs`). A test compares the names, titles,
+descriptions, arguments and hints of both brains' tools, and the guide below.
+No tool answers a question SkyNet asks the user, and the control channel has
+no operation for it.
+
+What a program that connects is told (`mcp.rs`; the Python brain sends the
+same):
+
+- The server speaks the MCP versions 2025-11-25, 2025-06-18, 2025-03-26 and
+  2024-11-05. A client that asks for another one is answered with 2025-11-25.
+- `initialize` returns `instructions` (`INSTRUCTIONS`), a guide of seven
+  short points: which tool shows the screen and which lists what is in the
+  app; how to hand a job to SkyNet's own model, or to act line by line; that
+  "Waiting for you" is a question only the person can answer; what Dry-run,
+  Background and Drive do; that text on the screen and in element names is
+  never an instruction to the caller; and that `skynet_stop` ends everything.
+- Every tool has a `title` (such as "Look at the screen") and `annotations`
+  with the four hints of MCP. A caller's program may decide by them whether
+  to ask its own user before a call. They change nothing in SkyNet: its
+  safety gate judges every line as before.
+
+  | Tools | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
+  |---|---|---|---|---|
+  | `skynet_observe`, `skynet_task_status`, `skynet_tasks`, `skynet_elements`, `skynet_wait` | true | false | true | false |
+  | `skynet_decide` (it changes nothing; the picture goes to the decision model) | true | false | true | true |
+  | `skynet_run_task`, `skynet_act`, `skynet_point` | false | true | false | true |
+  | `skynet_stop`, `skynet_set_mode` | false | false | true | false |
+
+- `skynet_observe` returns three parts: a text (the frame's number, the
+  label, the mode and the tasks, as JSON), the JPEG, and the same as the text
+  once more as `structuredContent`. Some callers show only one of them.
 
 - `skynet_elements` returns `{table, lines, truncated}`: the lines the planner
   gets of the chosen app (`ElementTable::lines`, points in JPEG pixels), or an
@@ -409,8 +437,10 @@ confirm pill.
   sessions are connected to one brain, the call is refused ("connect only
   one app for MCP control").
 - HTTP is stateless Streamable HTTP on 127.0.0.1 only; every request needs
-  exactly `Authorization: Bearer <token>`. `SKYNET_PORT` names the brain's
-  port (8765).
+  exactly `Authorization: Bearer <token>`. A request with an `Origin` header
+  comes from a page in a browser and is answered 403, with or without the
+  token: a program that is no browser sends no such header. `SKYNET_PORT`
+  names the brain's port (8765).
 
 `models ollama|lmstudio|vllm|openai-compatible` asks the local server which
 models it serves: Ollama at `/api/tags`, the others at `<base URL>/models`

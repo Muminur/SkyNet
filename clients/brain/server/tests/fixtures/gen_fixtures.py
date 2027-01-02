@@ -902,15 +902,33 @@ out["chatgpt"] = {
 }
 
 # The MCP tools (mcp/__init__.py), read from the source: their names, what a
-# caller is told of them, their arguments and whether each may be left out.
+# caller is told of them, their arguments and whether each may be left out,
+# their titles and their hints (whether a tool only reads, and so on); and
+# what a program that connects is told of SkyNet. tests/test_server.py holds
+# what the server really sends equal to these.
 import ast as _mcp_ast  # noqa: E402
+
+_mcp_tree = _mcp_ast.parse((SRC / "skynet" / "mcp" / "__init__.py").read_text(encoding="utf-8"))
+# What the module names: the guide, and the hints of each kind of tool.
+_mcp_named = {t.id: n.value for n in _mcp_tree.body if isinstance(n, _mcp_ast.Assign)
+              for t in n.targets if isinstance(t, _mcp_ast.Name)}
+
+
+def _mcp_says(fn):
+    """A tool's title and hints, from its `@m.tool(title="...", annotations=NAME)`."""
+    said = {k.arg: k.value for k in fn.decorator_list[0].keywords}
+    hints = _mcp_named[said["annotations"].id]
+    return [_mcp_ast.literal_eval(said["title"]), {k.arg: _mcp_ast.literal_eval(k.value) for k in hints.keywords}]
+
 
 out["mcp_tools"] = [
     [fn.name, " ".join(_mcp_ast.get_docstring(fn).split()),
-     [[a.arg, i >= len(fn.args.args) - len(fn.args.defaults)] for i, a in enumerate(fn.args.args)]]
-    for fn in _mcp_ast.walk(_mcp_ast.parse((SRC / "skynet" / "mcp" / "__init__.py").read_text(encoding="utf-8")))
+     [[a.arg, i >= len(fn.args.args) - len(fn.args.defaults)] for i, a in enumerate(fn.args.args)],
+     *_mcp_says(fn)]
+    for fn in _mcp_ast.walk(_mcp_tree)
     if isinstance(fn, _mcp_ast.AsyncFunctionDef) and fn.decorator_list and fn.name.startswith("skynet_")
 ]
+out["mcp_instructions"] = _mcp_ast.literal_eval(_mcp_named["INSTRUCTIONS"])
 
 # Vercel AI Gateway (providers/vercel.py): tool calls as command lines, and
 # the request body (Chat Completions, no extras).

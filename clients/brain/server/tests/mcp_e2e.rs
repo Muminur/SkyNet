@@ -268,6 +268,8 @@ struct Mcp {
     /// a test instead of holding up the run).
     lines: std::sync::mpsc::Receiver<String>,
     id: u64,
+    /// What the server answered to `initialize`.
+    hello: Value,
 }
 
 impl Mcp {
@@ -298,10 +300,11 @@ impl Mcp {
                 }
             }
         });
-        let mut m = Mcp { _p: Proc(child), stdin, lines, id: 0 };
+        let mut m = Mcp { _p: Proc(child), stdin, lines, id: 0, hello: Value::Null };
         let init = m.rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {},
             "clientInfo": {"name": "test", "version": "0"}}));
         assert_eq!(init["result"]["serverInfo"]["name"], "skynet");
+        m.hello = init["result"].clone();
         writeln!(m.stdin, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
         m
     }
@@ -350,6 +353,11 @@ fn mcp_tools_reach_the_running_brain_and_its_app() {
     assert!(observed["content"][1]["data"].as_str().unwrap().starts_with("/9j/"));
     let meta: Value = serde_json::from_str(&text(&observed)).unwrap();
     assert_eq!((meta["seq"].clone(), meta["mode"].clone()), (json!(1), json!("dry-run")));
+    // The same once more as structured content, for a caller that shows only that: all but the picture.
+    assert_eq!(observed["structuredContent"], meta);
+    let mut keys: Vec<&str> = meta.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["label", "mode", "seq", "tasks"]);
 
     // act: through the gate to the app, which acknowledges.
     let acted = m.tool("skynet_act", json!({"lines": ["click 10 10"]}));
@@ -796,6 +804,36 @@ fn run_task_with_no_brain_and_no_app_ends_with_a_message() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// What the program itself says to one that connects: how to work with
+/// SkyNet, and for each tool a title and whether it only reads.
+#[test]
+fn a_client_that_connects_gets_the_guide_and_each_tools_hints() {
+    let home = home();
+    let mut m = Mcp::start_with(&home, None);
+    let guide = m.hello["instructions"].as_str().unwrap_or_default().to_string();
+    assert!(guide.starts_with("SkyNet acts on the person's own desktop.\n1. "), "{guide:?}");
+    assert!(guide.ends_with("\n7. skynet_stop ends everything at once."), "{guide:?}");
+    // A client that asks for the newest version gets it, and the same guide.
+    let hello = m.rpc("initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "0"}}));
+    assert_eq!(hello["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(hello["result"]["instructions"], guide.as_str());
+
+    let tools = m.rpc("tools/list", json!({}))["result"]["tools"].as_array().unwrap().clone();
+    assert_eq!(tools.len(), 11);
+    for t in &tools {
+        assert!(t["title"].as_str().is_some_and(|title| !title.is_empty()), "{t}");
+        for hint in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+            assert!(t["annotations"][hint].is_boolean(), "{hint}: {t}");
+        }
+    }
+    let only_read: Vec<&str> =
+        tools.iter().filter(|t| t["annotations"]["readOnlyHint"] == true).map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(only_read, ["skynet_observe", "skynet_task_status", "skynet_tasks", "skynet_elements", "skynet_wait", "skynet_decide"]);
+    drop(m);
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// Whether `skynet_observe` sees the scripted app's frame (attached to the
 /// brain it is connected to) or not (another brain, or the local session).
 fn sees_the_app(m: &mut Mcp) -> bool {
@@ -971,11 +1009,16 @@ fn doctor_reports_the_apps_brain() {
 }
 
 fn http(port: u16, method: &str, auth: Option<&str>, body: &str) -> (u16, String) {
+    http_with(port, method, auth, "", body)
+}
+
+/// `more`: further header lines, each ending with `\r\n`.
+fn http_with(port: u16, method: &str, auth: Option<&str>, more: &str, body: &str) -> (u16, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let auth = auth.map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
     write!(
         s,
-        "{method} /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{auth}Content-Length: {}\r\n\r\n{body}",
+        "{method} /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{auth}{more}Content-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -1014,6 +1057,39 @@ fn http_needs_its_bearer_token() {
     assert_eq!(http(port, "GET", Some(&format!("Bearer {token}")), "").0, 405);
     let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string();
     assert_eq!(http(port, "POST", Some(&format!("Bearer {token}")), &note).0, 202);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A page in the person's browser must not reach the tools, whatever it
+/// sends: a browser names the page in `Origin`, a program that is no browser
+/// sends no such header. (MCP 2025-11-25: 403 for an Origin that is not taken.)
+#[test]
+fn http_refuses_a_browser_origin() {
+    let home = home();
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let token = "t0ken-for-tests-0123456789abcdef0123456789";
+    let addr = format!("127.0.0.1:{port}");
+    let _server = Proc(cmd(&home).args(["mcp", "--http", &addr]).env("SKYNET_MCP_TOKEN", token).stderr(Stdio::null()).spawn().unwrap());
+    let end = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let bearer = format!("Bearer {token}");
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    // Also a page on this computer, and one that has the token.
+    for origin in ["https://example.invalid", "http://127.0.0.1:8766", "http://localhost", "null", ""] {
+        for auth in [Some(bearer.as_str()), None] {
+            let (status, body) = http_with(port, "POST", auth, &format!("Origin: {origin}\r\n"), &list);
+            assert_eq!((status, body.as_str()), (403, ""), "{origin:?} {auth:?}");
+        }
+    }
+    // What a browser asks before it sends the page's own request.
+    let asks = "Origin: https://example.invalid\r\nAccess-Control-Request-Method: POST\r\n";
+    assert_eq!(http_with(port, "OPTIONS", None, asks, "").0, 403);
+    // A program that is no browser is served as before.
+    assert_eq!(http(port, "POST", Some(&bearer), &list).0, 200);
     let _ = std::fs::remove_dir_all(home);
 }
 
