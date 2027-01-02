@@ -1,4 +1,5 @@
-//! `skynet-brain doctor | notes | replay | bench | run` (`cli.py`).
+//! `skynet-brain doctor | notes | replay | bench | run` (`cli.py`), and
+//! `mcp setup`, which the Python brain does not have.
 //!
 //! The brain plans and checks; capturing the screen and posting input are
 //! the client's (`clients/windows`). So `doctor` checks what the brain
@@ -860,9 +861,530 @@ pub fn run(mut cfg: Config, a: RunArgs, input: &mut dyn BufRead, out: &mut dyn W
     }
 }
 
+// ---------------------------------------------------------------- mcp setup
+
+/// The agents `mcp setup` knows, in the order it prints them: the name on
+/// the command line, then the agent's own. `docs/agents.md` has a section
+/// for each (`tests/test_readme_claims.py` compares the two).
+pub const SETUP_AGENTS: [(&str, &str); 4] =
+    [("claude-code", "Claude Code"), ("codex", "Codex"), ("muse-code", "Muse Code"), ("cursor", "Cursor")];
+
+pub const SETUP_USAGE: &str = "usage: skynet-brain mcp setup [claude-code|codex|muse-code|cursor] [--json]";
+
+/// Where the rest is said: what each agent can do, and how to check that it is connected.
+const SETUP_PAGE: &str = "https://github.com/Muminur/SkyNet/blob/main/docs/agents.md";
+
+/// Codex ends a tool call after 60 s unless its settings say more. One line
+/// of `skynet_act`, or a `skynet_decide`, may take this long (`control.rs`,
+/// `answer_limit`).
+const CODEX_TOOL_TIMEOUT_S: u32 = 300;
+
+/// The shell a printed command line is quoted for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Shell {
+    /// Windows.
+    PowerShell,
+    /// Everywhere else: sh, bash, zsh.
+    Posix,
+}
+
+impl Shell {
+    /// The shell of the system this program was built for.
+    const HERE: Shell = if cfg!(windows) { Shell::PowerShell } else { Shell::Posix };
+
+    fn name(self) -> &'static str {
+        match self {
+            Shell::PowerShell => "PowerShell",
+            Shell::Posix => "a terminal",
+        }
+    }
+
+    /// `word` as one argument in which the shell changes nothing.
+    fn quote(self, word: &str) -> String {
+        match self {
+            // In double quotes PowerShell still reads a backtick, a `$` and a
+            // double quote, and it takes three typographic quotes for one. A
+            // backtick in front keeps each as it is.
+            Shell::PowerShell => {
+                let mut out = String::from("\"");
+                for c in word.chars() {
+                    if matches!(c, '`' | '$' | '"' | '\u{201c}' | '\u{201d}' | '\u{201e}') {
+                        out.push('`');
+                    }
+                    out.push(c);
+                }
+                out + "\""
+            }
+            // In single quotes a POSIX shell reads nothing. A single quote
+            // ends them, is written with a backslash, and they start again.
+            Shell::Posix => format!("'{}'", word.replace('\'', r"'\''")),
+        }
+    }
+}
+
+/// `text` as a TOML basic string.
+fn toml_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// How one agent is told to start this program as its MCP server.
+#[derive(Debug, Clone, PartialEq)]
+struct AgentSetup {
+    /// The name on the command line.
+    agent: &'static str,
+    /// The agent's own name.
+    name: &'static str,
+    /// The agent's own command that adds a server, where its documentation gives one.
+    command: Option<String>,
+    /// The agent's settings file, as its documentation names it.
+    file: Option<&'static str>,
+    /// What to write into that file.
+    snippet: Option<String>,
+    /// What else a person should know. Printed, and not in the JSON.
+    notes: &'static [&'static str],
+}
+
+/// The setup of `agent`, or of every agent, with `exe` as the program to start.
+fn setups(agent: Option<&str>, exe: &Path, shell: Shell) -> Result<Vec<AgentSetup>, String> {
+    if let Some(asked) = agent
+        && !SETUP_AGENTS.iter().any(|(known, _)| *known == asked)
+    {
+        let known = SETUP_AGENTS.map(|(known, _)| known).join(", ");
+        return Err(format!("no setup for {asked:?}; pick one of: {known}"));
+    }
+    // A settings file is text: a path that is not Unicode cannot be written into it as it is.
+    let path = exe.to_str().ok_or_else(|| {
+        format!("this program's path is not valid Unicode, so no agent's settings can name it: {}", exe.display())
+    })?;
+    let word = shell.quote(path);
+    let json = Value::String(path.to_string());
+    let entry = |nth: usize, command, file, snippet, notes| {
+        let (agent, name) = SETUP_AGENTS[nth];
+        AgentSetup { agent, name, command, file, snippet, notes }
+    };
+    let mut list = vec![
+        entry(
+            0,
+            Some(format!("claude mcp add --scope user skynet -- {word} mcp")),
+            None,
+            None,
+            &["\"--scope user\" is for all your projects. Without it Claude Code adds SkyNet for the current folder only."],
+        ),
+        entry(
+            1,
+            Some(format!("codex mcp add skynet -- {word} mcp")),
+            Some("~/.codex/config.toml"),
+            Some(format!(
+                "[mcp_servers.skynet]\ncommand = {}\nargs = [\"mcp\"]\ntool_timeout_sec = {CODEX_TOOL_TIMEOUT_S}\n",
+                toml_string(path)
+            )),
+            &[
+                "The ChatGPT desktop app and Codex's IDE extension read the same file.",
+                "The command does not write tool_timeout_sec: add that line yourself. Without it Codex ends a tool call \
+                 after 60 seconds, and some of SkyNet's take longer.",
+            ],
+        ),
+        entry(
+            2,
+            None,
+            Some("~/.config/muse/settings.json"),
+            Some(format!(
+                "{{\n  \"schema_version\": 1,\n  \"mcp_servers\": {{\n    \"skynet\": {{\n      \"transport\": \"stdio\",\n      \
+                 \"command\": {json},\n      \"args\": [\"mcp\"],\n      \"mode\": \"optional\"\n    }}\n  }}\n}}\n"
+            )),
+            &[
+                "Meta's documentation does not say where this file is on Windows. With XDG_CONFIG_HOME set it is \
+                 $XDG_CONFIG_HOME/muse/settings.json.",
+                "In a file that is there already, keep what it has and add \"skynet\" to its \"mcp_servers\".",
+            ],
+        ),
+        entry(
+            3,
+            None,
+            Some(".cursor/mcp.json"),
+            Some(format!(
+                "{{\n  \"mcpServers\": {{\n    \"skynet\": {{\n      \"type\": \"stdio\",\n      \"command\": {json},\n      \
+                 \"args\": [\"mcp\"]\n    }}\n  }}\n}}\n"
+            )),
+            &[
+                "That file is in a project's folder. For every project it is ~/.cursor/mcp.json.",
+                "In a file that is there already, keep what it has and add \"skynet\" to its \"mcpServers\".",
+            ],
+        ),
+    ];
+    list.retain(|s| agent.is_none_or(|asked| asked == s.agent));
+    Ok(list)
+}
+
+fn setup_text(list: &[AgentSetup], shell: Shell) -> String {
+    let mut out = String::from(
+        "How to connect an agent on this computer to SkyNet. This changes no file and starts no program: it only prints.\n",
+    );
+    for s in list {
+        out.push_str(&format!("\n{} (skynet-brain mcp setup {})\n", s.name, s.agent));
+        if let Some(command) = &s.command {
+            out.push_str(&format!("  Run in {}:\n    {command}\n", shell.name()));
+        }
+        if let (Some(file), Some(snippet)) = (s.file, &s.snippet) {
+            let lead = if s.command.is_some() { "Or write into" } else { "Write into" };
+            out.push_str(&format!("  {lead} {file}:\n"));
+            for line in snippet.lines() {
+                out.push_str(&format!("    {line}\n"));
+            }
+        }
+        for note in s.notes {
+            out.push_str(&format!("  {note}\n"));
+        }
+    }
+    out.push_str(&format!("\nWhat each agent can and cannot do, and how to check that it is connected:\n{SETUP_PAGE}"));
+    out
+}
+
+/// `mcp setup [AGENT]`: what to run, or to write into the agent's settings,
+/// so that an agent on this computer starts `exe` (this program) as its MCP
+/// server: for `agent`, or for every agent in `SETUP_AGENTS`. It is text
+/// and nothing else: no file is read or written and no program is started.
+pub fn mcp_setup(agent: Option<&str>, exe: &Path) -> Result<String, String> {
+    Ok(setup_text(&setups(agent, exe, Shell::HERE)?, Shell::HERE))
+}
+
+/// `mcp setup [AGENT] --json`: the same for a program, as one line of ASCII:
+/// a list with one object per agent (one object when an agent is named), each
+/// with `agent`, `command`, `file` and `snippet`. The last three are a string,
+/// or null where the agent has none. The SkyNet app's Settings read this:
+/// keep the shape.
+pub fn mcp_setup_json(agent: Option<&str>, exe: &Path) -> Result<String, String> {
+    let list: Vec<Value> = setups(agent, exe, Shell::HERE)?
+        .iter()
+        .map(|s| json!({"agent": s.agent, "command": s.command, "file": s.file, "snippet": s.snippet}))
+        .collect();
+    Ok(ascii_json(&Value::Array(list)))
+}
+
+/// `skynet-brain mcp setup [AGENT] [--json]`, with `exe` as this program's
+/// own path. 0: printed. 2: an agent it does not know, or an argument it
+/// does not take.
+pub fn mcp_setup_command(args: &[String], exe: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let (mut agent, mut json_out) = (None, false);
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                let _ = writeln!(out, "{SETUP_USAGE}");
+                return 0;
+            }
+            "--json" => json_out = true,
+            name if !name.starts_with('-') && agent.is_none() => agent = Some(name),
+            other => {
+                let _ = writeln!(err, "mcp setup does not take {other:?}\n{SETUP_USAGE}");
+                return 2;
+            }
+        }
+    }
+    let printed = if json_out { mcp_setup_json(agent, exe) } else { mcp_setup(agent, exe) };
+    match printed {
+        Ok(text) => {
+            let _ = writeln!(out, "{text}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            2
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------------------------------ mcp setup
+
+    /// Where the installer puts this program for a made-up person.
+    const INSTALLED: &str = r"C:\Users\sam\AppData\Local\Programs\SkyNet\skynet-brain.exe";
+
+    /// What PowerShell passes for a word in double quotes. A backtick keeps
+    /// the character after it. A `$` or a quote without one would be read
+    /// instead of kept, and a backtick before anything else may be a code
+    /// for another character.
+    fn powershell_reads(word: &str) -> String {
+        let inner = word
+            .strip_prefix('"')
+            .and_then(|w| w.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("not in double quotes: {word}"));
+        let special = |c: char| matches!(c, '`' | '$' | '"' | '\u{201c}' | '\u{201d}' | '\u{201e}');
+        let (mut out, mut chars) = (String::new(), inner.chars());
+        while let Some(c) = chars.next() {
+            match c {
+                '`' => match chars.next() {
+                    Some(kept) if special(kept) => out.push(kept),
+                    other => panic!("a backtick before {other:?} in {word}"),
+                },
+                c if special(c) => panic!("PowerShell would read {c:?} in {word}"),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// What a POSIX shell passes for a word made of parts in single quotes
+    /// with `\'` between them.
+    fn posix_reads(word: &str) -> String {
+        let (mut out, mut rest) = (String::new(), word);
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix(r"\'") {
+                out.push('\'');
+                rest = after;
+                continue;
+            }
+            let quoted = rest.strip_prefix('\'').unwrap_or_else(|| panic!("text outside quotes in {word}"));
+            let end = quoted.find('\'').unwrap_or_else(|| panic!("a quote is left open in {word}"));
+            out.push_str(&quoted[..end]);
+            rest = &quoted[end + 1..];
+        }
+        out
+    }
+
+    fn setup_of<'a>(list: &'a [AgentSetup], agent: &str) -> &'a AgentSetup {
+        list.iter().find(|s| s.agent == agent).unwrap_or_else(|| panic!("no setup for {agent}"))
+    }
+
+    #[test]
+    fn setup_prints_this_programs_own_path_for_every_agent() {
+        let exe = Path::new(INSTALLED);
+        let doubled = INSTALLED.replace('\\', r"\\");
+        // The lines of a Windows install, as PowerShell and each agent's file take them.
+        let list = setups(None, exe, Shell::PowerShell).unwrap();
+        assert_eq!(list.iter().map(|s| (s.agent, s.name)).collect::<Vec<_>>(), SETUP_AGENTS);
+        let claude = setup_of(&list, "claude-code");
+        assert_eq!(claude.command, Some(format!("claude mcp add --scope user skynet -- \"{INSTALLED}\" mcp")));
+        assert_eq!((claude.file, &claude.snippet), (None, &None));
+        let codex = setup_of(&list, "codex");
+        assert_eq!(codex.command, Some(format!("codex mcp add skynet -- \"{INSTALLED}\" mcp")));
+        assert_eq!(codex.file, Some("~/.codex/config.toml"));
+        assert_eq!(
+            codex.snippet,
+            Some(format!("[mcp_servers.skynet]\ncommand = \"{doubled}\"\nargs = [\"mcp\"]\ntool_timeout_sec = 300\n"))
+        );
+        let muse = setup_of(&list, "muse-code");
+        assert_eq!((&muse.command, muse.file), (&None, Some("~/.config/muse/settings.json")));
+        assert_eq!(
+            serde_json::from_str::<Value>(muse.snippet.as_deref().unwrap()).unwrap(),
+            json!({"schema_version": 1, "mcp_servers": {"skynet": {
+                "transport": "stdio", "command": INSTALLED, "args": ["mcp"], "mode": "optional"}}})
+        );
+        let cursor = setup_of(&list, "cursor");
+        assert_eq!((&cursor.command, cursor.file), (&None, Some(".cursor/mcp.json")));
+        assert_eq!(
+            serde_json::from_str::<Value>(cursor.snippet.as_deref().unwrap()).unwrap(),
+            json!({"mcpServers": {"skynet": {"type": "stdio", "command": INSTALLED, "args": ["mcp"]}}})
+        );
+
+        // What a person reads: every agent by its name, with its command and its file.
+        let text = mcp_setup(None, exe).unwrap();
+        let here = setups(None, exe, Shell::HERE).unwrap();
+        assert!(text.contains("changes no file and starts no program"), "{text}");
+        for s in &here {
+            assert!(text.contains(&format!("{} (skynet-brain mcp setup {})", s.name, s.agent)), "{}: {text}", s.agent);
+            if let Some(command) = &s.command {
+                assert!(text.lines().any(|l| l.trim() == command), "{command}\n{text}");
+            }
+            if let (Some(file), Some(snippet)) = (s.file, &s.snippet) {
+                assert!(text.contains(&format!(" {file}")), "{file}\n{text}");
+                for line in snippet.lines() {
+                    assert!(text.lines().any(|l| l.trim_start() == line.trim_start()), "{line}\n{text}");
+                }
+            }
+        }
+        assert!(text.contains(&doubled) && text.contains(INSTALLED), "{text}");
+        assert!(text.contains("docs/agents.md"), "where the rest is said: {text}");
+
+        // One agent alone: its own part, and nothing of the others.
+        for (agent, name) in SETUP_AGENTS {
+            let one = mcp_setup(Some(agent), exe).unwrap();
+            assert!(one.contains(INSTALLED) || one.contains(&doubled), "{agent}: {one}");
+            for (other, other_name) in SETUP_AGENTS {
+                assert_eq!(one.contains(&format!("mcp setup {other})")), other == agent, "{agent}: {one}");
+                assert_eq!(one.contains(&format!("{other_name} (")), other == agent, "{name}: {one}");
+            }
+        }
+        let codex_alone = mcp_setup(Some("codex"), exe).unwrap();
+        assert!(!codex_alone.contains("claude mcp add") && !codex_alone.contains("mcpServers"), "{codex_alone}");
+        // The ChatGPT desktop app reads Codex's file, and Meta names no place for Windows.
+        assert!(codex_alone.contains("ChatGPT desktop app"), "{codex_alone}");
+        let muse_alone = mcp_setup(Some("muse-code"), exe).unwrap();
+        assert!(muse_alone.contains("does not say where this file is on Windows"), "{muse_alone}");
+        assert!(!muse_alone.contains("muse mcp add"), "Meta documents no flags for it: {muse_alone}");
+    }
+
+    #[test]
+    fn a_path_with_spaces_quotes_and_backslashes_is_written_right_for_each_format() {
+        // A Windows path never holds a double quote; a path elsewhere may.
+        for path in [
+            INSTALLED,
+            r"C:\Program Files\Sky Net\skynet-brain.exe",
+            r"C:\Users\O'Brien\it's here\skynet-brain.exe",
+            r#"/home/sam/a "quoted" dir/back\slash/skynet-brain"#,
+            r"C:\Users\a$b\$env:TEMP\$(whoami)\back`tick\`n\skynet-brain.exe",
+            "C:\\Users\\J\u{fc}rgen \u{201c}J\u{201d} \u{201e}x \u{2018}y\u{2019}\\skynet-brain.exe",
+            r"\\server\share\Sky Net\skynet-brain.exe",
+            "/tmp/a\ttab and a\u{7f}delete/skynet-brain",
+        ] {
+            let exe = Path::new(path);
+            for shell in [Shell::PowerShell, Shell::Posix] {
+                let list = setups(None, exe, shell).unwrap();
+                // Codex's TOML. The brain's own TOML reader takes one name in a header.
+                let toml = setup_of(&list, "codex").snippet.clone().unwrap();
+                assert!(toml.starts_with("[mcp_servers.skynet]\n"), "{toml}");
+                let read = crate::toml::parse(&toml.replacen("[mcp_servers.skynet]", "[skynet]", 1)).unwrap();
+                assert_eq!(
+                    Value::Object(read),
+                    json!({"skynet": {"command": path, "args": ["mcp"], "tool_timeout_sec": 300}}),
+                    "{toml}"
+                );
+                // Muse Code's and Cursor's JSON.
+                let muse: Value = serde_json::from_str(setup_of(&list, "muse-code").snippet.as_deref().unwrap()).unwrap();
+                assert_eq!(muse["mcp_servers"]["skynet"]["command"], json!(path));
+                let cursor: Value = serde_json::from_str(setup_of(&list, "cursor").snippet.as_deref().unwrap()).unwrap();
+                assert_eq!(cursor["mcpServers"]["skynet"]["command"], json!(path));
+                // The command lines: the path is one word, and the shell changes nothing in it.
+                for (agent, before) in
+                    [("claude-code", "claude mcp add --scope user skynet -- "), ("codex", "codex mcp add skynet -- ")]
+                {
+                    let line = setup_of(&list, agent).command.clone().unwrap();
+                    let word = line
+                        .strip_prefix(before)
+                        .and_then(|l| l.strip_suffix(" mcp"))
+                        .unwrap_or_else(|| panic!("{agent}: {line}"));
+                    let passed = match shell {
+                        Shell::PowerShell => powershell_reads(word),
+                        Shell::Posix => posix_reads(word),
+                    };
+                    assert_eq!(passed, path, "{shell:?}: {line}");
+                }
+            }
+            // And through `--json`: the same strings after one more reading.
+            let all: Value = serde_json::from_str(&mcp_setup_json(None, exe).unwrap()).unwrap();
+            let here = setups(None, exe, Shell::HERE).unwrap();
+            for (told, s) in all.as_array().unwrap().iter().zip(&here) {
+                assert_eq!(told["command"], json!(s.command), "{path}");
+                assert_eq!(told["snippet"], json!(s.snippet), "{path}");
+            }
+        }
+        // The two model shells above read what they should.
+        assert_eq!(powershell_reads("\"a`$b``c`\"d\""), "a$b`c\"d");
+        assert_eq!(posix_reads(r"'it'\''s'"), "it's");
+    }
+
+    #[test]
+    fn setup_json_is_a_list_with_the_same_four_keys_for_every_agent() {
+        let exe = Path::new(INSTALLED);
+        let text = mcp_setup_json(None, exe).unwrap();
+        assert!(text.is_ascii() && !text.contains('\n'), "one line a program can read in any code page: {text}");
+        let all: Value = serde_json::from_str(&text).unwrap();
+        let list = all.as_array().unwrap();
+        assert_eq!(
+            list.iter().map(|o| o["agent"].as_str().unwrap()).collect::<Vec<_>>(),
+            SETUP_AGENTS.map(|(agent, _)| agent)
+        );
+        for o in list {
+            let mut keys: Vec<&str> = o.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["agent", "command", "file", "snippet"], "{o}");
+            for key in ["command", "file", "snippet"] {
+                assert!(o[key].is_string() || o[key].is_null(), "{key}: {o}");
+            }
+            assert_eq!(o["file"].is_null(), o["snippet"].is_null(), "a file comes with what to put into it: {o}");
+            assert!(o["command"].is_string() || o["file"].is_string(), "each agent has a way in: {o}");
+        }
+        // Which agent has a command of its own, and which a file.
+        let ways: Vec<(bool, bool)> = list.iter().map(|o| (o["command"].is_string(), o["file"].is_string())).collect();
+        assert_eq!(ways, [(true, false), (true, true), (false, true), (false, true)]);
+        // One agent: the same list, with that one in it.
+        let one: Value = serde_json::from_str(&mcp_setup_json(Some("muse-code"), exe).unwrap()).unwrap();
+        assert_eq!(one, json!([list[2]]));
+        // A name that is not ASCII stays whole.
+        let path = "C:\\Users\\J\u{fc}rgen\\skynet-brain.exe";
+        let text = mcp_setup_json(Some("cursor"), Path::new(path)).unwrap();
+        assert!(text.is_ascii(), "{text}");
+        let told: Value = serde_json::from_str(&text).unwrap();
+        let snippet: Value = serde_json::from_str(told[0]["snippet"].as_str().unwrap()).unwrap();
+        assert_eq!(snippet["mcpServers"]["skynet"]["command"], json!(path));
+    }
+
+    #[test]
+    fn an_unknown_agent_lists_the_known_ones() {
+        let exe = Path::new(INSTALLED);
+        let want = "no setup for \"copilot\"; pick one of: claude-code, codex, muse-code, cursor";
+        assert_eq!(mcp_setup(Some("copilot"), exe).unwrap_err(), want);
+        assert_eq!(mcp_setup_json(Some("copilot"), exe).unwrap_err(), want);
+        // A name is taken as written: no guess at what was meant.
+        for near in ["Claude-Code", "claude", "muse", " codex", ""] {
+            let e = mcp_setup(Some(near), exe).unwrap_err();
+            assert!(e.ends_with("pick one of: claude-code, codex, muse-code, cursor"), "{near:?}: {e}");
+        }
+        // On the command line: the error and nothing else.
+        let (mut out, mut err) = (vec![], vec![]);
+        assert_eq!(mcp_setup_command(&["copilot".to_string()], exe, &mut out, &mut err), 2);
+        assert_eq!((String::from_utf8(out).unwrap().as_str(), String::from_utf8(err).unwrap().trim()), ("", want));
+    }
+
+    #[test]
+    fn setup_takes_one_agent_and_the_json_flag_and_nothing_else() {
+        let exe = Path::new(INSTALLED);
+        let run = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let (mut out, mut err) = (vec![], vec![]);
+            let code = mcp_setup_command(&args, exe, &mut out, &mut err);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+        assert_eq!(run(&[]), (0, format!("{}\n", mcp_setup(None, exe).unwrap()), String::new()));
+        assert_eq!(run(&["codex"]), (0, format!("{}\n", mcp_setup(Some("codex"), exe).unwrap()), String::new()));
+        assert_eq!(run(&["--json"]), (0, format!("{}\n", mcp_setup_json(None, exe).unwrap()), String::new()));
+        let one = (0, format!("{}\n", mcp_setup_json(Some("codex"), exe).unwrap()), String::new());
+        assert_eq!(run(&["codex", "--json"]), one);
+        assert_eq!(run(&["--json", "codex"]), one, "the flag may come first");
+        for bad in [&["codex", "cursor"][..], &["--jsn"], &["codex", "--http", "127.0.0.1:1"], &["--json", "--json", "-x"]] {
+            let (code, out, err) = run(bad);
+            assert_eq!((code, out.as_str()), (2, ""), "{bad:?}");
+            assert!(err.contains(SETUP_USAGE), "{bad:?}: {err}");
+        }
+        for help in ["--help", "-h"] {
+            assert_eq!(run(&[help]), (0, format!("{SETUP_USAGE}\n"), String::new()));
+        }
+    }
+
+    /// A path that is not Unicode cannot be written into JSON or TOML as it is:
+    /// an error, never a path that is nearly this program's.
+    #[test]
+    fn a_path_that_is_not_unicode_is_an_error() {
+        #[cfg(windows)]
+        let exe = {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = r"C:\SkyNet\".encode_utf16().collect();
+            wide.push(0xd800);
+            wide.extend(r"\skynet-brain.exe".encode_utf16());
+            PathBuf::from(std::ffi::OsString::from_wide(&wide))
+        };
+        #[cfg(unix)]
+        let exe = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"/opt/sky\xffnet/skynet-brain"))
+        };
+        for agent in [None, Some("codex")] {
+            let e = mcp_setup(agent, &exe).unwrap_err();
+            assert!(e.starts_with("this program's path is not valid Unicode"), "{e}");
+            assert_eq!(mcp_setup_json(agent, &exe).unwrap_err(), e);
+        }
+    }
 
     #[test]
     fn timing_table_like_python() {

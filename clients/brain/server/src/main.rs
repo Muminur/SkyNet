@@ -8,6 +8,7 @@
 //! skynet-brain models ollama|lmstudio|vllm|openai-compatible [--json]
 //! skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]
 //! skynet-brain mcp [--http 127.0.0.1:8766]
+//! skynet-brain mcp setup [claude-code|codex|muse-code|cursor] [--json]
 //! skynet-brain doctor [--ping] [--ping-spec SPEC]...
 //! skynet-brain notes [--json] [list | add APP TEXT | replace APP OLD [NEW] | remove APP | clear]
 //! skynet-brain replay [RUN.jsonl | runs/]
@@ -42,6 +43,7 @@ const USAGE: &str = "usage: skynet-brain [--config PATH] [--host 127.0.0.1] [--p
                      skynet-brain models openrouter|vercel|ollama|lmstudio|vllm|openai-compatible [--refresh] [--all] [--json]\n       \
                      skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]\n       \
                      skynet-brain mcp [--http 127.0.0.1:8766]\n       \
+                     skynet-brain mcp setup [claude-code|codex|muse-code|cursor] [--json]\n       \
                      skynet-brain doctor [--ping] [--ping-spec SPEC]...\n       \
                      skynet-brain notes [--json] [list | add APP TEXT | replace APP OLD [NEW] | remove APP | clear]\n       \
                      \x20   (replace: without NEW the note OLD is removed; an empty NEW is an error)\n       \
@@ -180,6 +182,11 @@ fn command(cmd: &str, mut cfg: Config, args: Vec<String>) -> i32 {
     let flag = |name: &str| args.iter().any(|a| a == name);
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     match cmd {
+        // `mcp setup`: how to connect an agent to this very program. It prints, and does nothing else.
+        "mcp" if args.first().is_some_and(|a| a == "setup") => match std::env::current_exe() {
+            Ok(exe) => cli::mcp_setup_command(&args[1..], &exe, &mut out, &mut err),
+            Err(e) => fail(&format!("cannot tell where this program is: {e}")),
+        },
         "mcp" => match value("--http") {
             None => {
                 mcp::serve_stdio(cfg);
