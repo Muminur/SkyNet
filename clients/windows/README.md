@@ -157,7 +157,8 @@ capability), so the brain asks the user first, with confirmations off too.
   LibreWolf or another program with that engine.
 - While Drive types a text, the focus is looked at again before each space and
   every 250 ms. A focus that was unknown at the start (a page as a whole) and
-  still is, or that stays in the same row or cell, gets the whole password check again, at most every 250 ms and never
+  still is, or that stays in the same row or cell, gets the whole password
+  check again, at most every 250 ms and never
   past the end of the line, and only "no password field" lets the text go on
   (a check without an answer is made once more). In Firefox that is a search of
   the window each time, so a long text typed into a page as a whole takes

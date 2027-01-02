@@ -617,7 +617,7 @@ mod tests {
         let (unknown, next) = looked(&next, &shown, &lost);
         assert!(unknown.is_empty(), "still lost: the app is seen there");
         assert!(looked(&next, &was, &[]).0.is_empty(), "seen again");
-        assert!(looked(&[app.clone()], &shown, &lost).0.is_empty(), "it never had a picture");
+        assert!(looked(std::slice::from_ref(&app), &shown, &lost).0.is_empty(), "it never had a picture");
         assert_eq!(with_lost(std::slice::from_ref(&app), &[]), [app]);
     }
 
