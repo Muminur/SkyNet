@@ -359,11 +359,12 @@ fn mcp_tools_reach_the_running_brain_and_its_app() {
     assert!(observed["content"][1]["data"].as_str().unwrap().starts_with("/9j/"));
     let meta: Value = serde_json::from_str(&text(&observed)).unwrap();
     assert_eq!((meta["seq"].clone(), meta["mode"].clone()), (json!(1), json!("dry-run")));
-    // The same once more as structured content, for a caller that shows only that: all but the picture.
-    assert_eq!(observed["structuredContent"], meta);
     let mut keys: Vec<&str> = meta.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(keys, ["label", "mode", "seq", "tasks"]);
+    // No structured content: a program that gives its model only that part when
+    // there is one (Codex, by default) would keep the picture from it.
+    assert!(observed.get("structuredContent").is_none(), "{}", text(&observed));
 
     // act: through the gate to the app, which acknowledges.
     let acted = m.tool("skynet_act", json!({"lines": ["click 10 10"]}));

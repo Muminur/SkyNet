@@ -930,6 +930,21 @@ out["mcp_tools"] = [
 ]
 out["mcp_instructions"] = _mcp_ast.literal_eval(_mcp_named["INSTRUCTIONS"])
 
+# The versions of MCP the Python brain speaks: its SDK's own list, the newest
+# first, as the Rust brain lists its own (`PROTOCOL_VERSIONS` in mcp.rs, which
+# a test compares with this). The first is what a client that asks for a
+# version neither brain knows is answered with. A moved pin of the SDK shows
+# here, and the Rust list must follow it.
+try:
+    from mcp.shared.version import SUPPORTED_PROTOCOL_VERSIONS as _mcp_versions  # noqa: E402
+    from mcp.types import LATEST_PROTOCOL_VERSION as _mcp_latest  # noqa: E402
+
+    out["mcp_protocol_versions"] = sorted(_mcp_versions, reverse=True)
+    if out["mcp_protocol_versions"][0] != _mcp_latest:
+        raise ValueError(f"the SDK answers an unknown version with {_mcp_latest}, which is not its newest")
+except Exception as exc:  # the SDK is not installed, or no longer says it this way
+    out["mcp_protocol_versions"] = {"skipped": repr(exc)}
+
 # Vercel AI Gateway (providers/vercel.py): tool calls as command lines, and
 # the request body (Chat Completions, no extras).
 from skynet.providers import vercel as VC  # noqa: E402
