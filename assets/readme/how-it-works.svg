@@ -40,7 +40,7 @@
 
   <rect x="290" y="86" width="300" height="78" rx="12" fill="#334155"/>
   <text x="440" y="113" text-anchor="middle" class="h" fill="#ffffff">Planner · the model you pick</text>
-  <text x="440" y="135" text-anchor="middle" class="s" fill="#e2e8f0">Claude, GPT, Gemini, DeepSeek,</text>
+  <text x="440" y="135" text-anchor="middle" class="s" fill="#e2e8f0">Claude, GPT, Gemini, DeepSeek, Groq,</text>
   <text x="440" y="153" text-anchor="middle" class="s" fill="#e2e8f0">OpenRouter, a local model or the Demo</text>
 
   <rect x="290" y="184" width="300" height="96" rx="12" fill="#0f172a" stroke="#475569"/>
@@ -93,7 +93,7 @@
   <rect x="270" y="450" width="340" height="66" rx="33" fill="#ffffff" stroke="#f59e0b" stroke-width="2"/>
   <circle cx="306" cy="483" r="17" fill="none" stroke="#f59e0b" stroke-width="3.5"/>
   <text x="306" y="488" text-anchor="middle" class="b" font-weight="700" fill="#1f2937">3</text>
-  <text x="334" y="476" class="b" font-weight="700" fill="#1f2937">Confirm pill: Cancel or Now</text>
+  <text x="334" y="476" class="b" font-weight="700" fill="#1f2937">Confirm pill: Cancel or Allow</text>
   <text x="334" y="498" class="s" fill="#4b5563">send, delete, pay, password. Waiting = no.</text>
 
   <!-- Feedback loop -->

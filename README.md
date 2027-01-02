@@ -71,7 +71,7 @@
 | System | File | State |
 |---|---|---|
 | **Windows** 10 or 11, x64 | [`SkyNet-Setup.exe`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe) (about 25 MB) | The main version. Not signed yet. |
-| **macOS** 14 or later, Apple silicon only | [`SkyNet-macOS.dmg`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg) (about 140 MB) | **Preview**, unsigned |
+| **macOS** 14 or later, Apple silicon only | [`SkyNet-macOS.dmg`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg) (about 150 MB) | **Preview**, unsigned |
 | **Linux**, x86_64, glibc 2.39 or newer | [`SkyNet-linux-x86_64.AppImage`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-linux-x86_64.AppImage) (about 78 MB) | **Preview**, command line only |
 
 **macOS and Linux are a preview: built and checked on GitHub's machines, not yet run on a real Mac or Linux desktop.**
@@ -155,7 +155,7 @@ To build SkyNet yourself, see [Build from source](#-build-from-source).
 This section and the ones below describe the Windows app. The macOS and Linux previews [differ](#macos-and-linux).
 
 - **🎙️ Talk, it clicks.** Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere and say it, or type in the popover. A dry run with Claude Haiku planned *"Open the Start menu and find Notepad"* (`press win`, `type "notepad"`, `wait`, `done`) in about **2 seconds**.
-- **🦀 Small, native, written in Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 25 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
+- **🦀 Small, native, written in Rust.** Two programs: `skynet.exe` (about 21 MB) and `skynet-brain.exe` (about 28 MB with on-device speech). One setup of about 25 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
 - **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working. Typing into a classic Windows text field by its element number (`type #N`) goes by window messages and normally leaves that app where it is (tried on Windows' plain edit control only). Other kinds of fields, and buttons pressed by their number (`press #N`), go through UI Automation, and that can bring the app to the front: in SkyNet's own test it did with Microsoft Edge and with a WPF window.
 - **🔒 Your voice stays on your PC.** On-device speech (Parakeet, a one-click download in Settings): a spoken request became text in about **0.9 s** once the model was loaded, on a 4-core laptop. The model starts to load when you first push to talk, not when SkyNet starts, so that first request is slower (27.7 s in one early measurement on that laptop, not repeated on this build; [details](docs/windows-verification.md)).
 - **🛡️ Safety in code, not in a prompt.** Every command passes a safety gate. Sending, deleting, paying and passwords wait for a confirm pill, and waiting it out means no. **Esc twice** or Stop ends a running task (about **0.6 s** on a real PC, with an earlier build).
