@@ -662,6 +662,9 @@ pub struct WinCapture {
     /// when the session listed the windows: what their streams hold may be
     /// another app's (a Store frame can change hands), so they are closed.
     astray: RefCell<Vec<isize>>,
+    /// The windows left out of this look that were there at the last one
+    /// ([`frame::with_lost`]).
+    lost: Vec<(usize, Part)>,
 }
 
 /// The last picture of a window that is printed, its number, and when its
@@ -701,6 +704,7 @@ impl WinCapture {
             printed: HashMap::new(),
             target,
             astray: Default::default(),
+            lost: Vec::new(),
         })
     }
 
@@ -992,6 +996,12 @@ impl WinCapture {
                         _ => {
                             self.streams.remove(&hwnd);
                         }
+                    }
+                    // It was there at the last look: what shows in its place
+                    // now is no change of the screen.
+                    if self.shown.iter().any(|p| p.hwnd == hwnd) {
+                        let gone = |keep| (parts.len(), Part { hwnd, rect, keep, serial: 0, see_through: true });
+                        self.lost.extend(kept.into_iter().map(gone));
                     }
                     continue;
                 }
@@ -1311,12 +1321,14 @@ impl Capture for WinCapture {
         let began = Instant::now();
         self.times.looks += 1;
         let before = self.ready.take();
+        self.lost.clear();
         let key = match &plan.keep {
             None => self.whole_screen(display, plan, began)?,
             Some(keep) => self.own_windows(display, plan, keep, began)?,
         };
         let taken = self.taken(&key, began);
-        let blind = frame::blind(&self.shown, &key.parts);
+        let now = frame::with_lost(&key.parts, &self.lost);
+        let blind = frame::blind(&self.shown, &now);
         let ready = match before {
             Some(r) if r.key == key => {
                 self.times.reused += 1;
@@ -1324,7 +1336,7 @@ impl Capture for WinCapture {
             }
             _ => self.compose(key)?,
         };
-        self.shown = ready.key.parts.clone();
+        self.shown = now;
         let frame = Frame {
             jpeg: Vec::new(),
             width: ready.size.0,

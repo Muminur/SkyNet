@@ -164,6 +164,17 @@ pub fn blind(before: &[Part], now: &[Part]) -> Vec<[f64; 4]> {
     out
 }
 
+/// `parts` with the windows that lost their picture and are left out of the
+/// frame ([`left_out`]) put back in their places (each with how many parts
+/// are below it): for [`blind`], now and at every look while they are lost.
+pub fn with_lost(parts: &[Part], lost: &[(usize, Part)]) -> Vec<Part> {
+    let mut all = parts.to_vec();
+    for (below, part) in lost.iter().rev() {
+        all.insert((*below).min(parts.len()), part.clone());
+    }
+    all
+}
+
 /// Whether the window `hwnd`, which has no picture now, is left out of the
 /// frame, so that what is below it shows. Else it is black there. `layered`:
 /// it can be seen through. `before`: the look before, where it was painted
@@ -578,6 +589,24 @@ mod tests {
         for before in [vec![], vec![part(2, false)], vec![part(2, true)]] {
             assert!(!left_out(2, false, &before), "{before:?}");
         }
+    }
+
+    /// The app below comes into view where it was: nothing the person sees.
+    #[test]
+    fn a_window_that_is_left_out_is_no_change_of_the_screen_for_as_long_as_it_is_lost() {
+        let part = |hwnd, serial, keep, see_through| Part { hwnd, rect: keep, keep, serial, see_through };
+        let over = [200.0, 150.0, 100.0, 100.0];
+        let (app, above) = (part(1, 5, AT, false), part(3, 7, [200.0, 150.0, 100.0, 40.0], false));
+        let lost = [(1, part(2, 0, over, true))];
+        let first = with_lost(&[app.clone(), above.clone()], &lost);
+        assert_eq!(first.iter().map(|p| p.hwnd).collect::<Vec<_>>(), [1, 2, 3], "in its place");
+        let was = [app.clone(), part(2, 6, over, true), above.clone()];
+        let seen = [[200.0, 190.0, 100.0, 60.0]];
+        assert_eq!(blind(&was, &first), seen, "but for what another window covers");
+        assert_eq!(blind(&first, &first), seen, "still lost at the next look");
+        assert!(blind(&first, &was).is_empty(), "seen again: compared with what it was");
+        assert!(left_out(2, true, &first), "and still left out, not black");
+        assert_eq!(with_lost(std::slice::from_ref(&app), &[]), [app]);
     }
 
     #[test]

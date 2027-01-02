@@ -1315,7 +1315,7 @@ pub(super) mod tests {
 
         /// A window of class `top` with the edit of [`NAMED_ENV`] in one of
         /// class `inside`.
-        fn with_a_named_edit(top: &str, inside: &str, plain: bool) -> TestWindow {
+        pub(in crate::win) fn with_a_named_edit(top: &str, inside: &str, plain: bool) -> TestWindow {
             Self::launch(Some(turn()), 0, plain, &[(CLASS_ENV, top), (NAMED_ENV, inside)])
         }
 

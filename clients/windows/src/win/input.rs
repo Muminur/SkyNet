@@ -299,28 +299,27 @@ pub(super) fn search_password(uia: &IUIAutomation, window: &IUIAutomationElement
     }
 }
 
-/// Whether a browser engine draws in window `h`, in a window around it, or
-/// in a visible one inside it (a WebView2 in another app).
-fn is_web(h: HWND) -> bool {
-    ancestry(h).into_iter().any(|a| secure::web_class(&probe::class_name(probe::hwnd(a))))
-        || probe::child_classes(h).iter().any(|c| secure::web_class(c))
-}
 
-/// Which browser engine draws in window `h`, or in a window around it: by
-/// their classes, else by the framework that `h` and its top-level window
-/// name (a browser whose window has another class).
-fn engine(h: HWND) -> Engine {
-    let gecko = ancestry(h).into_iter().any(|a| secure::gecko_class(&probe::class_name(probe::hwnd(a))));
-    let by_class = Engine { web: is_web(h), gecko };
+/// Which browser engine draws in window `h`, in a window around it, or in a
+/// visible one inside it: by their classes, else by the framework that `h`
+/// and its top-level window name (a browser whose window has another class).
+/// None when no class says so and a framework cannot be read: that is not
+/// "no browser".
+fn engine(h: HWND) -> Option<Engine> {
+    let around = ancestry(h).into_iter().map(|a| probe::class_name(probe::hwnd(a)));
+    let by_class = around
+        .chain(probe::child_classes(h))
+        .fold(Engine::default(), |engine, class| engine.or(Engine::of(&class, "")));
     if by_class.web {
-        return by_class;
+        return Some(by_class);
     }
-    let Some(uia) = uia_client() else { return by_class };
-    let framework = |h: HWND| {
+    let uia = uia_client()?;
+    let by_framework = |h: HWND| {
         // SAFETY: a window the caller checked (a stale one is an error), and a property read.
-        unsafe { uia.ElementFromHandle(h).and_then(|e| e.CurrentFrameworkId()) }.unwrap_or_default().to_string()
+        let framework = unsafe { uia.ElementFromHandle(h).and_then(|e| e.CurrentFrameworkId()) }.ok()?;
+        Some(Engine::of("", &framework.to_string()))
     };
-    Engine::of("", &framework(h)).or(Engine::of("", &framework(probe::hwnd(root_of(h)))))
+    Some(by_framework(h)?.or(by_framework(probe::hwnd(root_of(h)))?))
 }
 
 /// What a focused element tells of itself.
@@ -381,8 +380,10 @@ fn web_wait() -> impl FnMut() -> bool {
 /// comes between the two is found by the second.
 fn scan(h: HWND) -> secure::Scan {
     use secure::Scan;
-    if !engine(h).web {
-        return any_password(h);
+    match engine(h) {
+        None => return Scan::Failed,
+        Some(engine) if !engine.web => return any_password(h),
+        Some(_) => {}
     }
     let ask = || {
         let there = page_there(h);
@@ -489,7 +490,8 @@ fn focused_element(h: HWND) -> secure::Focus {
         let Some(elements) = (0..n).map(|i| found.GetElement(i).ok()).collect::<Option<Vec<_>>>() else {
             return Focus::Failed;
         };
-        secure::posted_focus(engine(h), &elements.iter().map(told).collect::<Vec<_>>())
+        let Some(engine) = engine(h) else { return Focus::Failed };
+        secure::posted_focus(engine, &elements.iter().map(told).collect::<Vec<_>>())
     }
 }
 
@@ -512,7 +514,7 @@ fn drive_focus(h: HWND) -> secure::Focus {
             Err(_) => return Focus::Failed,
         }
     }
-    let window = engine(h);
+    let Some(window) = engine(h) else { return Focus::Failed };
     let focused = || {
         // SAFETY: asks UI Automation for the system's focused element.
         let e = unsafe { uia.GetFocusedElement() }.ok()?;
@@ -529,7 +531,7 @@ fn drive_focus(h: HWND) -> secure::Focus {
 /// whose app did not answer held one search for 140 s (the fixture's
 /// `--hang-uia`, e2e_background.rs). A search of a big window takes seconds
 /// (about a millisecond per classic control, measured there).
-const SEARCH_DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const SEARCH_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Searches that may run at once in one app, counting those past their
 /// deadline, which cannot be stopped: with that many unanswered, no more are
@@ -590,14 +592,10 @@ pub(super) fn keys_window() -> HWND {
 }
 
 /// Drive: what [`keys_window`] is.
-fn drive_focus_kind(deadline: Duration, stopped: &dyn Fn() -> bool) -> FocusKind {
+pub(super) fn drive_focus_kind(deadline: Duration, stopped: &dyn Fn() -> bool) -> FocusKind {
     receiver_kind(keys_window(), false, deadline, stopped) // a null window: nothing to tell by, Unknown
 }
 
-/// [`drive_focus_kind`] for a look while text is typed ([`focus::Typing`]).
-pub(super) fn focus_kind_now(stopped: &dyn Fn() -> bool) -> FocusKind {
-    drive_focus_kind(SEARCH_DEADLINE, stopped)
-}
 
 /// Before each later part of a typed line is checked again
 /// ([`skynet_client_core::safety::segments`]), the target gets this long to
@@ -1164,7 +1162,7 @@ impl WinInput {
         let enters = safety::enters_keys(events);
         // While text is typed: the focus is looked at again and again.
         let gaps = keys::after_gaps(events);
-        let typing = RefCell::new(focus::Typing::new(&gaps, secure_ok, expected.clone()));
+        let typing = RefCell::new(focus::Typing::new(&gaps, secure_ok, expected.clone()).until(line_end));
         let gap = Cell::new(0);
         let running = || if stop.raised() { Err(safety::STOPPED_BY_USER.to_string()) } else { Ok(()) };
         let stopped = self.stop_watch();
@@ -1561,6 +1559,23 @@ mod tests {
         }
         // SAFETY: a query of a handle that is none.
         assert_eq!(any_password(HWND(std::ptr::null_mut())), secure::Scan::Failed);
+    }
+
+    /// Gecko in the window itself, or in a window inside another program's.
+    #[test]
+    fn gecko_is_known_by_the_class_of_a_window_around_or_inside() {
+        use super::super::ax::tests::TestWindow;
+        for (top, inside, gecko) in [
+            ("MozillaWindowClass", "SkyNetTestInner", true),
+            ("SkyNetTestTop", "MozillaWindowClass", true),
+            ("SkyNetTestTop", "Chrome_WidgetWin_1", false),
+        ] {
+            let window = TestWindow::with_a_named_edit(top, inside, false);
+            let want = Engine { web: true, gecko };
+            assert_eq!(engine(probe::hwnd(window.top)), Some(want), "{top}, {inside}");
+        }
+        // No class says so, and nothing can be asked: not "no browser".
+        assert_eq!(engine(HWND(std::ptr::null_mut())), None);
     }
 
     /// A focus that cannot be told about is never "plain": a null window,

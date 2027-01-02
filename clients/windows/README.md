@@ -145,8 +145,9 @@ capability), so the brain asks the user first, with confirmations off too.
   loses its name, as a text does in every app.
 - How Gecko, Firefox's engine, is recognised (`secure::Engine`): by a window
   class `Mozilla*` or by the framework `Gecko`, either is enough. For the
-  focus, in Background and in Drive: the class of the window the keys go to or
-  of one around it, the framework that window or its top-level window names,
+  focus, in Background and in Drive: the class of the window the keys go to, of
+  one around it or of a visible one inside it, the framework that window or its
+  top-level window names,
   and the class and the framework of the focused element. For the names in the
   element list: the class of the top-level window or of a window inside it
   that the element is in, and the element's own framework. Only Firefox was
@@ -154,10 +155,12 @@ capability), so the brain asks the user first, with confirmations off too.
   LibreWolf or another program with that engine.
 - While Drive types a text, the focus is looked at again before each space and
   every 250 ms. A focus that was unknown at the start (a page as a whole) and
-  still is gets the whole password check again at each look, and only "no
-  password field" lets the text go on. In Firefox that is a search of the
-  window each time, so a long text typed into a page as a whole takes longer
-  there.
+  still is gets the whole password check again, at most every 250 ms and never
+  past the end of the line, and only "no password field" lets the text go on
+  (a check without an answer is made once more). In Firefox that is a search of
+  the window each time, so a long text typed into a page as a whole takes
+  longer there, and on a very large page it can reach the limit of 20 s and
+  stop part way.
 - Drive looks again right after each check, before the keys go out: a key or
   click of the user, a held modifier or another window in front since the
   check began stops the line.

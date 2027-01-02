@@ -124,13 +124,15 @@ that day together for 0.4.0. These changes have run in the unit tests and on
 GitHub's machine only, not yet on a real PC:
 
 - While Drive types, a focus that was unknown at the start and still is gets
-  the password check again at every look (before each space, and every 250 ms).
+  the password check again, at most every 250 ms. An answer that is not "no
+  password field" stops the text, after one more try when there was no answer.
   Before, a login dialog that opened in Firefox during a long text could have
   got the rest of it. This case was found by reading the code; it was not seen.
 - A focus that Firefox puts on a part of the page that takes no keys itself (a
   group, a list, a table, a text) is "unknown" too beside a password field.
   This was not seen either.
-- Firefox's engine, Gecko, is known by the window class `Mozilla*` or by the
+- Firefox's engine, Gecko, is known by the window class `Mozilla*` (also of a
+  window inside another program's) or by the
   framework `Gecko` that its elements name, in Background, in Drive and for
   the names in the element list. Before, Background and the list went by the
   class alone in most cases.
@@ -147,6 +149,9 @@ Limits that stand:
   Automation yet counts as "no password field".
 - If Firefox names a button, a link or a field while a password field has the
   focus, SkyNet takes its word for it. That was not seen.
+- After a yes to typing a text where Firefox names only the page, Drive goes on
+  when the page moves the focus to another field during that text: the rest
+  would appear there. Where the password field is named, the text stops.
 - A hidden copy of a password in a button, a link, a list row or a table cell
   is listed by its text, in every app and browser, when its place is inside
   the window. Their names stay because the safety check judges a press by
@@ -295,7 +300,9 @@ Limits that stand:
   many looks for a slow app.
 - A see-through window that had a picture and then cannot be captured is left
   out of the frame, and the log says so, until it can be captured again. What
-  it had drawn is missing meanwhile.
+  it had drawn is missing meanwhile, also when it was solid, such as a dialog
+  that an app draws itself: the model then sees the window below as if nothing
+  were over it. That it is missing does not count as a change of the screen.
 - Below a see-through window, a window that cannot be captured any more is
   black, and that black is told as a change of the screen once.
 - The rule that a see-through window which loses its capture is left out (the

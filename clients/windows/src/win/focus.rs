@@ -165,6 +165,10 @@ pub struct Typing {
     /// That element, to ask it again ([`keeps_keys`]).
     field: Option<Field>,
     looked: Instant,
+    /// When the password check of an unknown focus last said "plain".
+    plain: Option<Instant>,
+    /// The line, its checks too, is over by then ([`keys::LINE_LIMIT`]).
+    end: Option<Instant>,
     /// Time the looks took that the pauses have not made up for yet.
     owed: Duration,
 }
@@ -182,8 +186,16 @@ impl Typing {
             start: Focused::Unknown,
             field: None,
             looked: Instant::now(),
+            plain: None,
+            end: None,
             owed: Duration::ZERO,
         }
+    }
+
+    /// The line ends by `end`, and so do the checks.
+    pub fn until(mut self, end: Instant) -> Typing {
+        self.end = Some(end);
+        self
     }
 
     /// A part of the text begins (the line, or what follows a Tab or line
@@ -198,6 +210,7 @@ impl Typing {
             None => (focus, field),
         };
         self.looked = Instant::now();
+        self.plain = None;
         if stopped() {
             return Err(safety::STOPPED_BY_USER.into());
         }
@@ -214,16 +227,16 @@ impl Typing {
     /// counts, and while the focus stays unknown the check before the line is
     /// made again, which has to say "plain" as it did then.
     pub fn check(&mut self, stopped: &dyn Fn() -> bool) -> Result<(), String> {
-        self.check_by(stopped, &mut || now(None, stopped), &mut || input::focus_kind_now(stopped))
+        self.check_by(stopped, &mut || now(None, stopped), &mut |within| input::drive_focus_kind(within, stopped))
     }
 
     /// [`Typing::check`] with what it asks: `look`, what has the focus, and
-    /// `kind`, whether that is a password field.
+    /// `kind`, whether that is a password field, answered within a time.
     fn check_by(
         &mut self,
         stopped: &dyn Fn() -> bool,
         look: &mut dyn FnMut() -> Focused,
-        kind: &mut dyn FnMut() -> FocusKind,
+        kind: &mut dyn FnMut(Duration) -> FocusKind,
     ) -> Result<(), String> {
         let begun = Instant::now();
         let mut focus = look();
@@ -234,7 +247,23 @@ impl Typing {
         // Still unknown says nothing of a password field: Firefox goes on
         // naming its page when one in it took the focus.
         let blind = focus == Focused::Unknown && self.start == Focused::Unknown && !self.secure_ok;
-        let kind = if blind && !stopped() { kind() } else { FocusKind::Plain };
+        // A search of the whole window in Firefox: made no more often than
+        // the focus is looked at while letters are typed, and, as above,
+        // once more when it has no answer. Never past the end of the line.
+        let end = self.end;
+        let mut ask = || {
+            let left = end.map_or(input::SEARCH_DEADLINE, |end| end.saturating_duration_since(Instant::now()));
+            if left.is_zero() || stopped() { FocusKind::Unknown } else { kind(left.min(input::SEARCH_DEADLINE)) }
+        };
+        let stands = blind && self.plain.is_some_and(|at| at.elapsed() < LOOK_EVERY);
+        let kind = if !blind || stands {
+            FocusKind::Plain
+        } else {
+            Some(ask()).filter(|k| *k != FocusKind::Unknown).unwrap_or_else(ask)
+        };
+        if !stands {
+            self.plain = (blind && kind == FocusKind::Plain).then(Instant::now);
+        }
         let kept = is_suggestion(&self.start, &focus)
             && self.field.clone().is_some_and(|f| in_front_app(stopped, move || keeps_keys(&f)) == Some(true));
         if stopped() {
@@ -517,7 +546,9 @@ fn describe(
             return Some(Focused::Password { owner });
         }
         let control_type = e.CachedControlType().ok()?.0;
-        let engine = Engine::of(&text(e.CachedClassName()), &text(e.CachedFrameworkId()));
+        // (Its own answer, or that of the window it is in.)
+        let engine = Engine::of(&text(e.CachedClassName()), &text(e.CachedFrameworkId()))
+            .or(Engine::of(&probe::class_name(root), ""));
         let role = uia::role(control_type);
         // (In Firefox a text or a picture is no more told from a field in the page than the page is.)
         let page = (engine.web && secure::bare_focus(control_type, false))
@@ -684,7 +715,7 @@ mod tests {
             let mut t = Typing::new(&[], secure_ok, None);
             t.start = start.clone();
             let mut asked = 0;
-            let r = t.check_by(&|| false, &mut || focus.clone(), &mut || {
+            let r = t.check_by(&|| false, &mut || focus.clone(), &mut |_| {
                 asked += 1;
                 kind
             });
@@ -693,7 +724,8 @@ mod tests {
         let unknown = Focused::Unknown;
         assert_eq!(look(&unknown, &unknown, FocusKind::Plain, false), (1, Ok(())), "still an ordinary page");
         assert_eq!(look(&unknown, &unknown, FocusKind::Password, false), (1, Err(safety::SECURE_FIELD_KEYS.into())));
-        assert_eq!(look(&unknown, &unknown, FocusKind::Unknown, false), (1, Err(safety::SECURE_FIELD_UNCHECKED.into())));
+        let unchecked = || Err(safety::SECURE_FIELD_UNCHECKED.to_string());
+        assert_eq!(look(&unknown, &unknown, FocusKind::Unknown, false), (2, unchecked()), "asked once more");
         // The person said yes to this line, whatever has the focus.
         for kind in [FocusKind::Plain, FocusKind::Password, FocusKind::Unknown] {
             assert_eq!(look(&unknown, &unknown, kind, true), (0, Ok(())), "{kind:?}");
@@ -705,11 +737,44 @@ mod tests {
         // A stop during the check is a stop, and no refusal.
         let stop = std::cell::Cell::new(false);
         let mut t = Typing::new(&[], false, None);
-        let r = t.check_by(&|| stop.get(), &mut || Focused::Unknown, &mut || {
+        let r = t.check_by(&|| stop.get(), &mut || Focused::Unknown, &mut |_| {
+            assert!(!stop.get(), "asked after the stop");
             stop.set(true);
             FocusKind::Unknown
         });
         assert_eq!(r, Err(safety::STOPPED_BY_USER.into()));
+    }
+
+    /// The check of an unknown focus may search the whole window: one slow
+    /// answer stops no text, a page is searched no more often than letters
+    /// are looked after, and the line still ends in time.
+    #[test]
+    fn the_password_checks_of_an_unknown_focus_stop_no_text_and_outlast_no_line() {
+        let run = |t: &mut Typing, answers: &[FocusKind]| {
+            let mut left = Vec::new();
+            let mut answers = answers.iter();
+            let r = t.check_by(&|| false, &mut || Focused::Unknown, &mut |within| {
+                left.push(within);
+                *answers.next().expect("asked too often")
+            });
+            (left, r)
+        };
+        use FocusKind::{Password, Plain, Unknown};
+        let mut t = Typing::new(&[], false, None);
+        let (asked, r) = run(&mut t, &[Unknown, Plain]);
+        assert_eq!((asked.len(), r), (2, Ok(())), "one slow answer stops no text");
+        // At the next space, moments later: that answer still stands.
+        assert_eq!(run(&mut t, &[]), (vec![], Ok(())));
+        std::thread::sleep(LOOK_EVERY);
+        let (asked, r) = run(&mut t, &[Password]);
+        assert_eq!((asked.len(), r), (1, Err(safety::SECURE_FIELD_KEYS.into())), "no longer than that");
+        assert_eq!(run(&mut t, &[Password]).0.len(), 1, "and only \"plain\" stands");
+        // Near the end of the line: no more time than is left, and none past it.
+        let mut t = Typing::new(&[], false, None).until(Instant::now() + Duration::from_millis(400));
+        let (asked, _) = run(&mut t, &[Plain]);
+        assert!(asked[0] <= Duration::from_millis(400), "{asked:?}");
+        let mut t = Typing::new(&[], false, None).until(Instant::now());
+        assert_eq!(run(&mut t, &[]), (vec![], Err(safety::SECURE_FIELD_UNCHECKED.into())));
     }
 
     #[test]
