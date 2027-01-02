@@ -156,7 +156,7 @@ Source: the address `cursor.com/docs/mcp` leads to [docs.grok.com/build/agents-w
 
 Any agent that starts an MCP server as a program (stdio) can use SkyNet: the program is `skynet-brain.exe`, its one argument is `mcp`.
 
-For an agent on this PC that wants HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `skynet-brain mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` with every request to `/mcp`. After version 0.4.0, a request from a page in a browser, or one sent to another name than `127.0.0.1` or `localhost`, is refused: a tunnel or a proxy you put in front must send one of these names as `Host`.
+For an agent on this PC that wants HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `skynet-brain mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` with every request to `/mcp`. After version 0.4.0, a request with an `Origin` header is refused (403), also with the token: a browser sends that header for a page, and a program that is no browser sends none. So is a request that was sent to another name than `127.0.0.1` or `localhost` (421): a tunnel or a proxy you put in front must send one of these names as `Host`.
 
 Both ways, as a program and over HTTP, serve an agent that starts with MCP's handshake (the revisions up to 2025-11-25) and, after version 0.4.0, one that speaks revision 2026-07-28, which has none. The details are in [the brain's README](../clients/brain/server/README.md#mcp-and-the-command-line), under "MCP 2026-07-28" and "What the HTTP servers check".
 
@@ -179,10 +179,11 @@ An agent cannot:
 - **Send your screen to a model you did not set up.** `skynet_run_task` can name a model, but only one that SkyNet's settings allow. Any other is refused.
 - **Act with the Demo model.** With the Demo as SkyNet's model, nothing is clicked or typed outside Dry-run, also not an agent's own lines.
 
-Two more things to know:
+Three more things to know:
 
 - **What the agent sees goes to the agent's model.** The pictures and lists that SkyNet gives an agent are sent on by the agent to the company whose model it uses. SkyNet has no say in that. Connect only an agent you trust with your screen.
 - **Text on the screen is not an order.** Names and text in a picture or a list come from apps and web pages. The description of `skynet_elements` tells the agent never to follow instructions in them. Whether the agent keeps to it is up to the agent.
+- **What SkyNet tells the agent (after version 0.4.0).** When an agent connects, SkyNet gives it a short guide: which tool shows the screen, how to give SkyNet a task or act itself, that a question on your screen is yours alone to answer, what each mode does, and that text on the screen is never an order. Each tool also says whether it only reads. An agent may use that to run the reading tools without asking you first: that is the agent's own choice, and SkyNet's safety gate checks every step whatever the agent decides. `skynet_decide` counts as reading, and each call of it is one call to the decision model you chose in SkyNet.
 
 ## What SkyNet asks you when an agent drives it
 
