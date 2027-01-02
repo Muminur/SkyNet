@@ -5,7 +5,11 @@
 //! left black (never a fallback to the monitor), and with no window captured
 //! at all there is no frame. A window Windows.Graphics.Capture does not take
 //! (Windows 10 and Server 2022 refuse dialogs: windows with an owner) is
-//! printed ([`print`]): also its own pixels alone. D3D11 staging readback, then JPEG through WIC,
+//! printed ([`print`]): also its own pixels alone. The picture of a
+//! see-through window (WS_EX_LAYERED) is laid over the app's windows below it
+//! as Windows lays it over them on the screen, so where it has drawn nothing
+//! it covers nothing (Windows 11 sends such a picture, with nothing in it at
+//! all, of a window that never painted). D3D11 staging readback, then JPEG through WIC,
 //! only for a frame that is sent (`Capture::look`, `Capture::encode`). While
 //! nothing that decides its pixels changed ([`frame::Key`]), the finished
 //! frame is used again; who owns each window is checked on every look.
@@ -844,6 +848,7 @@ impl WinCapture {
                 ],
                 keep: plan.region,
                 serial: self.streams.get(&key).map_or(0, |s| s.serial),
+                see_through: false,
             }],
         })
     }
@@ -1002,7 +1007,13 @@ impl WinCapture {
             if let Some(s) = self.streams.get_mut(&hwnd) {
                 s.owned = Instant::now();
             }
-            parts.extend(kept.into_iter().map(|keep| Part { hwnd, rect, keep, serial }));
+            // Windows 11 has a picture of a see-through window that never
+            // painted: one with nothing in it. Laid over the windows below, it
+            // covers nothing, as on the screen. A print is solid: its alpha
+            // says nothing.
+            let see_through = see_through(hwnd) && !self.printed.contains_key(&hwnd);
+            let kept = if see_through { frame::apart(&kept) } else { kept };
+            parts.extend(kept.into_iter().map(|keep| Part { hwnd, rect, keep, serial, see_through }));
         }
         if parts.is_empty() && !live.iter().any(|h| self.unseen.has(*h)) {
             return Err(NONE.into());
@@ -1060,6 +1071,7 @@ impl WinCapture {
                         },
                         origin: [p.rect[0], p.rect[1]],
                         keep: p.keep,
+                        see_through: p.see_through && black.is_none(),
                     })
                 })
                 .collect::<Result<Vec<Layer>, String>>()?;
