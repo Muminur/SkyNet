@@ -12,9 +12,9 @@ window that day (Windows 11, an earlier stage of the code), and what the
 real-desktop tests of the final code did when they were started again (every
 start stopped at a locked desktop, so none of those starts ran them), and the
 last section lists what has not been confirmed on a real PC. "The final
-code" there means the code of 2026-12-20: it has changed since, and no
-run of the real-desktop tests on the later code is on record for a person's PC,
-except the capture tests on 2027-01-02 (the section after the next one).
+code" there means the code of 2026-12-20. It has changed since. The real-desktop
+tests of the later code ran on a real Windows 11 PC on 2027-01-02 (the two
+sections after the next one).
 GitHub's machine runs them for every pull request (next section). The steps for
 a person are in [`owner-checks.md`](owner-checks.md).
 
@@ -88,7 +88,8 @@ there at the same commit, in two runs.
   into the password input without a yes, and Drive's check answered "plain"
   too (the test sends no Drive keys). This is fixed in the same pull request:
   in a Firefox window that holds a password field, a focus on the page is
-  "unknown", so the line is refused and the person is asked. SkyNet still
+  "unknown", so the line is refused and the person is asked. Why Firefox said
+  so was not found out. SkyNet still
   cannot name the field there, so the test of the other browsers stops for
   Firefox where it expects "password" (`Firefox, Background: left: Unknown,
   right: Password`). That test is therefore not in the repository for
@@ -117,6 +118,39 @@ the test of the other browsers would stop at the same place; it was not run
 there. Not checked in Firefox: what the client state tells of the focus
 beyond "nothing", typing by number, "show password", and a click on the
 field.
+
+**Changed after those runs**, in the pull request that brought both fixes of
+that day together for 0.4.0. These changes have run in the unit tests and on
+GitHub's machine only, not yet on a real PC:
+
+- While Drive types, a focus that was unknown at the start and still is gets
+  the password check again at every look (before each space, and every 250 ms).
+  Before, a login dialog that opened in Firefox during a long text could have
+  got the rest of it. This case was found by reading the code; it was not seen.
+- A focus that Firefox puts on a part of the page that takes no keys itself (a
+  group, a list, a table, a text) is "unknown" too beside a password field.
+  This was not seen either.
+- Firefox's engine, Gecko, is known by the window class `Mozilla*` or by the
+  framework `Gecko` that its elements name, in Background, in Drive and for
+  the names in the element list. Before, Background and the list went by the
+  class alone in most cases.
+- The Firefox test also prints the control type of the hidden text and of what
+  has the focus.
+
+Limits that stand:
+
+- Other programs with Gecko (Thunderbird, Tor Browser, LibreWolf, Waterfox)
+  should get the same rules by their window class or framework. None of them
+  was checked, nor a Firefox with a window class of its own.
+- A password field in a frame (`iframe`) or in a shadow tree was not checked
+  in any browser. In Drive, a frame that Firefox has not built for UI
+  Automation yet counts as "no password field".
+- If Firefox names a button, a link or a field while a password field has the
+  focus, SkyNet takes its word for it. That was not seen.
+- A hidden copy of a password in a button, a link, a list row or a table cell
+  is listed by its text, in every app and browser, when its place is inside
+  the window. Their names stay because the safety check judges a press by
+  the name: without it, a "Delete" would be pressed unasked.
 
 Not checked anywhere: Microsoft Store (UWP) apps, a browser with a person's
 own profile, extensions or password manager, real sites, other versions of
@@ -264,6 +298,11 @@ Limits that stand:
   it had drawn is missing meanwhile.
 - Below a see-through window, a window that cannot be captured any more is
   black, and that black is told as a change of the screen once.
+- The rule that a see-through window which loses its capture is left out (the
+  second limit above) came after the runs on the real PC. It is checked by a
+  unit test, and so is the question whether a window has an alpha of its own,
+  on real windows and without a capture. No window was made to lose its
+  capture.
 - Where Windows takes no capture of a see-through window, as Windows Server
   2022 does for the ones of these tests, what that window has drawn is
   missing from the frame.
@@ -694,13 +733,16 @@ Where a test or an earlier build covers part of an item, that is said.
   lines, about a page, for the 69.) The foreground window and the pointer were
   the same before and after. No other app was tried, no sideways scroll, and
   no scroll in Drive.
-- **The gated tests (`e2e_background.rs`) on a person's PC.** They run on
-  GitHub's machine (second section). On a real PC they were started 12 times
-  (twice on the evening of 2026-12-19, once on 2026-12-20 at about 02:00, and
-  nine times on 2026-12-20 on the final code): every time 22 of 23 stopped on
-  a locked desktop (above), so no full run of the later code on a real PC is on
-  record. `clients/scripts/desktop-checks.ps1` makes one and writes the table for
-  this page.
+- **The gated tests on a person's PC with the code of 0.4.0 as released.**
+  They run on GitHub's machine (second section). On a real Windows 11 PC all of
+  them ran on 2027-01-02 at commit 0501992, the code before the last fixes:
+  `e2e_background` passed 41 of 41 in two runs, after a first run with 8
+  failures while other builds were running on the PC, and `e2e_windows` 6 of 6
+  in two runs; the sections above say what ran there with the fixes. The
+  changes made after the reviews of those fixes have not run there.
+  `clients/scripts/desktop-checks.ps1` runs them all and writes the table for
+  this page. (The 12 starts of 2026-12-19 and 2026-12-20 stopped at a locked
+  desktop.)
 - **The brain's 7-second wait for a focus answer.** When a client that offers
   `focus.kind` does not answer within 7 s, the brain treats the focus as
   unknown and asks. That path has no test.

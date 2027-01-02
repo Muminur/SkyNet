@@ -574,6 +574,7 @@ apps, in Firefox as in the other browsers, and in a person's own pages and
 apps (a page and a WPF window of the tests' own were checked on a real PC on
 2027-01-02, in Edge, Chrome and Brave), the error for a brain run as administrator (unit
 tests only), **Remove my data too** in the uninstaller, and the real-desktop
-tests for Background and password fields on the final code (started 12
-times, and each time 22 of the 23 stopped at a locked desktop). What was and
+tests on the code of 0.4.0 as released (the code before its last fixes passed
+them on a Windows 11 PC on 2027-01-02, but for the fault in the picture that
+one of those fixes is for). What was and
 was not checked is listed in `../../docs/windows-verification.md`.
