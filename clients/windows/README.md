@@ -377,9 +377,11 @@ cargo test --locked --manifest-path clients/Cargo.toml -p skynet-windows --test 
 
 Its `real_apps` tests make the password checks again in apps that are not the
 fixture: a WPF window, and a page of their own in each of Microsoft Edge,
-Google Chrome, Brave and Mozilla Firefox that the PC has. Each browser is
-started with a new, empty profile folder, without first-run pages and without
-network, and is ended with everything it started. A browser that is not
+Google Chrome, Brave and Mozilla Firefox that the PC has. Firefox gets the
+first part only (the password is never read, and no key is typed without a
+yes), because it does not tell which field of its page has the focus. Each
+browser is started with a new, empty profile folder, without first-run pages
+and without network, and is ended with everything it started. A browser that is not
 installed is no failure: its test prints "skipped: ... is not installed" and
 passes, also with `SKYNET_REQUIRE_E2E=1`. CI fails for every such line that
 `scripts/ci/rust_skips.py` does not list with its reason (GitHub's runner has
