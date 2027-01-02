@@ -1,19 +1,20 @@
 <!DOCTYPE html>
 <html lang="en">
-<!-- The page of tests/real_apps/mod.rs. The password is made up. Its length
-     and how the field shows it are in the title, for the test to read. -->
+<!-- The page of tests/real_apps/mod.rs, shown in each browser it has a test
+     for. The password is made up. Its length and how the field shows it are
+     in the title, for the test to read. -->
 <head>
 <meta charset="utf-8">
 <title>SkyNet test login: starting</title>
 </head>
 <body>
 <p><label>User name <input id="user" type="text" value="someone"></label></p>
-<p><label>Secret word <input id="secret" type="password" value="s3cret-edge" autofocus></label></p>
+<p><label>Secret word <input id="secret" type="password" value="s3cret-page" autofocus></label></p>
 <!-- Copies that cannot be seen: one keeps its place (Edge does not list it at
      all), one lies outside, and a text beside it. -->
-<p><input id="kept" aria-label="Secret word" type="text" value="s3cret-edge" style="visibility: hidden"></p>
-<input id="outside" aria-label="Secret word" type="text" value="s3cret-edge" style="position: absolute; left: -9999px">
-<p style="position: absolute; left: -9999px">s3cret-edge</p>
+<p><input id="kept" aria-label="Secret word" type="text" value="s3cret-page" style="visibility: hidden"></p>
+<input id="outside" aria-label="Secret word" type="text" value="s3cret-page" style="position: absolute; left: -9999px">
+<p style="position: absolute; left: -9999px">s3cret-page</p>
 <!-- And one nobody sees that has a text of its own, no secret: a known gap. -->
 <p><input id="clear" aria-label="Transparent" type="text" value="see-through" style="opacity: 0"></p>
 <p><button id="show" type="button">Show or hide</button></p>

@@ -66,10 +66,17 @@ not needed any more fails too. An `xfail` counts as a skip, and only the tests
 in `WINDOWS_KNOWN_FAILURES` there may have one. On Windows,
 `SKYNET_REQUIRE_E2E=1` makes a gated Rust test fail instead of skipping, and
 `scripts/ci/rust_skips.py` lists every `#[ignore]`d test the same way.
+One kind of test still skips there: the test of a password field in a browser
+(`clients/windows/tests/real_apps`) on a machine that does not have that
+browser prints "skipped: ... is not installed" and passes, because no PC has
+to have all four. `rust_skips.py` fails CI for every such line but the ones
+it lists with their reason (`SKIPPED`: GitHub's runner has no Brave), and for
+a listed one that did not skip.
 
 `clients/scripts/desktop-checks.ps1` runs the gated Rust tests on your own
 Windows desktop. It moves the real mouse and presses real keys, and asks before
-it starts; CI only checks that it parses.
+it starts; CI only checks that it parses. Its table names the browsers whose
+tests did not run because the PC does not have them.
 
 No CI job covers these; run them by hand when you change what they test:
 
@@ -79,6 +86,10 @@ No CI job covers these; run them by hand when you change what they test:
 - the Rust tests that need a microphone, a speaker, a speech model, Notepad or
   this PC's own Codex or programs: the last group in
   `scripts/ci/rust_skips.py` (`cargo test ... -- --ignored`);
+- the Rust test of a password field in Brave
+  (`a_password_input_in_brave_is_never_read_and_keys_ask_first`), which
+  GitHub's runner does not have: it runs with the other real-desktop tests on
+  a PC that has Brave (`clients/scripts/desktop-checks.ps1`);
 - the Python tests of files this repository does not have:
   `test_the_real_cask_can_be_filled`,
   `test_unrendered_template_refuses_to_guess_a_repo`,

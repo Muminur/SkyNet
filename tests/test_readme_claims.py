@@ -156,6 +156,32 @@ def test_the_desktop_script_warns_and_asks_before_it_does_anything():
         assert path not in code, path
 
 
+def test_the_desktop_script_says_which_browsers_tests_did_not_run():
+    # Where a PC lacks a browser, that browser's test says so and passes.
+    tests = (ROOT / "clients/windows/tests/real_apps/mod.rs").read_text(encoding="utf-8")
+    assert 'eprintln!("skipped: {} is not installed", self.name);' in tests
+    names = re.findall(r'^    name: "([^"]+)",$', tests, re.M)
+    assert len(names) >= 3 and "Brave" in names, names
+    code = SCRIPT.read_text(encoding="utf-8")
+    runs = [line for line in code.splitlines() if "& cargo test" in line]
+    assert len(runs) == 1 and "--show-output" in runs[0], runs
+    found = re.search(r"\$_ -match '(\^skipped: [^']+\$)'", code)
+    assert found, "the script does not look for the tests that did not run"
+    for name in names:
+        said = re.fullmatch(found.group(1), f"skipped: {name} is not installed")
+        assert said and said.group(1) == name, name
+    # Nothing else a test may say goes into the table: it could be a folder of the PC.
+    for line in (
+        r"skipped: C:\Users\me is not installed",
+        "skipped: set SKYNET_PYTHON",
+        "x skipped: Brave is not installed",
+    ):
+        assert not re.fullmatch(found.group(1), line), line
+    notes = code[found.end() :]
+    # Not counted as passed, each of them (a browser can have two tests).
+    assert "not run, because not installed:" in notes and "[int]$passed - $skipped.Count" in notes
+
+
 def test_no_workflow_or_makefile_runs_the_desktop_script():
     files = [ROOT / "Makefile", *(ROOT / ".github").rglob("*.yml")]
     assert len(files) > 2

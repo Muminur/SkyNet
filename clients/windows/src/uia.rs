@@ -71,8 +71,9 @@ pub mod property {
     pub const IS_PASSWORD: i32 = 30019;
     pub const NATIVE_WINDOW_HANDLE: i32 = 30020;
     pub const IS_OFFSCREEN: i32 = 30022;
+    pub const FRAMEWORK_ID: i32 = 30024;
 
-    pub const CACHED: [i32; 10] = [
+    pub const CACHED: [i32; 11] = [
         BOUNDING_RECTANGLE,
         PROCESS_ID,
         CONTROL_TYPE,
@@ -83,6 +84,7 @@ pub mod property {
         IS_PASSWORD,
         IS_OFFSCREEN,
         NATIVE_WINDOW_HANDLE,
+        FRAMEWORK_ID,
     ];
 }
 
@@ -401,6 +403,20 @@ pub fn look(small: usize, left: &mut usize, above: Above, combo_box: bool, insid
 pub fn can_be_seen(rect: [i64; 4], offscreen: bool, login: Option<[i64; 4]>) -> bool {
     let apart = |w: [i64; 4]| (0..2).any(|i| rect[i] >= w[i] + w[i + 2] || rect[i] + rect[i + 2] <= w[i]);
     rect[2] > 0 && rect[3] > 0 && !login.is_some_and(|window| offscreen || apart(window))
+}
+
+/// Whether an element's name and help text are told. Not those of a text
+/// nobody sees (`seen`: [`can_be_seen`]) beside a password field: it may be
+/// the password. Gecko reports a text of a page as an edit control named by
+/// the text (Firefox 127.0 did, tests/real_apps), so there
+/// (`gecko`) the same goes for a field nobody sees; in other apps a field's
+/// name is its label, and stays. A button, a link, a row or a cell keeps its
+/// name too, in every app: the safety check judges a press by it, and a
+/// "Delete" without its name would be pressed unasked. So a hidden copy of
+/// the password in one of those is told (a known gap).
+pub fn name_told(control_type: i32, seen: bool, beside_password: bool, gecko: bool) -> bool {
+    let text = control_type == control::TEXT || (gecko && control_type == control::EDIT);
+    seen || !beside_password || !text
 }
 
 /// The window rectangle an element is measured against ([`can_be_seen`]):
@@ -977,6 +993,27 @@ mod tests {
             assert!(!can_be_seen(rect, false, Some(window)), "outside: {rect:?}");
             assert!(can_be_seen(rect, false, None));
         }
+    }
+
+    /// Firefox 127.0 reported the page's texts as edit controls named by
+    /// the text: a hidden copy of the password was listed by that name
+    /// (tests/real_apps).
+    #[test]
+    fn in_firefox_a_field_nobody_sees_beside_a_password_field_loses_its_name_as_a_text_does() {
+        for gecko in [false, true] {
+            // A text nobody sees beside a password field may be the password.
+            assert!(!name_told(control::TEXT, false, true, gecko));
+            // Seen, or in a window without a password field, everything keeps its name.
+            for control_type in [control::TEXT, control::EDIT, control::BUTTON] {
+                assert!(name_told(control_type, true, true, gecko), "{control_type}");
+                assert!(name_told(control_type, false, false, gecko), "{control_type}");
+            }
+            assert!(name_told(control::BUTTON, false, true, gecko), "no text of the page");
+        }
+        // A field's name is its label in other apps, and stays.
+        assert!(name_told(control::EDIT, false, true, false));
+        // In Firefox it can be a text of the page.
+        assert!(!name_told(control::EDIT, false, true, true));
     }
 
     #[test]

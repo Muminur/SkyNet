@@ -37,7 +37,11 @@
 //! answer is [`Scan::Bare`] or [`Focus::Bare`]: asked again for up to
 //! [`WEB_WAIT`] ([`settled`]), then unknown. With the page there, a focus on
 //! the page itself (its document) is plain, as any element that is no
-//! password field.
+//! password field. Not in Firefox, which can say that its page has the focus
+//! while a field in the page has it: there a focus on the page, or on a part
+//! of it that takes no keys itself ([`takes_keys`]), is unknown while the
+//! window holds a password field ([`page_focus`]). An engine is known by the
+//! window class or by the framework its elements name ([`Engine`]).
 //!
 //! Limits: UI Automation knows only what an app reports. A window with no
 //! UI Automation provider for its content (a remote desktop or VM console,
@@ -100,6 +104,164 @@ pub fn bare_focus(control_type: i32, content: bool) -> bool {
     }
 }
 
+/// An element Gecko (Firefox) reports, by its FrameworkId.
+pub fn gecko_framework(framework: &str) -> bool {
+    framework.eq_ignore_ascii_case("gecko")
+}
+
+/// A window Gecko draws in, by its class.
+pub fn gecko_class(class: &str) -> bool {
+    class.to_ascii_lowercase().starts_with("mozilla")
+}
+
+/// Which browser engine draws a window, or an element in it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Engine {
+    /// Any of them.
+    pub web: bool,
+    /// Gecko (Firefox).
+    pub gecko: bool,
+}
+
+impl Engine {
+    /// By a window class or by the FrameworkId of an element: either is
+    /// enough, since a class can be another (a program with Gecko in it, or
+    /// one that names its windows itself) and a framework can be missing.
+    pub fn of(class: &str, framework: &str) -> Engine {
+        Engine {
+            web: web_class(class) || web_framework(framework),
+            gecko: gecko_class(class) || gecko_framework(framework),
+        }
+    }
+
+    /// [`Engine::of`] an element whose `class` or `framework` could not be
+    /// read (None): the other, or the window `around` it, may say that it is
+    /// Gecko, or the other one another engine; else it is not known. Never
+    /// "no Gecko".
+    pub fn told(class: Option<&str>, framework: Option<&str>, around: Engine) -> Option<Engine> {
+        let engine = Engine::of(class.unwrap_or_default(), framework.unwrap_or_default());
+        ((class.is_some() && framework.is_some()) || engine.web || around.gecko).then(|| engine.or(around))
+    }
+
+    pub fn or(self, other: Engine) -> Engine {
+        Engine { web: self.web || other.web, gecko: self.gecko || other.gecko }
+    }
+}
+
+/// What UI Automation tells of an element that has the focus. None: it could
+/// not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Told {
+    pub password: Option<bool>,
+    pub control_type: Option<i32>,
+    /// With that of its window ([`Engine::told`]).
+    pub engine: Option<Engine>,
+}
+
+/// An element of this control type takes the keys itself: text, or the keys
+/// that press or move it. Any other (a page, a group, a list, a table, a row,
+/// a cell or another item, which can have a field inside, a text, a picture,
+/// and every type not named here) is a place around them.
+pub fn takes_keys(control_type: i32) -> bool {
+    use control::*;
+    matches!(
+        control_type,
+        EDIT | COMBO_BOX
+            | SPINNER
+            | BUTTON
+            | SPLIT_BUTTON
+            | HYPERLINK
+            | CHECK_BOX
+            | RADIO_BUTTON
+            | SLIDER
+            | TAB_ITEM
+            | MENU_ITEM
+    )
+}
+
+/// Background: what the elements are that have the focus in the window
+/// `engine` draws (a container and its leaf, so more than one can). Asked
+/// only where the window holds a password field. In Gecko a focus on nothing
+/// that takes keys itself ([`takes_keys`]) does not tell where they go
+/// ([`page_focus`]).
+pub fn posted_focus(engine: Engine, told: &[Told]) -> Focus {
+    if told.is_empty() {
+        return Focus::Nothing;
+    }
+    let unread = told.iter().any(|t| t.password.is_none() || t.engine.is_none());
+    let engine = told.iter().filter_map(|t| t.engine).fold(engine, Engine::or);
+    // A password field among them is one; else what cannot be read is not "no".
+    if told.iter().any(|t| t.password == Some(true)) {
+        Focus::Element { password: true }
+    } else if unread {
+        Focus::Failed
+    } else if engine.web && told.iter().all(|t| t.control_type.is_some_and(|t| bare_focus(t, true))) {
+        Focus::Bare
+    } else if !told.iter().any(|t| t.control_type.is_some_and(takes_keys)) {
+        page_focus(engine.gecko, || Scan::Found)
+    } else {
+        Focus::Element { password: false }
+    }
+}
+
+/// Drive: what the system's focused element is. `focused` reads it (None: it
+/// could not be), `content` says whether anything is under it, and `scan`
+/// whether its window holds a password field, which is asked where Gecko
+/// names something that takes no keys itself ([`takes_keys`], [`page_focus`]).
+pub fn system_focus<E>(
+    mut focused: impl FnMut() -> Option<(Told, E)>,
+    content: impl FnOnce(&E) -> bool,
+    scan: impl FnOnce() -> Scan,
+) -> Focus {
+    let mut read = || match focused() {
+        // (A password field is one, whoever draws it.)
+        Some((Told { password: Some(true), control_type, .. }, e)) => {
+            Some((true, control_type.unwrap_or(0), Engine::default(), e))
+        }
+        Some((Told { password: Some(false), control_type: Some(t), engine: Some(engine) }, e)) => Some((false, t, engine, e)),
+        _ => None,
+    };
+    let Some((password, control_type, engine, e)) = read() else {
+        return Focus::Failed;
+    };
+    if password || !engine.web {
+        return Focus::Element { password };
+    }
+    if !bare_focus(control_type, false) {
+        return page_focus(engine.gecko && !takes_keys(control_type), scan);
+    }
+    if bare_focus(control_type, content(&e)) {
+        return Focus::Bare;
+    }
+    // The page is there: its focus, read again now that it is.
+    match read() {
+        None => Focus::Failed,
+        Some((true, ..)) => Focus::Element { password: true },
+        Some((_, t, ..)) if bare_focus(t, true) => Focus::Bare,
+        // Still the page, perhaps: in Gecko that does not tell where the keys go.
+        Some((_, t, engine, _)) => page_focus(engine.gecko && !takes_keys(t), scan),
+    }
+}
+
+/// What a focus on a page itself is (its document, with the page in the
+/// tree, and nothing in the page said to have the focus), or on a part of it
+/// that takes no keys ([`takes_keys`]: a dialog's group). Chromium tells the
+/// field that has the focus, so there the page is the page: no password
+/// field. Gecko does not always: Firefox 127.0 said that its page had the
+/// focus while the page's password input had it, and a key sent then went
+/// into that input (tests/real_apps). Why was not found out, so nothing shows
+/// that it can only name the page and not a group in it. So in a Gecko
+/// window (`gecko`) that holds a password field, or where `scan` cannot
+/// tell, such a focus is [`Focus::Bare`]: where the keys go is not known.
+/// `scan` is asked for Gecko only. Not known here: a control that Gecko
+/// names while the password field has the focus.
+pub fn page_focus(gecko: bool, scan: impl FnOnce() -> Scan) -> Focus {
+    match gecko.then(scan) {
+        None | Some(Scan::NoneFound) => Focus::Element { password: false },
+        Some(Scan::Found | Scan::Bare | Scan::Failed) => Focus::Bare,
+    }
+}
+
 /// How long a browser that has not built its page's tree yet is asked again,
 /// and how often. The first question makes it build one.
 pub const WEB_WAIT: Duration = Duration::from_millis(1500);
@@ -141,8 +303,9 @@ pub enum Focus {
     Element { password: bool },
     /// UI Automation answered and none has it.
     Nothing,
-    /// A browser's window, pane or empty page has it ([`bare_focus`]): where
-    /// in the page the keys go is not known.
+    /// A browser's window, pane or empty page has it ([`bare_focus`]), or
+    /// Firefox says that its page, or a part of it that takes no keys, has
+    /// it ([`page_focus`]): where in the page the keys go is not known.
     Bare,
     /// It could not be asked: UI Automation failed, an IsPassword could not
     /// be read, or the app did not answer in time. Not the same as
@@ -402,6 +565,178 @@ mod tests {
         assert_eq!(focus_kind(class, 0, || Focus::Bare), Unknown);
         assert_eq!(receiver_kind(class, 0, || Scan::Bare, never_focus), Unknown);
         assert_eq!(receiver_kind(class, 0, || Scan::Found, || Focus::Bare), Unknown);
+    }
+
+    /// Firefox 127.0 said that its page had the focus while the page's
+    /// password input had it, and a key then went into that input
+    /// (tests/real_apps).
+    #[test]
+    fn in_firefox_a_focus_on_the_page_is_unknown_while_the_window_holds_a_password_field() {
+        assert!(gecko_framework("Gecko") && gecko_framework("gecko"));
+        assert!(!gecko_framework("Chrome") && !gecko_framework("Win32") && !gecko_framework(""));
+        for class in ["MozillaWindowClass", "mozillawindowclass", "MozillaCompositorWindowClass"] {
+            assert!(gecko_class(class) && web_class(class), "{class}");
+        }
+        for class in ["Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND", "XMozilla", "Notepad", ""] {
+            assert!(!gecko_class(class), "{class}");
+        }
+
+        let plain = Focus::Element { password: false };
+        fn never() -> Scan {
+            panic!("the window is searched for Firefox only")
+        }
+        // Chromium tells the field that has the focus: its page is the page.
+        assert_eq!(page_focus(false, never), plain);
+        // Firefox: with a password field in the window, or when that cannot
+        // be told, where the keys go is not known.
+        for scan in [Scan::Found, Scan::Failed, Scan::Bare] {
+            assert_eq!(page_focus(true, || scan), Focus::Bare, "{scan:?}");
+        }
+        // Without one the page is an ordinary place to press keys, there too.
+        assert_eq!(page_focus(true, || Scan::NoneFound), plain);
+
+        // So no line types there without a yes: Drive, and Background, which
+        // asks for the focus only when the window holds a password field.
+        let class = "MozillaWindowClass";
+        assert_eq!(focus_kind(class, 0, || page_focus(true, || Scan::Found)), Unknown);
+        assert_eq!(focus_kind(class, 0, || page_focus(true, || Scan::NoneFound)), Plain);
+        assert_eq!(receiver_kind(class, 0, || Scan::Found, || page_focus(true, || Scan::Found)), Unknown);
+        assert!(safety::secure_entry(Unknown, false).is_err());
+    }
+
+    const WIN32: Engine = Engine { web: false, gecko: false };
+    const CHROMIUM: Engine = Engine { web: true, gecko: false };
+    const GECKO: Engine = Engine { web: true, gecko: true };
+    const PLAIN: Focus = Focus::Element { password: false };
+
+    fn told(control_type: i32, engine: Engine) -> Told {
+        Told { password: Some(false), control_type: Some(control_type), engine: Some(engine) }
+    }
+
+    /// Drive's answer for one focused element with something under it, in a
+    /// window that holds a password field.
+    fn driven(t: Told) -> Focus {
+        system_focus(|| Some((t, ())), |_| true, || Scan::Found)
+    }
+
+    #[test]
+    fn an_engine_is_known_by_the_window_class_or_by_the_framework() {
+        assert_eq!(Engine::of("MozillaWindowClass", ""), GECKO);
+        assert_eq!(Engine::of("RenamedByAPerson", "Gecko"), GECKO);
+        assert_eq!(Engine::of("Chrome_WidgetWin_1", "Win32"), CHROMIUM);
+        assert_eq!(Engine::of("SomeApp", "Chrome"), CHROMIUM);
+        assert_eq!(Engine::of("SomeApp", "Win32"), WIN32);
+        assert_eq!(WIN32.or(GECKO), GECKO);
+    }
+
+    /// Firefox under a window class of its own choice, or Gecko inside
+    /// another program: the class says nothing, its elements do.
+    #[test]
+    fn gecko_is_known_by_its_elements_where_the_window_class_does_not_say_so() {
+        let page = told(control::DOCUMENT, GECKO);
+        for window in [WIN32, GECKO] {
+            assert_eq!(posted_focus(window, &[page]), Focus::Bare, "Background, {window:?}");
+            assert_eq!(posted_focus(window, &[told(control::PANE, GECKO), page]), Focus::Bare, "{window:?}");
+        }
+        assert_eq!(driven(page), Focus::Bare, "Drive");
+        // The same for a window or pane of any engine.
+        assert_eq!(posted_focus(WIN32, &[told(control::PANE, CHROMIUM)]), Focus::Bare);
+        // Where neither says so, a document is a document.
+        assert_eq!(posted_focus(WIN32, &[told(control::DOCUMENT, WIN32)]), PLAIN);
+        // Chromium tells the field that has the focus, so its page is the page.
+        assert_eq!(posted_focus(CHROMIUM, &[told(control::DOCUMENT, CHROMIUM)]), PLAIN);
+        assert_eq!(driven(told(control::DOCUMENT, CHROMIUM)), PLAIN);
+    }
+
+    /// Firefox named its page while a field in it had the focus; nothing
+    /// shows that it could not name a dialog's group in the same way.
+    #[test]
+    fn in_gecko_a_focus_on_what_takes_no_keys_is_unknown_beside_a_password_field() {
+        const GROUP: i32 = 50026;
+        const CUSTOM: i32 = 50025;
+        const TABLE: i32 = 50036;
+        for container in [
+            GROUP, CUSTOM, TABLE, control::LIST, control::TREE, control::MENU, control::TEXT, control::IMAGE,
+            // A login form can be in one of these, as in a group.
+            control::LIST_ITEM, control::TREE_ITEM, control::DATA_ITEM,
+        ] {
+            let t = told(container, GECKO);
+            assert_eq!(posted_focus(GECKO, &[t]), Focus::Bare, "Background: {container}");
+            assert_eq!(posted_focus(GECKO, &[told(control::DOCUMENT, GECKO), t]), Focus::Bare, "Background: {container}");
+            assert_eq!(driven(t), Focus::Bare, "Drive: {container}");
+            // Without a password field in the window it is an ordinary place.
+            assert_eq!(system_focus(|| Some((t, ())), |_| true, || Scan::NoneFound), PLAIN, "{container}");
+            // And in every other app, as before.
+            for engine in [CHROMIUM, WIN32] {
+                let t = told(container, engine);
+                assert_eq!((posted_focus(engine, &[t]), driven(t)), (PLAIN, PLAIN), "{container} {engine:?}");
+            }
+        }
+        // What takes keys itself is where the keys go.
+        for control_type in [
+            control::EDIT, control::COMBO_BOX, control::SPINNER, control::BUTTON, control::SPLIT_BUTTON,
+            control::HYPERLINK, control::CHECK_BOX, control::RADIO_BUTTON, control::SLIDER, control::TAB_ITEM,
+            control::MENU_ITEM,
+        ] {
+            let t = told(control_type, GECKO);
+            assert_eq!((posted_focus(GECKO, &[t]), driven(t)), (PLAIN, PLAIN), "{control_type}");
+            assert_eq!(posted_focus(GECKO, &[told(control::DOCUMENT, GECKO), t]), PLAIN, "{control_type} in the page");
+        }
+        // A type that cannot be read tells nothing.
+        let unread = Told { control_type: None, ..told(0, GECKO) };
+        assert_eq!((posted_focus(GECKO, &[unread]), driven(unread)), (Focus::Bare, Focus::Failed));
+    }
+
+    /// Gecko in a window that names another framework: a read that fails must
+    /// not make an ordinary page of it.
+    #[test]
+    fn a_framework_that_cannot_be_read_is_unknown_and_never_another_engine() {
+        for around in [WIN32, CHROMIUM] {
+            assert_eq!(Engine::told(Some(""), None, around), None, "{around:?}");
+            assert_eq!(Engine::told(Some(""), Some("Gecko"), around), Some(GECKO));
+            assert_eq!(Engine::told(Some(""), Some(""), around), Some(around), "read, and there is none");
+            assert_eq!(Engine::told(Some("MozillaWindowClass"), None, around), Some(GECKO));
+        }
+        assert_eq!(Engine::told(Some(""), None, GECKO), Some(GECKO), "the window says so");
+        // The same for a class.
+        for framework in ["", "Win32"] {
+            assert_eq!(Engine::told(None, Some(framework), WIN32), None, "{framework:?}");
+        }
+        assert_eq!(Engine::told(None, Some("Gecko"), WIN32), Some(GECKO));
+        assert_eq!(Engine::told(None, Some("Chrome"), WIN32), Some(CHROMIUM));
+        assert_eq!(Engine::told(Some("Chrome_RenderWidgetHostHWND"), None, WIN32), Some(CHROMIUM));
+        for control_type in [control::DOCUMENT, control::BUTTON] {
+            let unread = Told { engine: None, ..told(control_type, WIN32) };
+            for window in [WIN32, CHROMIUM] {
+                assert_eq!(posted_focus(window, &[unread]), Focus::Failed, "Background: {control_type}");
+            }
+            assert_eq!(driven(unread), Focus::Failed, "Drive: {control_type}");
+            // A password field is one all the same.
+            let field = Told { password: Some(true), ..unread };
+            assert_eq!((posted_focus(WIN32, &[field]), driven(field)), (Focus::Element { password: true }, Focus::Element { password: true }));
+        }
+    }
+
+    #[test]
+    fn a_password_field_that_is_told_is_one_and_what_cannot_be_read_is_not_plain() {
+        for engine in [WIN32, CHROMIUM, GECKO] {
+            let field = Told { password: Some(true), ..told(control::EDIT, engine) };
+            let unread = Told { password: None, ..field };
+            assert_eq!(posted_focus(engine, &[told(control::DOCUMENT, engine), field]), Focus::Element { password: true });
+            assert_eq!(posted_focus(engine, &[unread, field]), Focus::Element { password: true });
+            assert_eq!(posted_focus(engine, &[unread]), Focus::Failed);
+            assert_eq!(posted_focus(engine, &[]), Focus::Nothing);
+            assert_eq!((driven(field), driven(unread)), (Focus::Element { password: true }, Focus::Failed));
+            assert_eq!(system_focus(|| None::<(Told, ())>, |_| true, || Scan::Found), Focus::Failed);
+            // No page under the document yet.
+            let empty = system_focus(|| Some((told(control::DOCUMENT, engine), ())), |_| false, || Scan::NoneFound);
+            assert_eq!(empty, if engine.web { Focus::Bare } else { PLAIN });
+        }
+        // The password field took the focus between the two reads.
+        let mut reads = [told(control::DOCUMENT, GECKO), Told { password: Some(true), ..told(control::EDIT, GECKO) }].into_iter();
+        assert_eq!(system_focus(|| reads.next().map(|t| (t, ())), |_| true, || Scan::Failed), Focus::Element { password: true });
+        // Whether there is a password field cannot be told.
+        assert_eq!(system_focus(|| Some((told(control::DOCUMENT, GECKO), ())), |_| true, || Scan::Failed), Focus::Bare);
     }
 
     #[test]
