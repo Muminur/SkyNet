@@ -331,6 +331,12 @@ struct Stream {
     /// The last frame's number, of all streams (`NEXT_FRAME`): unchanged
     /// while Windows sent nothing new, and never one another stream had.
     serial: u64,
+    /// Private mode: whether the picture with this number is laid over what
+    /// is below it ([`own_alpha`]), asked once for each picture. A window
+    /// that never painted says how it looks a moment before its next picture
+    /// comes, and the one at hand, with nothing in it, would turn into a
+    /// solid black block meanwhile.
+    laid_over: (u64, bool),
     opened: Instant,
     /// When it was last asked for a frame.
     read: Instant,
@@ -380,6 +386,7 @@ impl Stream {
             resized: None,
             owned: Instant::now(),
             serial: 0,
+            laid_over: (0, false),
             opened: Instant::now(),
             read: Instant::now(),
         })
@@ -1011,8 +1018,16 @@ impl WinCapture {
             // Its picture says how much of it is there: laid over the windows
             // below, it covers that much, as on the screen. Windows 11 has a
             // picture of a see-through window that never painted, with nothing
-            // in it. A print is solid: its alpha says nothing.
-            let see_through = own_alpha(hwnd) && !self.printed.contains_key(&hwnd);
+            // in it. A print is solid, and so is black: no alpha says anything.
+            let see_through = match self.streams.get_mut(&hwnd) {
+                Some(s) if serial != 0 && s.serial == serial => {
+                    if s.laid_over.0 != serial {
+                        s.laid_over = (serial, own_alpha(hwnd));
+                    }
+                    s.laid_over.1
+                }
+                _ => false,
+            };
             parts.extend(kept.into_iter().map(|keep| Part { hwnd, rect, keep, serial, see_through }));
         }
         if parts.is_empty() && !live.iter().any(|h| self.unseen.has(*h)) {
