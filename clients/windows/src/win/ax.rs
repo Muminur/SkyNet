@@ -49,7 +49,7 @@ use windows::core::BSTR;
 use super::input::{self, nothing_found};
 use super::{edit, probe};
 use crate::bounded::{Claim, Slots, Unanswered, bounded};
-use crate::secure;
+use crate::secure::{self, Engine};
 use crate::winlist::DIALOG_CLASS;
 use crate::uia::{self, Above, Look, Patterns, SearchLimits, Time, UiaAct, UiaElement, control, property};
 use crate::winlist;
@@ -337,6 +337,7 @@ enum Failing {
     NextSteps,
     ControlTypes,
     CachedReads,
+    Frameworks,
 }
 
 /// What a search, or a step to another element, came to: the element, None
@@ -670,8 +671,14 @@ impl Reader {
             let class = if h.0.is_null() { String::new() } else { probe::class_name(h) };
             let around_gecko = self.gecko;
             self.gecko |= secure::gecko_class(&class);
-            let framework = e.CachedFrameworkId().unwrap_or_default().to_string();
-            let gecko = self.gecko || secure::gecko_framework(&framework);
+            // (Where that cannot be read it may be Gecko: a name is dropped
+            // rather than told.)
+            let framework = e.CachedFrameworkId();
+            #[cfg(test)]
+            let framework = self.or_fail(Failing::Frameworks, framework);
+            let framework = framework.ok().map(|f| f.to_string());
+            let engine = Engine::told(&class, framework.as_deref(), Engine::default());
+            let gecko = self.gecko || engine.is_none_or(|e| e.gecko);
             // What such a field holds, and a text nobody sees beside a password
             // field, may be the password: neither is told by its name.
             if self.hidden || !uia::name_told(control_type, seen, out.login.is_some(), gecko) {
@@ -1710,6 +1717,28 @@ pub(super) mod tests {
             assert_eq!(name(&reader), if told { NAME } else { "" }, "{top}, {inside}, plain: {plain}");
             // Only Gecko's part of a window loses names by this rule.
             assert_eq!(window.stored(&reader, BUTTON_ID).1.name, "Button", "{top}, {inside}");
+        }
+    }
+
+    /// It may be Gecko that did not say so.
+    #[test]
+    fn a_hidden_field_loses_its_name_where_the_framework_cannot_be_read() {
+        let window = TestWindow::with_a_named_edit("SkyNetTestTop", "SkyNetTestInner", false);
+        let mut reader = Reader::new(true).unwrap();
+        window.read(&mut reader);
+        // SAFETY: a property read on a live element of the test's window.
+        let edit = unsafe { window.stored(&reader, NAMED_ID).0.CurrentNativeWindowHandle() }.unwrap();
+        for hidden in [false, true] {
+            if hidden {
+                move_away(edit);
+            }
+            for failing in [None, Some(Failing::Frameworks)] {
+                reader.failing = failing;
+                window.read(&mut reader);
+                let told = if hidden && failing.is_some() { "" } else { NAME };
+                assert_eq!(window.stored(&reader, NAMED_ID).1.name, told, "hidden: {hidden}, {failing:?}");
+                assert_eq!(window.stored(&reader, BUTTON_ID).1.name, "Button");
+            }
         }
     }
 

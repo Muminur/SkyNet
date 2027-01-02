@@ -322,16 +322,16 @@ fn engine(h: HWND) -> Option<Engine> {
     Some(by_framework(h)?.or(by_framework(probe::hwnd(root_of(h)))?))
 }
 
-/// What a focused element tells of itself.
-fn told(e: &IUIAutomationElement) -> Told {
+/// What a focused element in the window `around` draws tells of itself.
+fn told(e: &IUIAutomationElement, around: Engine) -> Told {
     // SAFETY: property reads on an element UI Automation gave.
     unsafe {
-        let framework = e.CurrentFrameworkId().unwrap_or_default().to_string();
+        let framework = e.CurrentFrameworkId().ok().map(|f| f.to_string());
         let class = e.CurrentClassName().unwrap_or_default().to_string();
         Told {
             password: e.CurrentIsPassword().ok().map(|b| b.as_bool()),
             control_type: e.CurrentControlType().ok().map(|t| t.0),
-            engine: Engine::of(&class, &framework),
+            engine: Engine::told(&class, framework.as_deref(), around),
         }
     }
 }
@@ -491,7 +491,7 @@ fn focused_element(h: HWND) -> secure::Focus {
             return Focus::Failed;
         };
         let Some(engine) = engine(h) else { return Focus::Failed };
-        secure::posted_focus(engine, &elements.iter().map(told).collect::<Vec<_>>())
+        secure::posted_focus(engine, &elements.iter().map(|e| told(e, engine)).collect::<Vec<_>>())
     }
 }
 
@@ -518,8 +518,7 @@ fn drive_focus(h: HWND) -> secure::Focus {
     let focused = || {
         // SAFETY: asks UI Automation for the system's focused element.
         let e = unsafe { uia.GetFocusedElement() }.ok()?;
-        let t = told(&e);
-        Some((Told { engine: t.engine.or(window), ..t }, e))
+        Some((told(&e, window), e))
     };
     let ask = || secure::system_focus(focused, |e| has_children(&uia, e), || any_password(h));
     secure::settled(Focus::Bare, ask, web_wait())

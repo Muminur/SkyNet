@@ -224,8 +224,9 @@ impl Typing {
 
     /// Looks at it. An unknown focus at the start (a dialog, a browser's page
     /// as a whole) leaves nothing to compare: then only a password field
-    /// counts, and while the focus stays unknown the check before the line is
-    /// made again, which has to say "plain" as it did then.
+    /// counts, and while the focus stays unknown, or stays in one row or cell,
+    /// the check before the line is made again, which has to say "plain" as it
+    /// did then.
     pub fn check(&mut self, stopped: &dyn Fn() -> bool) -> Result<(), String> {
         self.check_by(stopped, &mut || now(None, stopped), &mut |within| input::drive_focus_kind(within, stopped))
     }
@@ -246,7 +247,9 @@ impl Typing {
         }
         // Still unknown says nothing of a password field: Firefox goes on
         // naming its page when one in it took the focus.
-        let blind = focus == Focused::Unknown && self.start == Focused::Unknown && !self.secure_ok;
+        // So with a row or a cell, which can have a field inside.
+        let untold = focus == Focused::Unknown && self.start == Focused::Unknown;
+        let blind = !self.secure_ok && (untold || in_one_item(&self.start, &focus));
         // A search of the whole window in Firefox: made no more often than
         // the focus is looked at while letters are typed, and, as above,
         // once more when it has no answer. Never past the end of the line.
@@ -269,13 +272,16 @@ impl Typing {
         if stopped() {
             return Err(safety::STOPPED_BY_USER.into());
         }
-        self.looked = Instant::now();
+        // An answer that stands is as old as it was: the next look is due then.
+        if !stands {
+            self.looked = Instant::now();
+        }
         self.owed += begun.elapsed();
         if kept {
             return Ok(());
         }
         if blind {
-            return safety::secure_entry(kind, false);
+            safety::secure_entry(kind, false)?;
         }
         goes_on(&self.start, &focus, self.expected.is_some(), self.secure_ok)
     }
@@ -294,6 +300,16 @@ fn in_front_app<T: Send + 'static>(stopped: &dyn Fn() -> bool, work: impl FnOnce
     // SAFETY: a plain read.
     let app = probe::pid_of(unsafe { GetForegroundWindow() });
     bounded(&CHECKS, app, READ_DEADLINE, stopped, work).ok()
+}
+
+/// Both are the same row or cell.
+fn in_one_item(start: &Focused, focus: &Focused) -> bool {
+    match (start, focus) {
+        (Focused::Element { id, owner, role, .. }, Focused::Element { id: id2, owner: owner2, .. }) => {
+            matches!(role.as_str(), "row" | "cell") && (id, owner) == (id2, owner2)
+        }
+        _ => false,
+    }
 }
 
 /// The text field typing began in, to be asked from any thread.
@@ -546,13 +562,18 @@ fn describe(
             return Some(Focused::Password { owner });
         }
         let control_type = e.CachedControlType().ok()?.0;
-        // (Its own answer, or that of the window it is in.)
-        let engine = Engine::of(&text(e.CachedClassName()), &text(e.CachedFrameworkId()))
-            .or(Engine::of(&probe::class_name(root), ""));
+        // (Its own answer, or that of the window it is in. None: not known.)
+        let framework = e.CachedFrameworkId().ok().map(|f| f.to_string());
+        let around = Engine::of(&probe::class_name(root), "");
+        let engine = Engine::told(&text(e.CachedClassName()), framework.as_deref(), around)?;
         let role = uia::role(control_type);
-        // (In Firefox a text or a picture is no more told from a field in the page than the page is.)
+        // (In Firefox a text or a picture is no more told from a field in the
+        // page than the page is. An item is: it may be the highlighted
+        // suggestion of a field ([`is_suggestion`]), and text that begins in
+        // one is checked for a password field at every look.)
+        let item = matches!(control_type, control::LIST_ITEM | control::TREE_ITEM | control::DATA_ITEM);
         let page = (engine.web && secure::bare_focus(control_type, false))
-            || (engine.gecko && !secure::takes_keys(control_type));
+            || (engine.gecko && !item && !secure::takes_keys(control_type));
         if !listed_role(role) || page || (whole && !single(control_type)) || !plain_window(root, owner) {
             return None;
         }
@@ -730,7 +751,15 @@ mod tests {
         for kind in [FocusKind::Plain, FocusKind::Password, FocusKind::Unknown] {
             assert_eq!(look(&unknown, &unknown, kind, true), (0, Ok(())), "{kind:?}");
         }
-        // A focus that is told needs no second question.
+        // A row or a cell can have a password field inside, which Firefox
+        // may not name. Another one is another place.
+        for role in ["row", "cell"] {
+            let item = |id: &str| Focused::Element { role: role.into(), name: "x".into(), owner, rect: [0.0; 4], id: id.into() };
+            assert_eq!(look(&item("1"), &item("1"), FocusKind::Plain, false), (1, Ok(())), "{role}");
+            assert_eq!(look(&item("1"), &item("1"), FocusKind::Password, false), (1, Err(safety::SECURE_FIELD_KEYS.into())), "{role}");
+            assert_eq!(look(&item("1"), &item("2"), FocusKind::Plain, false), (0, Err(FOCUS_MOVED.into())), "{role}");
+        }
+        // Any other focus that is told needs no second question.
         assert_eq!(look(&unknown, &field, FocusKind::Password, false), (0, Ok(())));
         assert_eq!(look(&field, &field, FocusKind::Password, false), (0, Ok(())));
         assert_eq!(look(&field, &unknown, FocusKind::Plain, false), (0, Err(FOCUS_MOVED.into())));
@@ -769,6 +798,18 @@ mod tests {
         let (asked, r) = run(&mut t, &[Password]);
         assert_eq!((asked.len(), r), (1, Err(safety::SECURE_FIELD_KEYS.into())), "no longer than that");
         assert_eq!(run(&mut t, &[Password]).0.len(), 1, "and only \"plain\" stands");
+        // A space uses the answer of a moment ago (say 240 ms), and the focus
+        // moves 5 ms later: the letters after it are looked after in time.
+        let mut t = Typing::new(&[], false, None);
+        t.needed = true;
+        let letter = keys::AfterGap { presses: false, moved: false, typed: 0, ms: 15 };
+        assert_eq!(run(&mut t, &[Plain]).0.len(), 1);
+        let ago = Duration::from_millis(150);
+        (t.looked, t.plain) = (t.looked - ago, t.plain.map(|at| at - ago));
+        assert_eq!(run(&mut t, &[]), (vec![], Ok(())), "the space: that answer stands");
+        std::thread::sleep(LOOK_EVERY - ago);
+        assert!(t.due(&letter), "250 ms after the last answer, not after the space");
+        assert_eq!(run(&mut t, &[Password]).0.len(), 1, "and asked");
         // Near the end of the line: no more time than is left, and none past it.
         let mut t = Typing::new(&[], false, None).until(Instant::now() + Duration::from_millis(400));
         let (asked, _) = run(&mut t, &[Plain]);

@@ -134,6 +134,14 @@ impl Engine {
         }
     }
 
+    /// [`Engine::of`] an element whose `framework` could not be read (None):
+    /// its class, or the window `around` it, may say that it is Gecko, or its
+    /// class another engine; else it is not known. Never "no Gecko".
+    pub fn told(class: &str, framework: Option<&str>, around: Engine) -> Option<Engine> {
+        let engine = Engine::of(class, framework.unwrap_or_default());
+        (framework.is_some() || engine.web || around.gecko).then(|| engine.or(around))
+    }
+
     pub fn or(self, other: Engine) -> Engine {
         Engine { web: self.web || other.web, gecko: self.gecko || other.gecko }
     }
@@ -145,12 +153,14 @@ impl Engine {
 pub struct Told {
     pub password: Option<bool>,
     pub control_type: Option<i32>,
-    pub engine: Engine,
+    /// With that of its window ([`Engine::told`]).
+    pub engine: Option<Engine>,
 }
 
 /// An element of this control type takes the keys itself: text, or the keys
-/// that press or move it. Any other (a page, a group, a list, a table, a
-/// text, a picture, and every type not named here) is a place around them.
+/// that press or move it. Any other (a page, a group, a list, a table, a row,
+/// a cell or another item, which can have a field inside, a text, a picture,
+/// and every type not named here) is a place around them.
 pub fn takes_keys(control_type: i32) -> bool {
     use control::*;
     matches!(
@@ -164,10 +174,7 @@ pub fn takes_keys(control_type: i32) -> bool {
             | RADIO_BUTTON
             | SLIDER
             | TAB_ITEM
-            | LIST_ITEM
-            | TREE_ITEM
             | MENU_ITEM
-            | DATA_ITEM
     )
 }
 
@@ -180,11 +187,12 @@ pub fn posted_focus(engine: Engine, told: &[Told]) -> Focus {
     if told.is_empty() {
         return Focus::Nothing;
     }
-    let engine = told.iter().fold(engine, |engine, t| engine.or(t.engine));
+    let unread = told.iter().any(|t| t.password.is_none() || t.engine.is_none());
+    let engine = told.iter().filter_map(|t| t.engine).fold(engine, Engine::or);
     // A password field among them is one; else what cannot be read is not "no".
     if told.iter().any(|t| t.password == Some(true)) {
         Focus::Element { password: true }
-    } else if told.iter().any(|t| t.password.is_none()) {
+    } else if unread {
         Focus::Failed
     } else if engine.web && told.iter().all(|t| t.control_type.is_some_and(|t| bare_focus(t, true))) {
         Focus::Bare
@@ -205,7 +213,11 @@ pub fn system_focus<E>(
     scan: impl FnOnce() -> Scan,
 ) -> Focus {
     let mut read = || match focused() {
-        Some((Told { password: Some(password), control_type: Some(t), engine }, e)) => Some((password, t, engine, e)),
+        // (A password field is one, whoever draws it.)
+        Some((Told { password: Some(true), control_type, .. }, e)) => {
+            Some((true, control_type.unwrap_or(0), Engine::default(), e))
+        }
+        Some((Told { password: Some(false), control_type: Some(t), engine: Some(engine) }, e)) => Some((false, t, engine, e)),
         _ => None,
     };
     let Some((password, control_type, engine, e)) = read() else {
@@ -597,7 +609,7 @@ mod tests {
     const PLAIN: Focus = Focus::Element { password: false };
 
     fn told(control_type: i32, engine: Engine) -> Told {
-        Told { password: Some(false), control_type: Some(control_type), engine }
+        Told { password: Some(false), control_type: Some(control_type), engine: Some(engine) }
     }
 
     /// Drive's answer for one focused element with something under it, in a
@@ -642,7 +654,11 @@ mod tests {
         const GROUP: i32 = 50026;
         const CUSTOM: i32 = 50025;
         const TABLE: i32 = 50036;
-        for container in [GROUP, CUSTOM, TABLE, control::LIST, control::TREE, control::MENU, control::TEXT, control::IMAGE] {
+        for container in [
+            GROUP, CUSTOM, TABLE, control::LIST, control::TREE, control::MENU, control::TEXT, control::IMAGE,
+            // A login form can be in one of these, as in a group.
+            control::LIST_ITEM, control::TREE_ITEM, control::DATA_ITEM,
+        ] {
             let t = told(container, GECKO);
             assert_eq!(posted_focus(GECKO, &[t]), Focus::Bare, "Background: {container}");
             assert_eq!(posted_focus(GECKO, &[told(control::DOCUMENT, GECKO), t]), Focus::Bare, "Background: {container}");
@@ -659,15 +675,39 @@ mod tests {
         for control_type in [
             control::EDIT, control::COMBO_BOX, control::SPINNER, control::BUTTON, control::SPLIT_BUTTON,
             control::HYPERLINK, control::CHECK_BOX, control::RADIO_BUTTON, control::SLIDER, control::TAB_ITEM,
-            control::LIST_ITEM, control::TREE_ITEM, control::MENU_ITEM, control::DATA_ITEM,
+            control::MENU_ITEM,
         ] {
             let t = told(control_type, GECKO);
             assert_eq!((posted_focus(GECKO, &[t]), driven(t)), (PLAIN, PLAIN), "{control_type}");
             assert_eq!(posted_focus(GECKO, &[told(control::DOCUMENT, GECKO), t]), PLAIN, "{control_type} in the page");
         }
         // A type that cannot be read tells nothing.
-        let unread = Told { password: Some(false), control_type: None, engine: GECKO };
+        let unread = Told { control_type: None, ..told(0, GECKO) };
         assert_eq!((posted_focus(GECKO, &[unread]), driven(unread)), (Focus::Bare, Focus::Failed));
+    }
+
+    /// Gecko in a window that names another framework: a read that fails must
+    /// not make an ordinary page of it.
+    #[test]
+    fn a_framework_that_cannot_be_read_is_unknown_and_never_another_engine() {
+        for around in [WIN32, CHROMIUM] {
+            assert_eq!(Engine::told("", None, around), None, "{around:?}");
+            assert_eq!(Engine::told("", Some("Gecko"), around), Some(GECKO));
+            assert_eq!(Engine::told("", Some(""), around), Some(around), "read, and there is none");
+            assert_eq!(Engine::told("MozillaWindowClass", None, around), Some(GECKO));
+        }
+        assert_eq!(Engine::told("", None, GECKO), Some(GECKO), "the window says so");
+        assert_eq!(Engine::told("Chrome_RenderWidgetHostHWND", None, WIN32), Some(CHROMIUM));
+        for control_type in [control::DOCUMENT, control::BUTTON] {
+            let unread = Told { engine: None, ..told(control_type, WIN32) };
+            for window in [WIN32, CHROMIUM] {
+                assert_eq!(posted_focus(window, &[unread]), Focus::Failed, "Background: {control_type}");
+            }
+            assert_eq!(driven(unread), Focus::Failed, "Drive: {control_type}");
+            // A password field is one all the same.
+            let field = Told { password: Some(true), ..unread };
+            assert_eq!((posted_focus(WIN32, &[field]), driven(field)), (Focus::Element { password: true }, Focus::Element { password: true }));
+        }
     }
 
     #[test]
