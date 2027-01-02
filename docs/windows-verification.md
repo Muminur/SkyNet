@@ -129,15 +129,28 @@ GitHub's machine only, not yet on a real PC:
   Before, a login dialog that opened in Firefox during a long text could have
   got the rest of it. This case was found by reading the code; it was not seen.
 - A focus that Firefox puts on a part of the page that takes no keys itself (a
-  group, a list, a table, a text) is "unknown" too beside a password field.
+  group, a list, a table, a row, a cell, a text) is "unknown" too beside a
+  password field.
   This was not seen either.
 - Firefox's engine, Gecko, is known by the window class `Mozilla*` (also of a
   window inside another program's) or by the
   framework `Gecko` that its elements name, in Background, in Drive and for
   the names in the element list. Before, Background and the list went by the
   class alone in most cases.
-- The Firefox test also prints the control type of the hidden text and of what
-  has the focus.
+- A framework or class that cannot be read is never taken for "not Firefox":
+  the focus is unknown then, and the name of a hidden field is left out.
+- The browser tests also print the control type of the hidden text and of what
+  has the focus. On GitHub's machine Firefox 162.0 named only its page (control
+  type 50030, a document) while the password input had the focus, as 127.0 did,
+  and reported the hidden text as a text (50020), not as an edit control. So
+  the Firefox test there would not notice if the fix for the hidden name were
+  lost. A unit test does: it reads a real window of class `MozillaWindowClass`
+  with a hidden edit control named by a made-up secret.
+
+No test on a real window covers three of these cases: the repeated check while
+Drive types, a see-through window that loses its capture (next section), and
+the framework `Gecko` under a window class other than `Mozilla*`. Unit tests
+with stand-ins for the answers of Windows do.
 
 Limits that stand:
 
@@ -145,8 +158,8 @@ Limits that stand:
   should get the same rules by their window class or framework. None of them
   was checked, nor a Firefox with a window class of its own.
 - A password field in a frame (`iframe`) or in a shadow tree was not checked
-  in any browser. In Drive, a frame that Firefox has not built for UI
-  Automation yet counts as "no password field".
+  in any browser. In Drive and in Background, a frame that the browser, any of
+  them, has not built for UI Automation yet counts as "no password field".
 - If Firefox names a button, a link or a field while a password field has the
   focus, SkyNet takes its word for it. That was not seen.
 - After a yes to typing a text where Firefox names only the page, Drive goes on
@@ -302,7 +315,10 @@ Limits that stand:
   out of the frame, and the log says so, until it can be captured again. What
   it had drawn is missing meanwhile, also when it was solid, such as a dialog
   that an app draws itself: the model then sees the window below as if nothing
-  were over it. That it is missing does not count as a change of the screen.
+  were over it. At the look at which it is lost, its area counts as unknown and
+  not as a change of the screen. From the next look on that area is compared
+  like any other, so what the app does there is told. What the lost window had
+  drawn can be told as a change once, then.
 - Below a see-through window, a window that cannot be captured any more is
   black, and that black is told as a change of the screen once.
 - The rule that a see-through window which loses its capture is left out (the
@@ -746,7 +762,7 @@ Where a test or an earlier build covers part of an item, that is said.
   `e2e_background` passed 41 of 41 in two runs, after a first run with 8
   failures while other builds were running on the PC, and `e2e_windows` 6 of 6
   in two runs; the sections above say what ran there with the fixes. The
-  changes made after the reviews of those fixes have not run there.
+  changes made after those runs have not run there.
   `clients/scripts/desktop-checks.ps1` runs them all and writes the table for
   this page. (The 12 starts of 2026-12-19 and 2026-12-20 stopped at a locked
   desktop.)

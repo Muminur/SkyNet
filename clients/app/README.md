@@ -574,7 +574,9 @@ apps, in Firefox as in the other browsers, and in a person's own pages and
 apps (a page and a WPF window of the tests' own were checked on a real PC on
 2027-01-02, in Edge, Chrome and Brave), the error for a brain run as administrator (unit
 tests only), **Remove my data too** in the uninstaller, and the real-desktop
-tests on the code of 0.4.0 as released (the code before its last fixes passed
-them on a Windows 11 PC on 2027-01-02, but for the fault in the picture that
-one of those fixes is for). What was and
+tests on the code of 0.4.0 as released (the code before its last fixes ran
+them on a Windows 11 PC on 2027-01-02: in the first run 8 of the 41 Background
+tests failed while other builds were running on the PC, in the two runs after
+it all 41 passed; the Drive tests passed; one capture test failed, for the
+fault that one of those fixes is for). What was and
 was not checked is listed in `../../docs/windows-verification.md`.

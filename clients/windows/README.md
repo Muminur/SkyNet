@@ -135,12 +135,14 @@ capability), so the brain asks the user first, with confirmations off too.
   the line is refused and the person is asked, also where the keys would only
   have scrolled the page. The same goes for a focus on a part of the page that
   takes no keys itself: everything but a text field, combo box, spinner,
-  button, link, check box, radio button, slider, tab, and an item of a list,
-  tree, menu or table (`secure::takes_keys`). Without a password field in the
+  button, link, check box, radio button, slider, tab and menu item
+  (`secure::takes_keys`). A row or an item of a list or tree and a cell of a
+  table are not in that list, because a field can be inside them. Without a
+  password field in the
   window these are ordinary places there too. Limit: when Firefox names one of
   the controls in that list while a password field has the focus, SkyNet
   believes it (never seen).
-  Firefox also reports a text of a page as an edit control named by the
+  Firefox 127.0 also reported a text of a page as an edit control named by the
   text, so there a field nobody can see beside a password field
   loses its name, as a text does in every app.
 - How Gecko, Firefox's engine, is recognised (`secure::Engine`): by a window
@@ -155,7 +157,7 @@ capability), so the brain asks the user first, with confirmations off too.
   LibreWolf or another program with that engine.
 - While Drive types a text, the focus is looked at again before each space and
   every 250 ms. A focus that was unknown at the start (a page as a whole) and
-  still is gets the whole password check again, at most every 250 ms and never
+  still is, or that stays in the same row or cell, gets the whole password check again, at most every 250 ms and never
   past the end of the line, and only "no password field" lets the text go on
   (a check without an answer is made once more). In Firefox that is a search of
   the window each time, so a long text typed into a page as a whole takes
