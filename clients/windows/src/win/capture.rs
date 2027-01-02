@@ -5,7 +5,12 @@
 //! left black (never a fallback to the monitor), and with no window captured
 //! at all there is no frame. A window Windows.Graphics.Capture does not take
 //! (Windows 10 and Server 2022 refuse dialogs: windows with an owner) is
-//! printed ([`print`]): also its own pixels alone. D3D11 staging readback, then JPEG through WIC,
+//! printed ([`print`]): also its own pixels alone. The picture of a
+//! see-through window with an alpha of its own ([`own_alpha`]) is laid over
+//! the app's windows below it as Windows lays it over them on the screen, so
+//! where it has drawn nothing it covers nothing (Windows 11 sends such a
+//! picture, with nothing in it at all, of a window that never painted).
+//! D3D11 staging readback, then JPEG through WIC,
 //! only for a frame that is sent (`Capture::look`, `Capture::encode`). While
 //! nothing that decides its pixels changed ([`frame::Key`]), the finished
 //! frame is used again; who owns each window is checked on every look.
@@ -326,6 +331,12 @@ struct Stream {
     /// The last frame's number, of all streams (`NEXT_FRAME`): unchanged
     /// while Windows sent nothing new, and never one another stream had.
     serial: u64,
+    /// Private mode: whether the picture with this number is laid over what
+    /// is below it ([`own_alpha`]), asked once for each picture. A window
+    /// that never painted says how it looks a moment before its next picture
+    /// comes, and the one at hand, with nothing in it, would turn into a
+    /// solid black block meanwhile.
+    laid_over: (u64, bool),
     opened: Instant,
     /// When it was last asked for a frame.
     read: Instant,
@@ -375,6 +386,7 @@ impl Stream {
             resized: None,
             owned: Instant::now(),
             serial: 0,
+            laid_over: (0, false),
             opened: Instant::now(),
             read: Instant::now(),
         })
@@ -844,6 +856,7 @@ impl WinCapture {
                 ],
                 keep: plan.region,
                 serial: self.streams.get(&key).map_or(0, |s| s.serial),
+                see_through: false,
             }],
         })
     }
@@ -1002,7 +1015,20 @@ impl WinCapture {
             if let Some(s) = self.streams.get_mut(&hwnd) {
                 s.owned = Instant::now();
             }
-            parts.extend(kept.into_iter().map(|keep| Part { hwnd, rect, keep, serial }));
+            // Its picture says how much of it is there: laid over the windows
+            // below, it covers that much, as on the screen. Windows 11 has a
+            // picture of a see-through window that never painted, with nothing
+            // in it. A print is solid, and so is black: no alpha says anything.
+            let see_through = match self.streams.get_mut(&hwnd) {
+                Some(s) if serial != 0 && s.serial == serial => {
+                    if s.laid_over.0 != serial {
+                        s.laid_over = (serial, own_alpha(hwnd));
+                    }
+                    s.laid_over.1
+                }
+                _ => false,
+            };
+            parts.extend(kept.into_iter().map(|keep| Part { hwnd, rect, keep, serial, see_through }));
         }
         if parts.is_empty() && !live.iter().any(|h| self.unseen.has(*h)) {
             return Err(NONE.into());
@@ -1060,6 +1086,7 @@ impl WinCapture {
                         },
                         origin: [p.rect[0], p.rect[1]],
                         keep: p.keep,
+                        see_through: p.see_through && black.is_none(),
                     })
                 })
                 .collect::<Result<Vec<Layer>, String>>()?;
@@ -1207,6 +1234,20 @@ fn print(hwnd: isize, rect: [f64; 4]) -> Result<Bgra, String> {
 fn see_through(hwnd: isize) -> bool {
     // SAFETY: a plain query; a stale handle has no style.
     unsafe { GetWindowLongPtrW(probe::hwnd(hwnd), GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0 }
+}
+
+/// A see-through window whose picture says for each pixel how much of the
+/// window is there: one without attributes for the window as a whole
+/// (SetLayeredWindowAttributes). It never said how it looks, or it gives
+/// Windows its picture itself (UpdateLayeredWindow): drawn by the alpha of
+/// each pixel, all solid or with a colour cut out, what
+/// Windows.Graphics.Capture sends of it has the alpha Windows shows it with
+/// (tests/capture_windows.rs). With attributes for the whole window, Windows
+/// itself makes it see-through or cuts a colour out of it, and what the alpha
+/// of its picture says then is not known: that one is painted solid.
+fn own_alpha(hwnd: isize) -> bool {
+    // SAFETY: a plain query, which fails for a window without attributes.
+    see_through(hwnd) && unsafe { GetLayeredWindowAttributes(probe::hwnd(hwnd), None, None, None) }.is_err()
 }
 
 fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
