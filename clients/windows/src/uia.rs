@@ -403,6 +403,17 @@ pub fn can_be_seen(rect: [i64; 4], offscreen: bool, login: Option<[i64; 4]>) -> 
     rect[2] > 0 && rect[3] > 0 && !login.is_some_and(|window| offscreen || apart(window))
 }
 
+/// Whether an element's name and help text are told. Not those of a text
+/// nobody sees (`seen`: [`can_be_seen`]) beside a password field: it may be
+/// the password. Gecko reports a text of a page as an edit control named by
+/// the text (Firefox 127.0 did, tests/real_apps), so in its windows
+/// (`gecko`) the same goes for a field nobody sees; in other apps a field's
+/// name is its label, and stays.
+pub fn name_told(control_type: i32, seen: bool, beside_password: bool, gecko: bool) -> bool {
+    let text = control_type == control::TEXT || (gecko && control_type == control::EDIT);
+    seen || !beside_password || !text
+}
+
 /// The window rectangle an element is measured against ([`can_be_seen`]):
 /// `around`, that of the element it is in, unless the element is a top-level
 /// window itself, as a dialog in the tree of its owner. `handle`: its own
@@ -977,6 +988,27 @@ mod tests {
             assert!(!can_be_seen(rect, false, Some(window)), "outside: {rect:?}");
             assert!(can_be_seen(rect, false, None));
         }
+    }
+
+    /// Firefox 127.0 reported the page's texts as edit controls named by
+    /// the text: a hidden copy of the password was listed by that name
+    /// (tests/real_apps).
+    #[test]
+    fn in_firefox_a_field_nobody_sees_beside_a_password_field_loses_its_name_as_a_text_does() {
+        for gecko in [false, true] {
+            // A text nobody sees beside a password field may be the password.
+            assert!(!name_told(control::TEXT, false, true, gecko));
+            // Seen, or in a window without a password field, everything keeps its name.
+            for control_type in [control::TEXT, control::EDIT, control::BUTTON] {
+                assert!(name_told(control_type, true, true, gecko), "{control_type}");
+                assert!(name_told(control_type, false, false, gecko), "{control_type}");
+            }
+            assert!(name_told(control::BUTTON, false, true, gecko), "no text of the page");
+        }
+        // A field's name is its label in other apps, and stays.
+        assert!(name_told(control::EDIT, false, true, false));
+        // In Firefox it can be a text of the page.
+        assert!(!name_told(control::EDIT, false, true, true));
     }
 
     #[test]
