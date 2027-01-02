@@ -176,7 +176,7 @@ Groq tab.
 | History | List, search ("count"), detail with plain-words steps, Copy log (Mac format, tab and seconds), Replay in Dry-run (a new dry-run task) | Pass | `history.png`, `history-detail.png` |
 | Memory and app notes | Remembered tasks listed; running apps listed (Claude, FxSound, Notepad); a note added for Notepad and removed again, checked with `skynet-brain notes --json list` | Pass | `memory-notes-dark.png` |
 | Theme | Dark applied at once to every open window, title bars included; back to System turns everything light again, title bars too (fixed) | Pass | `settings-dark.png` |
-| Updates | Check now: "This build has no update key, so it cannot verify updates" (no public key shipped yet) | Pass (as designed) | `settings-updates.png` |
+| Updates | Check now: "This build has no update key, so it cannot verify updates" (that build had no public key). Since 0.4.0 a key is shipped, and Check now asks GitHub; that has not been run on a real PC | Pass (as designed, earlier build); with the key: not verified on a real PC | `settings-updates.png` |
 | Tray after some actions | Looked dead after several restarts. Cause: the test killed SkyNet repeatedly, leaving ghost icons in the ^ overflow (8 of them), and Windows had moved the live icon into the overflow, where the test's simulated clicks are ignored. A real click on the live icon always toggles the popover; every show and hide is now logged in `%LOCALAPPDATA%\SkyNet\Logs\app.log` | Pass | app.log |
 | Multi-monitor | One monitor on this PC | Not testable here | — |
 

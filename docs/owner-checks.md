@@ -110,11 +110,11 @@ it, and leave the PC alone.
 ## Only the owner of the repository (about 60 minutes each, once)
 
 These need the owner's own accounts and keys. Nobody else should do them, and
-no key goes into the repository, a chat or an issue.
+no private key goes into the repository, a chat or an issue.
 
 | Do this | This should happen | What happened (date, version, yes or no) |
 |---|---|---|
-| **The update key,** so that SkyNet can update itself: [the steps](../CONTRIBUTING.md#what-only-the-owner-can-set-up). | The first release with the key is still installed by hand. In it, Settings > General > Updates offers "Install update" for the release after that, once you have signed that one too. | |
+| **The update key,** so that SkyNet can update itself: [the steps](../CONTRIBUTING.md#what-only-the-owner-can-set-up). | The first release with the key is still installed by hand. In it, Settings > General > Updates offers "Install update" for the release after that, once you have signed that one too. | 2027-01-02, for 0.4.0: the key is made and committed. "Install update" is not tried yet: the first one-click update can be tried with the release after 0.4.0. |
 | **A certificate for the Windows setup:** [the steps](../CONTRIBUTING.md#what-only-the-owner-can-set-up). | The file's properties, and Windows when it asks, name the publisher. "Windows protected your PC" can still appear until enough people have downloaded files signed with this certificate. | |
 | **The Apple certificate and its secrets:** [the steps](../CONTRIBUTING.md#what-only-the-owner-can-set-up). | The Mac app opens without **Open Anyway**. | |
 | **New pictures for the README,** from the current version, with nothing private on the screen. | The labels in the pictures are those of the app. | |

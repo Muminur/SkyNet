@@ -447,9 +447,12 @@ once its progress window closes (or at the next sign-in with
 launch at login on). Older downloads are removed at the next start.
 `update.rs` decides everything (tested with a fake GitHub, offline);
 `update_win.rs` is WinHTTP, CNG SHA-256, starting the setup and the card. Signatures
-are verified with Ed25519 (`ed25519-dalek`). `update_keys.json` has no
-public key yet, so until one ships the card says this build cannot verify
-updates and no update is offered.
+are verified with Ed25519 (`ed25519-dalek`). `update_keys.json` has one
+public key since 0.4.0, the first release built with it. A build without a
+key (0.3.1 and older) says on the card that it cannot verify updates, asks
+GitHub nothing and offers no update. No update has been installed with the
+real key yet; the owner signs each release after it is published
+([the update key](installer/README.md#the-update-key)).
 
 **Closing for an installer.** When the setup (through Windows' Restart
 Manager), a sign-out or a shutdown asks SkyNet to close, it does what Quit
