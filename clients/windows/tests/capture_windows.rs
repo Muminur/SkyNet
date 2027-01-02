@@ -18,7 +18,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowDisplayAffinity,
     MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowPos,
     TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WNDCLASSW, WS_EX_LAYERED, GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, PostMessageW, WM_APP, WS_EX_NOACTIVATE,
-    ULW_ALPHA, ULW_COLORKEY, ULW_OPAQUE, UpdateLayeredWindow,
+    ULW_ALPHA, ULW_COLORKEY, ULW_OPAQUE, UpdateLayeredWindow, WINDOW_EX_STYLE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{Interface, w};
@@ -199,7 +199,11 @@ const COVER: [u8; 3] = [255, 0, 255];
 struct Cover(HWND);
 
 impl Cover {
-    fn new([x, y, w, h]: [i32; 4]) -> Cover {
+    fn new(at: [i32; 4]) -> Cover {
+        Cover::styled(at, WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+    }
+
+    fn styled([x, y, w, h]: [i32; 4], ex_style: WINDOW_EX_STYLE) -> Cover {
         // SAFETY: a plain top-level window of this thread.
         unsafe {
             let instance = GetModuleHandleW(None).unwrap();
@@ -211,7 +215,7 @@ impl Cover {
                 ..Default::default()
             }); // 0 when a test before registered it: fine
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                ex_style,
                 w!("SkyNetCaptureCover"),
                 w!("SkyNet capture cover"),
                 WS_POPUP | WS_VISIBLE,
@@ -638,6 +642,11 @@ enum Drawn {
     Keyed,
 }
 
+/// The styles of the two windows one test looks at: topmost and never
+/// activated, as a [`Cover`], but no tool windows, which the older Windows
+/// takes no capture of.
+const PLAIN: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0);
+
 /// A topmost see-through window of this test that gives Windows its picture
 /// itself (UpdateLayeredWindow), never activated.
 struct Glass(HWND);
@@ -655,7 +664,7 @@ impl Glass {
                 ..Default::default()
             }); // 0 when a test before registered it: fine
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | PLAIN,
                 w!("SkyNetCaptureGlass"),
                 w!("SkyNet capture glass"),
                 WS_POPUP | WS_VISIBLE,
@@ -723,6 +732,43 @@ impl Drop for Glass {
     }
 }
 
+/// A magenta window and a [`Glass`] over its lower part, which also reaches
+/// below it, on a thread of their own that answers for them while the test
+/// looks: where Windows takes no capture of a window SkyNet prints it, and a
+/// window that is printed has to answer.
+struct Pair {
+    /// The glass, as a number: a window handle does not go from thread to thread.
+    glass: isize,
+    done: Option<Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Pair {
+    fn new(drawn: Drawn) -> Pair {
+        let (done, ended) = channel::<()>();
+        let (made, ready) = channel();
+        let thread = std::thread::spawn(move || {
+            let _lower = Cover::styled([140, 140, 460, 200], PLAIN); // to x 600, y 340
+            let glass = Glass::new([200, 240, 360, 220], drawn); // to x 560, y 460: three bands of 120
+            made.send(glass.0.0 as isize).unwrap();
+            // Until the test lets go of them. Both are destroyed here, by their own thread.
+            while ended.recv_timeout(Duration::from_millis(5)) == Err(RecvTimeoutError::Timeout) {
+                pump(0);
+            }
+        });
+        Pair { glass: ready.recv().expect("the two windows"), done: Some(done), thread: Some(thread) }
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        drop(self.done.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// A see-through window that gives Windows its picture itself covers the
 /// window below it as far as it says: not at all where it drew nothing, half
 /// where it is half there, all of it where it says that it is solid or where
@@ -737,7 +783,6 @@ fn a_see_through_window_shows_the_window_below_it_as_the_screen_does() {
     let Some(_desktop) = enabled() else { return };
     let pid = std::process::id();
     let me = TargetBinding { pid, start_time: probe::start_time(pid).expect("this process") };
-    let _lower = Cover::new([140, 140, 460, 200]); // to x 600, y 340
     let mut screen = WinCapture::new(None).unwrap();
     // Windows rounds its own way: two steps of a colour are no difference.
     let same = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2);
@@ -747,8 +792,8 @@ fn a_see_through_window_shows_the_window_below_it_as_the_screen_does() {
         (Drawn::Solid, [[0, 0, 0], [0, 128, 0], [0, 255, 0]]),
         (Drawn::Keyed, [COVER, [0, 128, 0], [0, 255, 0]]),
     ] {
-        let glass = Glass::new([200, 240, 360, 220], drawn); // to x 560, y 460: three bands of 120
-        let pictured = windows_has_a_picture(glass.0, frame::FIRST_WAIT);
+        let pair = Pair::new(drawn);
+        let pictured = windows_has_a_picture(probe::hwnd(pair.glass), frame::FIRST_WAIT);
         eprintln!("{drawn:?}: Windows itself, asked for a picture of the see-through window: {pictured:?}");
 
         let mut c = WinCapture::new(Some(me)).unwrap();

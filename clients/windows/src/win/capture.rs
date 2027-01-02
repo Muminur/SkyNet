@@ -1239,10 +1239,12 @@ fn see_through(hwnd: isize) -> bool {
 /// A see-through window whose picture says for each pixel how much of the
 /// window is there: one without attributes for the window as a whole
 /// (SetLayeredWindowAttributes). It never said how it looks, or it gives
-/// Windows its picture with an alpha of its own (UpdateLayeredWindow). With
-/// such attributes Windows itself makes the window see-through or cuts a
-/// colour out of it, and what the alpha of its picture says then is not
-/// known: that one is painted solid.
+/// Windows its picture itself (UpdateLayeredWindow): drawn by the alpha of
+/// each pixel, all solid or with a colour cut out, what
+/// Windows.Graphics.Capture sends of it has the alpha Windows shows it with
+/// (tests/capture_windows.rs). With attributes for the whole window, Windows
+/// itself makes it see-through or cuts a colour out of it, and what the alpha
+/// of its picture says then is not known: that one is painted solid.
 fn own_alpha(hwnd: isize) -> bool {
     // SAFETY: a plain query, which fails for a window without attributes.
     see_through(hwnd) && unsafe { GetLayeredWindowAttributes(probe::hwnd(hwnd), None, None, None) }.is_err()
