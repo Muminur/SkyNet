@@ -306,6 +306,11 @@ fn is_web(h: HWND) -> bool {
         || probe::child_classes(h).iter().any(|c| secure::web_class(c))
 }
 
+/// Whether Gecko (Firefox) draws in window `h` or in a window around it.
+fn is_gecko(h: HWND) -> bool {
+    ancestry(h).into_iter().any(|a| secure::gecko_class(&probe::class_name(probe::hwnd(a))))
+}
+
 /// Something is under the element, as controls go.
 fn has_children(uia: &IUIAutomation, e: &IUIAutomationElement) -> bool {
     // SAFETY: a walk of one step from an element UI Automation gave; nothing
@@ -432,6 +437,7 @@ fn search_around(
 /// Background: the element in window `h` (itself or under it) that has the
 /// keyboard focus, and whether it is a password field. A window that is not
 /// in front usually has none: `Nothing`, which is not "no password field".
+/// Nor is the page itself in Firefox ([`secure::page_focus`]): `Bare`.
 fn focused_element(h: HWND) -> secure::Focus {
     use secure::Focus;
     // Never more than a few elements have the focus (a container and its leaf).
@@ -457,8 +463,11 @@ fn focused_element(h: HWND) -> secure::Focus {
             return Focus::Nothing;
         }
         let (mut password, mut unread) = (false, false);
-        // In a browser: nothing but its window or pane has the focus.
+        // In a browser: nothing but its window or pane has the focus (`bare`),
+        // or nothing but those and its page (`page`).
         let mut bare = is_web(h);
+        let mut page = bare;
+        let mut gecko = is_gecko(h);
         for i in 0..n {
             let Ok(e) = found.GetElement(i) else {
                 return Focus::Failed;
@@ -467,7 +476,10 @@ fn focused_element(h: HWND) -> secure::Focus {
                 Ok(b) => password |= b.as_bool(),
                 Err(_) => unread = true,
             }
-            bare &= e.CurrentControlType().is_ok_and(|t| secure::bare_focus(t.0, true));
+            let control_type = e.CurrentControlType();
+            bare &= control_type.as_ref().is_ok_and(|t| secure::bare_focus(t.0, true));
+            page &= control_type.is_ok_and(|t| secure::bare_focus(t.0, false));
+            gecko |= secure::gecko_framework(&e.CurrentFrameworkId().unwrap_or_default().to_string());
         }
         // A password field among them is one; else what cannot be read is not "no".
         if password {
@@ -476,6 +488,10 @@ fn focused_element(h: HWND) -> secure::Focus {
             Focus::Failed
         } else if bare {
             Focus::Bare
+        } else if page {
+            // The page: in Firefox that does not tell. (This is asked only
+            // where the window holds a password field.)
+            secure::page_focus(gecko, || secure::Scan::Found)
         } else {
             Focus::Element { password: false }
         }
@@ -485,7 +501,9 @@ fn focused_element(h: HWND) -> secure::Focus {
 /// Drive: the system's focused element is where keys go; its IsPassword
 /// (and the window's own). A focus, or an IsPassword, that cannot be read
 /// is `Failed`. In a browser whose page is not in the tree yet the focus is
-/// asked for again for a moment, and then `Bare`.
+/// asked for again for a moment, and then `Bare`. So is a focus on the page
+/// itself in Firefox while the window holds a password field
+/// ([`secure::page_focus`]).
 fn drive_focus(h: HWND) -> secure::Focus {
     use secure::Focus;
     let Some((uia, window)) = uia_window(h) else {
@@ -500,22 +518,24 @@ fn drive_focus(h: HWND) -> secure::Focus {
         }
     }
     let web = is_web(h);
+    let gecko = is_gecko(h);
     // The focused element: whether it is a password field, whether a browser
-    // engine reports it, its control type, and itself.
-    let focused = || -> windows::core::Result<(bool, bool, i32, IUIAutomationElement)> {
+    // engine reports it and whether that is Gecko, its control type, and itself.
+    let focused = || -> windows::core::Result<(bool, bool, bool, i32, IUIAutomationElement)> {
         // SAFETY: property reads on the system's focused element.
         unsafe {
             let e = uia.GetFocusedElement()?;
             let masked = e.CurrentIsPassword()?.as_bool();
-            let web = web
-                || secure::web_framework(&e.CurrentFrameworkId().unwrap_or_default().to_string())
-                || secure::web_class(&e.CurrentClassName().unwrap_or_default().to_string());
+            let framework = e.CurrentFrameworkId().unwrap_or_default().to_string();
+            let class = e.CurrentClassName().unwrap_or_default().to_string();
+            let web = web || secure::web_framework(&framework) || secure::web_class(&class);
+            let gecko = gecko || secure::gecko_framework(&framework) || secure::gecko_class(&class);
             let control_type = e.CurrentControlType()?.0;
-            Ok((masked, web, control_type, e))
+            Ok((masked, web, gecko, control_type, e))
         }
     };
     let ask = || {
-        let Ok((masked, web, control_type, e)) = focused() else {
+        let Ok((masked, web, _, control_type, e)) = focused() else {
             return Focus::Failed;
         };
         if masked || !web || !secure::bare_focus(control_type, false) {
@@ -526,7 +546,10 @@ fn drive_focus(h: HWND) -> secure::Focus {
         }
         // The page is there: its focus, read again now that it is.
         match focused() {
-            Ok((false, _, control_type, _)) if secure::bare_focus(control_type, true) => Focus::Bare,
+            Ok((false, _, _, control_type, _)) if secure::bare_focus(control_type, true) => Focus::Bare,
+            // Still the page: in Firefox that does not tell where the keys
+            // go, so there the window is searched for a password field.
+            Ok((false, _, gecko, control::DOCUMENT, _)) => secure::page_focus(gecko, || any_password(h)),
             Ok((masked, ..)) => Focus::Element { password: masked },
             Err(_) => Focus::Failed,
         }

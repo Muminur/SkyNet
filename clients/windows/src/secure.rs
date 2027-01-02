@@ -37,7 +37,9 @@
 //! answer is [`Scan::Bare`] or [`Focus::Bare`]: asked again for up to
 //! [`WEB_WAIT`] ([`settled`]), then unknown. With the page there, a focus on
 //! the page itself (its document) is plain, as any element that is no
-//! password field.
+//! password field. Not in Firefox, which can say that its page has the focus
+//! while a field in the page has it: there a focus on the page is unknown
+//! while the window holds a password field ([`page_focus`]).
 //!
 //! Limits: UI Automation knows only what an app reports. A window with no
 //! UI Automation provider for its content (a remote desktop or VM console,
@@ -100,6 +102,32 @@ pub fn bare_focus(control_type: i32, content: bool) -> bool {
     }
 }
 
+/// An element Gecko (Firefox) reports, by its FrameworkId.
+pub fn gecko_framework(framework: &str) -> bool {
+    framework.eq_ignore_ascii_case("gecko")
+}
+
+/// A window Gecko draws in, by its class.
+pub fn gecko_class(class: &str) -> bool {
+    class.to_ascii_lowercase().starts_with("mozilla")
+}
+
+/// What a focus on a page itself is (its document, with the page in the
+/// tree, and nothing in the page said to have the focus). Chromium tells the
+/// field that has the focus, so there the page is the page: no password
+/// field. Gecko does not always: Firefox 127.0 said that its page had the
+/// focus while the page's password input had it, and a key sent then went
+/// into that input (tests/real_apps). So in a Gecko window (`gecko`) that
+/// holds a password field, or where `scan` cannot tell, a focus on the page
+/// is [`Focus::Bare`]: where the keys go is not known. `scan` is asked for
+/// Gecko only.
+pub fn page_focus(gecko: bool, scan: impl FnOnce() -> Scan) -> Focus {
+    match gecko.then(scan) {
+        None | Some(Scan::NoneFound) => Focus::Element { password: false },
+        Some(Scan::Found | Scan::Bare | Scan::Failed) => Focus::Bare,
+    }
+}
+
 /// How long a browser that has not built its page's tree yet is asked again,
 /// and how often. The first question makes it build one.
 pub const WEB_WAIT: Duration = Duration::from_millis(1500);
@@ -141,8 +169,9 @@ pub enum Focus {
     Element { password: bool },
     /// UI Automation answered and none has it.
     Nothing,
-    /// A browser's window, pane or empty page has it ([`bare_focus`]): where
-    /// in the page the keys go is not known.
+    /// A browser's window, pane or empty page has it ([`bare_focus`]), or
+    /// Firefox says that its page has it ([`page_focus`]): where in the page
+    /// the keys go is not known.
     Bare,
     /// It could not be asked: UI Automation failed, an IsPassword could not
     /// be read, or the app did not answer in time. Not the same as
@@ -402,6 +431,43 @@ mod tests {
         assert_eq!(focus_kind(class, 0, || Focus::Bare), Unknown);
         assert_eq!(receiver_kind(class, 0, || Scan::Bare, never_focus), Unknown);
         assert_eq!(receiver_kind(class, 0, || Scan::Found, || Focus::Bare), Unknown);
+    }
+
+    /// Firefox 127.0 said that its page had the focus while the page's
+    /// password input had it, and a key then went into that input
+    /// (tests/real_apps).
+    #[test]
+    fn in_firefox_a_focus_on_the_page_is_unknown_while_the_window_holds_a_password_field() {
+        assert!(gecko_framework("Gecko") && gecko_framework("gecko"));
+        assert!(!gecko_framework("Chrome") && !gecko_framework("Win32") && !gecko_framework(""));
+        for class in ["MozillaWindowClass", "mozillawindowclass", "MozillaCompositorWindowClass"] {
+            assert!(gecko_class(class) && web_class(class), "{class}");
+        }
+        for class in ["Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND", "XMozilla", "Notepad", ""] {
+            assert!(!gecko_class(class), "{class}");
+        }
+
+        let plain = Focus::Element { password: false };
+        fn never() -> Scan {
+            panic!("the window is searched for Firefox only")
+        }
+        // Chromium tells the field that has the focus: its page is the page.
+        assert_eq!(page_focus(false, never), plain);
+        // Firefox: with a password field in the window, or when that cannot
+        // be told, where the keys go is not known.
+        for scan in [Scan::Found, Scan::Failed, Scan::Bare] {
+            assert_eq!(page_focus(true, || scan), Focus::Bare, "{scan:?}");
+        }
+        // Without one the page is an ordinary place to press keys, there too.
+        assert_eq!(page_focus(true, || Scan::NoneFound), plain);
+
+        // So no line types there without a yes: Drive, and Background, which
+        // asks for the focus only when the window holds a password field.
+        let class = "MozillaWindowClass";
+        assert_eq!(focus_kind(class, 0, || page_focus(true, || Scan::Found)), Unknown);
+        assert_eq!(focus_kind(class, 0, || page_focus(true, || Scan::NoneFound)), Plain);
+        assert_eq!(receiver_kind(class, 0, || Scan::Found, || page_focus(true, || Scan::Found)), Unknown);
+        assert!(safety::secure_entry(Unknown, false).is_err());
     }
 
     #[test]
