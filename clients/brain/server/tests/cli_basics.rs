@@ -566,12 +566,22 @@ fn mcp_setup_changes_no_file() {
     let _ = std::fs::remove_dir_all(work);
 }
 
-/// What Windows PowerShell's own parser makes of each line: (parse errors,
-/// commands, and each word of the first command as (kind, text)). Kind `s` is
-/// a constant word, in which PowerShell expands nothing. The lines are parsed
-/// as data and never run.
+/// One line as Windows PowerShell's own parser read it.
 #[cfg(windows)]
-fn powershell_words(lines: &[String]) -> Vec<(usize, usize, Vec<(char, String)>)> {
+struct Parsed {
+    /// Parse errors.
+    errors: usize,
+    /// Commands in the line.
+    commands: usize,
+    /// Each word of the first command: its kind and its text. Kind `s` is a
+    /// constant word, in which PowerShell expands nothing.
+    words: Vec<(char, String)>,
+}
+
+/// What Windows PowerShell's own parser makes of each line. The lines are
+/// parsed as data and never run.
+#[cfg(windows)]
+fn powershell_words(lines: &[String]) -> Vec<Parsed> {
     let dir = home();
     let file = dir.join("lines.txt");
     std::fs::write(&file, lines.join("\n")).unwrap();
@@ -619,7 +629,7 @@ foreach ($line in [System.IO.File]::ReadAllLines($env:SKYNET_TEST_LINES, [System
                     (w.chars().next().unwrap(), String::from_utf16(&units).unwrap())
                 })
                 .collect();
-            (errors, commands, words)
+            Parsed { errors, commands, words }
         })
         .collect();
     assert_eq!(read.len(), lines.len(), "{out}{err}");
@@ -662,15 +672,15 @@ fn powershell_takes_the_printed_path_as_one_word() {
     lines.push(told[0]["command"].as_str().unwrap().to_string());
 
     let read = powershell_words(&lines);
-    for ((line, want), (errors, commands, words)) in lines.iter().zip(&wanted).zip(&read) {
-        assert_eq!((*errors, *commands), (0, 1), "{line}");
-        assert_eq!(&words.iter().map(|(_, text)| text.clone()).collect::<Vec<_>>(), want, "{line}");
-        assert_eq!(words[want.len() - 2].0, 's', "PowerShell would expand something in the path: {line}");
+    for ((line, want), got) in lines.iter().zip(&wanted).zip(&read) {
+        assert_eq!((got.errors, got.commands), (0, 1), "{line}");
+        assert_eq!(&got.words.iter().map(|(_, text)| text.clone()).collect::<Vec<_>>(), want, "{line}");
+        assert_eq!(got.words[want.len() - 2].0, 's', "PowerShell would expand something in the path: {line}");
     }
-    let (errors, commands, words) = read.last().unwrap();
-    assert_eq!((*errors, *commands, words.len()), (0, 1, 9), "{words:?}");
+    let own = read.last().unwrap();
+    assert_eq!((own.errors, own.commands, own.words.len()), (0, 1, 9), "{:?}", own.words);
     let me = std::fs::canonicalize(env!("CARGO_BIN_EXE_skynet-brain")).unwrap();
-    assert_eq!(std::fs::canonicalize(&words[7].1).ok(), Some(me), "{words:?}");
+    assert_eq!(std::fs::canonicalize(&own.words[7].1).ok(), Some(me), "{:?}", own.words);
     let _ = std::fs::remove_dir_all(home);
     let _ = std::fs::remove_dir_all(work);
 }

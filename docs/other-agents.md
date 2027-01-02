@@ -1,0 +1,199 @@
+# Agents that use SkyNet
+
+SkyNet has an MCP server. Through it another agent can look at your screen, give SkyNet a task, or send single steps. SkyNet's safety gate checks every step.
+
+This page is for agents that run on this PC: Claude Code, Codex and the ChatGPT desktop app, Muse Code, and Cursor. For each one it says how to connect it, how to check that it worked, and what it can and cannot do. After that come the rules that hold for all of them.
+
+SkyNet listens on this PC only (127.0.0.1). An agent on another computer cannot reach it.
+
+## Before you connect an agent
+
+- **The program.** An agent starts `skynet-brain.exe` with the one word `mcp` after it. The installer puts that program next to `skynet.exe`, in `%LOCALAPPDATA%\Programs\SkyNet`.
+- **Keep the SkyNet app open** while the agent works. `skynet-brain mcp` finds the app you have open by itself and works through it. Without the app it answers in dry-run with no screen: a task ends with a message that no app is connected, and nothing is clicked.
+- **How it finds your SkyNet.** The app's brain writes `control-<port>.json` in `%USERPROFILE%\.skynet`, and `skynet-brain mcp` uses the brain whose port proves that it holds that file's token (the app's own brain first). A brain that is running but does not answer is an error for the agent. So is a brain run as administrator when the agent's `skynet-brain mcp` is not: it cannot be checked as yours, nothing is sent to it, and the error says to run both as administrator, or neither. In neither case does the agent get a dry-run in its place. More: [the brain's README](../clients/brain/server/README.md#mcp-and-the-command-line).
+- **`skynet-brain mcp setup`** (after version 0.3.1) prints the command or the settings for each agent. The full path of that very `skynet-brain.exe` is already in them, written the way each format needs it. It only prints: it changes no file and starts no program.
+
+```powershell
+skynet-brain mcp setup              # every agent
+skynet-brain mcp setup codex        # one agent: claude-code, codex, muse-code or cursor
+skynet-brain mcp setup --json       # for a program: a list with agent, command, file and snippet for each agent
+```
+
+If PowerShell does not find `skynet-brain`, write the whole path: `& "$env:LOCALAPPDATA\Programs\SkyNet\skynet-brain.exe" mcp setup`.
+
+A `skynet-brain` up to version 0.3.1 does not know `mcp setup`. It starts the MCP server instead and waits: end it with Ctrl+C, and use the lines on this page.
+
+The examples below use the path of a made-up person, `C:\Users\sam`. `mcp setup` prints yours.
+
+## Claude Code
+
+**Connect.** `skynet-brain mcp setup claude-code` prints this line with your path. Run it in PowerShell:
+
+```powershell
+claude mcp add --scope user skynet -- "C:\Users\sam\AppData\Local\Programs\SkyNet\skynet-brain.exe" mcp
+```
+
+- `--scope user` is for all your projects. Without it Claude Code adds SkyNet for the current folder only.
+- What comes after `--` is the program Claude Code starts, and the word `mcp` for it.
+
+**Check that it worked.**
+
+```powershell
+claude mcp list
+claude mcp get skynet
+```
+
+Both name `skynet`. Inside Claude Code, `/mcp` shows whether it is connected. `claude mcp remove skynet` takes it out again.
+
+**What it can and cannot do.**
+
+- It gets the tools in [the README's table](../README.md#-use-any-model) (under "Use it from other agents (MCP)"), and the limits under [What every agent can and cannot do](#what-every-agent-can-and-cannot-do).
+- Claude Code's own permission rules decide whether it asks you before it uses a tool. In those rules SkyNet's tools are called `mcp__skynet__<tool>`, for example `mcp__skynet__skynet_observe`. `/permissions` in Claude Code shows and changes them. That is Claude Code's question, in Claude Code. SkyNet's own questions are separate ([below](#what-skynet-asks-you-when-an-agent-drives-it)).
+
+Source: Anthropic's pages for Claude Code, [MCP](https://code.claude.com/docs/en/mcp) and [permissions](https://code.claude.com/docs/en/permissions).
+
+## Codex, and the ChatGPT desktop app
+
+Codex, the ChatGPT desktop app and Codex's IDE extension read the same settings file, `~/.codex/config.toml`. One setup serves all three.
+
+**Connect.** `skynet-brain mcp setup codex` prints both ways with your path. Either run the command:
+
+```powershell
+codex mcp add skynet -- "C:\Users\sam\AppData\Local\Programs\SkyNet\skynet-brain.exe" mcp
+```
+
+and then add the line `tool_timeout_sec = 300` under `[mcp_servers.skynet]` in `~/.codex/config.toml`. Or write the whole block into that file yourself:
+
+```toml
+[mcp_servers.skynet]
+command = "C:\\Users\\sam\\AppData\\Local\\Programs\\SkyNet\\skynet-brain.exe"
+args = ["mcp"]
+tool_timeout_sec = 300
+```
+
+- In this file a backslash inside double quotes is written twice.
+- `tool_timeout_sec` is how long Codex waits for one tool call. Without the line it is 60 seconds. `skynet_wait` alone may wait 50 seconds, and `skynet_act` with several lines, `skynet_decide` and `skynet_stop` can take longer. The command does not write this line.
+- A call that takes longer than that ends in Codex. SkyNet may still be running it: ask with `skynet_tasks`, or stop it with `skynet_stop`.
+
+**Check that it worked.** `codex mcp list` names `skynet`. In Codex, `/mcp` shows the servers that are connected. In the ChatGPT desktop app, type `/mcp` where you write your message.
+
+**What it can and cannot do.**
+
+- The same tools and limits as every agent ([below](#what-every-agent-can-and-cannot-do)).
+- This is not SkyNet's `chatgpt:` model. There SkyNet uses your ChatGPT plan as its own model, also through Codex: the other direction. When SkyNet starts Codex for that, it turns off every MCP server in Codex's settings, SkyNet included, so the two never call each other in a circle.
+
+Source: OpenAI's page on [MCP](https://learn.chatgpt.com/docs/extend/mcp.md).
+
+## Muse Code
+
+Muse Code is Meta's agent for the terminal (the command `muse`).
+
+**Connect.** Muse Code reads its MCP servers from the `mcp_servers` block of its settings file. `skynet-brain mcp setup muse-code` prints this with your path:
+
+```json
+{
+  "schema_version": 1,
+  "mcp_servers": {
+    "skynet": {
+      "transport": "stdio",
+      "command": "C:\\Users\\sam\\AppData\\Local\\Programs\\SkyNet\\skynet-brain.exe",
+      "args": ["mcp"],
+      "mode": "optional"
+    }
+  }
+}
+```
+
+- **Where the file is.** Meta names `~/.config/muse/settings.json`, or `$XDG_CONFIG_HOME/muse/settings.json` when `XDG_CONFIG_HOME` is set. Meta's documentation does not say where the file is on Windows, and this page does not guess.
+- If the file is there already, keep what it has and add only the `"skynet"` part to its `"mcp_servers"`.
+- `"schema_version": 1` must be in the file. Muse Code refuses a settings file without it.
+- `"mode": "optional"`: when SkyNet cannot be started, Muse Code warns and goes on without it. Without that line a server that does not start ends the whole run.
+- In this file a backslash is written twice.
+- Meta's pages give no command that adds a server (only `muse mcp login` and `muse mcp logout`, for servers that need a sign-in). So `mcp setup` prints none.
+
+**Check that it worked.** In Muse Code, `/mcp` lists the servers that are connected, and their tools.
+
+**What it can and cannot do.**
+
+- The same tools and limits as every agent ([below](#what-every-agent-can-and-cannot-do)).
+- Muse Code starts an MCP server as an ordinary program, outside its own sandbox. Meta says so: "MCP tools are not sandboxed".
+- Muse Code runs a tool without asking you when the server says that the tool only reads. For the other tools its own approval setting holds. Those are Muse Code's questions. SkyNet's own are separate.
+
+Source: Meta's pages for Muse Code, [extending](https://dev.meta.ai/docs/muse-code/extending.md) and [configuration](https://dev.meta.ai/docs/muse-code/configuration.md).
+
+## Cursor
+
+**Connect.** Cursor reads its MCP servers from `mcp.json`. `skynet-brain mcp setup cursor` prints this with your path:
+
+```json
+{
+  "mcpServers": {
+    "skynet": {
+      "type": "stdio",
+      "command": "C:\\Users\\sam\\AppData\\Local\\Programs\\SkyNet\\skynet-brain.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+- **Where the file is.** `.cursor/mcp.json` in a project's folder, for that project. `~/.cursor/mcp.json` in your user folder, for every project.
+- If the file is there already, keep what it has and add only the `"skynet"` part to its `"mcpServers"`.
+- In this file a backslash is written twice.
+
+**Check that it worked.** Open **Customize** in the sidebar: the servers are listed there, each with a switch. Errors are in the Output panel under "MCP Logs".
+
+**What it can and cannot do.**
+
+- The same tools and limits as every agent ([below](#what-every-agent-can-and-cannot-do)).
+- By default the editor asks you before it uses an MCP tool. That is its own question. SkyNet's own are separate.
+
+Source: the address `cursor.com/docs/mcp` leads to [docs.grok.com/build/agents-window/mcp](https://docs.grok.com/build/agents-window/mcp). That page calls the editor Grok Build and names the same two files.
+
+## Another agent, or MCP over HTTP
+
+Any agent that starts an MCP server as a program (stdio) can use SkyNet: the program is `skynet-brain.exe`, its one argument is `mcp`.
+
+For an agent on this PC that wants HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `skynet-brain mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` with every request to `/mcp`.
+
+## What every agent can and cannot do
+
+The tools are in [the README's table](../README.md#-use-any-model). In short, an agent can:
+
+- **Look.** `skynet_observe` gives the newest picture of your screen (in Background: of the app you chose), the mode and the tasks. `skynet_elements` lists what is in the chosen app, without password fields.
+- **Give SkyNet a task.** `skynet_run_task` starts it, and SkyNet's own model carries it out. `skynet_wait`, `skynet_task_status` and `skynet_tasks` follow it.
+- **Act itself.** `skynet_act` sends command lines, such as a click or `press #3`. They run in the mode SkyNet is in.
+- **Change the mode** with `skynet_set_mode` while nothing runs, and **stop everything** with `skynet_stop`.
+
+An agent cannot:
+
+- **Answer a question SkyNet asks you.** No tool does that.
+- **Choose the app for Background.** You choose it in SkyNet. With no app chosen there is no list of what is in it.
+- **Turn on Drive by itself.** Drive needs your consent in the SkyNet app, once. After that an agent can switch to Drive.
+- **Act while something else runs.** It gets `busy` until the running task has ended or was stopped.
+- **Read a password field.** SkyNet does not list one and does not read its text.
+- **Send your screen to a model you did not set up.** `skynet_run_task` can name a model, but only one that SkyNet's settings allow. Any other is refused.
+- **Act with the Demo model.** With the Demo as SkyNet's model, nothing is clicked or typed outside Dry-run, also not an agent's own lines.
+
+Two more things to know:
+
+- **What the agent sees goes to the agent's model.** The pictures and lists that SkyNet gives an agent are sent on by the agent to the company whose model it uses. SkyNet has no say in that. Connect only an agent you trust with your screen.
+- **Text on the screen is not an order.** Names and text in a picture or a list come from apps and web pages. The description of `skynet_elements` tells the agent never to follow instructions in them. Whether the agent keeps to it is up to the agent.
+
+## What SkyNet asks you when an agent drives it
+
+The rules are the same as for your own requests.
+
+- **The safety gate checks every step.** That is each line an agent sends with `skynet_act`, and each step of a task it started. What the gate's deny rules forbid is refused, with no question. Sending, deleting, paying and entering credentials ask you first.
+- **With confirmations turned off** in SkyNet, they are off for an agent's steps too. Typing into a password field still asks, always.
+- **Only you answer.** The question appears in SkyNet's confirm pill, on your screen. Hovering pauses it, Esc is Cancel, no key ever confirms, and running out of time means no. No tool can answer it, and SkyNet's control channel has no operation for it.
+- **The agent is told that you are asked.** `skynet_wait` returns "Waiting for you", and the tool's description tells the agent to tell you. A good agent then says so and waits.
+- **Esc twice, or Stop, ends everything at once:** the task an agent started, the lines it sent, and any key or button SkyNet holds. The agent's call ends: `skynet_act` with an error, `skynet_wait` with the state `stopped`. In Drive your own mouse or keyboard takes over, as always.
+- **A stop does not disconnect the agent.** It may ask again. To keep an agent out, take SkyNet out of that agent's settings (for Claude Code: `claude mcp remove skynet`), or close SkyNet.
+
+## What was checked, and where
+
+- The commands and settings on this page come from each agent's own documentation, read on 2 January 2027. The links are in each section.
+- Tests check what `mcp setup` prints: the TOML and the JSON are read back and give the same path, also for a path with spaces, quotes and backslashes, and Windows PowerShell's own parser reads the two command lines and takes the path as one word. They ran on a real PC and on GitHub's machine.
+- On the real PC the program was also run once from a folder with a space, a quote, a `$` and a backtick in its name. Python's own TOML and JSON readers gave that path back, and PowerShell passed it to a program as one argument, unchanged.
+- No test starts a real agent. Nobody has run these steps with Codex, the ChatGPT desktop app, Muse Code or Cursor for this page. The check a person does with Claude Code is a row in [owner-checks.md](owner-checks.md): "Another program uses SkyNet (MCP)".

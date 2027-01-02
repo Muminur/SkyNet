@@ -864,15 +864,15 @@ pub fn run(mut cfg: Config, a: RunArgs, input: &mut dyn BufRead, out: &mut dyn W
 // ---------------------------------------------------------------- mcp setup
 
 /// The agents `mcp setup` knows, in the order it prints them: the name on
-/// the command line, then the agent's own. `docs/agents.md` has a section
-/// for each (`tests/test_readme_claims.py` compares the two).
+/// the command line, then the agent's own. `docs/other-agents.md` has a
+/// section for each (`tests/test_readme_claims.py` compares the two).
 pub const SETUP_AGENTS: [(&str, &str); 4] =
     [("claude-code", "Claude Code"), ("codex", "Codex"), ("muse-code", "Muse Code"), ("cursor", "Cursor")];
 
 pub const SETUP_USAGE: &str = "usage: skynet-brain mcp setup [claude-code|codex|muse-code|cursor] [--json]";
 
 /// Where the rest is said: what each agent can do, and how to check that it is connected.
-const SETUP_PAGE: &str = "https://github.com/Muminur/SkyNet/blob/main/docs/agents.md";
+const SETUP_PAGE: &str = "https://github.com/Muminur/SkyNet/blob/main/docs/other-agents.md";
 
 /// Codex ends a tool call after 60 s unless its settings say more. One line
 /// of `skynet_act`, or a `skynet_decide`, may take this long (`control.rs`,
@@ -1205,7 +1205,7 @@ mod tests {
             }
         }
         assert!(text.contains(&doubled) && text.contains(INSTALLED), "{text}");
-        assert!(text.contains("docs/agents.md"), "where the rest is said: {text}");
+        assert!(text.ends_with("/docs/other-agents.md"), "where the rest is said: {text}");
 
         // One agent alone: its own part, and nothing of the others.
         for (agent, name) in SETUP_AGENTS {
