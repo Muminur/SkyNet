@@ -100,6 +100,22 @@ def test_a_changed_cut_of_long_speech_fails_the_check(tree, old, new):
     assert result.returncode == 1 and "python.json: not what" in result.stderr, result.stderr
 
 
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("7. skynet_stop ends everything at once.", "7. skynet_stop ends it all."),
+        ('title="Look at the screen"', 'title="See the screen"'),
+        ("READS = ToolAnnotations(readOnlyHint=True", "READS = ToolAnnotations(readOnlyHint=False"),
+        ('title="Stop everything", annotations=SETS', 'title="Stop everything", annotations=READS'),
+    ],
+)
+def test_a_changed_guide_title_or_hint_of_the_mcp_tools_fails_the_check(tree, old, new):
+    # The Rust brain says them in its own copy, which a test of its compares with python.json.
+    change(tree / "src" / "skynet" / "mcp" / "__init__.py", old, new)
+    result = generate(tree, "--check")
+    assert result.returncode == 1 and "python.json: not what" in result.stderr, result.stderr
+
+
 def test_a_section_that_cannot_be_made_fails_the_check(tree):
     (tree / "src" / "skynet" / "server" / "dispatch.py").write_text("import no_such_module\n", encoding="utf-8")
     result = generate(tree, "--check")
