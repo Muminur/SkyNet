@@ -45,11 +45,12 @@ brain first (see below).
 refused. `--port 0 --print-port` prints `PORT <n>` and exits when stdin
 closes (tests).
 
-A page in a browser gets no session. A browser names the page in an `Origin`
-header on every WebSocket handshake, also one to 127.0.0.1, and the apps
-(`clients/core`, which the Windows app and the Linux client are built on, and
-the Mac app) send no such header. So a handshake that has one, whatever it
-names, is answered `403 Forbidden` before any message is read
+After version 0.4.0, a page in a browser gets no session (that version and
+the ones before it took such a handshake). A browser names the page in an
+`Origin` header on every WebSocket handshake, also one to 127.0.0.1, and the
+apps (`clients/core`, which the Windows app and the Linux client are built
+on, and the Mac app) send no such header. So a handshake that has one,
+whatever it names, is answered `403 Forbidden` before any message is read
 (`server.rs`, `connection_with`), as the Python brain answers it
 (`origins=[None]`).
 
@@ -356,10 +357,12 @@ mcp` is its client and offers `skynet_observe`, `skynet_run_task`,
 within the config, `egress.rs`). No tool answers a question SkyNet asks the
 user, and the control channel has no operation for it.
 
-What a program that connects is told (`mcp.rs`). A test compares three things
-with the Python brain, through the parity fixture: the list of tools (names,
-titles, descriptions, arguments and hints), the guide, and the versions of
-MCP that have a handshake. Nothing else of the two servers is compared.
+What a program that connects is told (`mcp.rs`). The guide, the titles, the
+hints and MCP 2025-11-25 are new after version 0.4.0, and so is MCP
+2026-07-28 ("MCP 2026-07-28" below). A test compares three things with the
+Python brain, through the parity fixture: the list of tools (names, titles,
+descriptions, arguments and hints), the guide, and the versions of MCP that
+have a handshake. Nothing else of the two servers is compared.
 
 - With a handshake (`initialize`) the server speaks the MCP revisions
   2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05: those of the Python
@@ -453,14 +456,16 @@ confirm pill.
   sessions are connected to one brain, the call is refused ("connect only
   one app for MCP control").
 - HTTP is stateless Streamable HTTP on 127.0.0.1 only; every request needs
-  exactly `Authorization: Bearer <token>`. A request with an `Origin` header
-  comes from a page in a browser and is answered 403, with or without the
-  token: a program that is no browser sends no such header. A request whose
-  `Host` is not this computer's own name is answered 421. Every check is in
-  "What the HTTP servers check" below. `SKYNET_PORT` names the brain's port
-  (8765).
+  exactly `Authorization: Bearer <token>`. After version 0.4.0, a request
+  with an `Origin` header, which comes from a page in a browser, is answered
+  403, with or without the token: a program that is no browser sends no such
+  header; and a request whose `Host` is not this computer's own name is
+  answered 421. Every check is in "What the HTTP servers check" below.
+  `SKYNET_PORT` names the brain's port (8765).
 
 #### MCP 2026-07-28 (the Rust brain)
+
+New after version 0.4.0, which speaks only the revisions with a handshake.
 
 Revision 2026-07-28 of MCP has no handshake and no session: every request
 says by itself which revision it is of. ChatGPT through OpenAI's Secure MCP
@@ -511,7 +516,11 @@ and changed; the brain stays on 1.30.0 until that move is made on its own.
 
 #### What the HTTP servers check
 
-Both answer every request by itself: no session, no `Mcp-Session-Id`.
+Both answer every request by itself: no session, no `Mcp-Session-Id`. Of the
+Rust column, the rows on `Origin`, on `Host`, on `MCP-Protocol-Version` and on
+the headers against the body are new after version 0.4.0, which checks the
+token, the path, the method and the two sizes; of the Python column, the row
+on `Origin`.
 
 | | `skynet-brain mcp --http` (Rust) | `skynet mcp --http` (Python, `mcp` 1.30.0) |
 |---|---|---|
