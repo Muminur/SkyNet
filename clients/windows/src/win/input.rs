@@ -63,7 +63,7 @@ use super::{focus, front, monitor, probe};
 use crate::background::{self, Msg};
 use crate::bounded::{Slots, bounded};
 use crate::keys::{self, EXTRA_INFO, Record};
-use crate::secure;
+use crate::secure::{self, Engine, Told};
 use crate::uia::control;
 use crate::winlist;
 
@@ -306,9 +306,35 @@ fn is_web(h: HWND) -> bool {
         || probe::child_classes(h).iter().any(|c| secure::web_class(c))
 }
 
-/// Whether Gecko (Firefox) draws in window `h` or in a window around it.
-fn is_gecko(h: HWND) -> bool {
-    ancestry(h).into_iter().any(|a| secure::gecko_class(&probe::class_name(probe::hwnd(a))))
+/// Which browser engine draws in window `h`, or in a window around it: by
+/// their classes, else by the framework that `h` and its top-level window
+/// name (a browser whose window has another class).
+fn engine(h: HWND) -> Engine {
+    let gecko = ancestry(h).into_iter().any(|a| secure::gecko_class(&probe::class_name(probe::hwnd(a))));
+    let by_class = Engine { web: is_web(h), gecko };
+    if by_class.web {
+        return by_class;
+    }
+    let Some(uia) = uia_client() else { return by_class };
+    let framework = |h: HWND| {
+        // SAFETY: a window the caller checked (a stale one is an error), and a property read.
+        unsafe { uia.ElementFromHandle(h).and_then(|e| e.CurrentFrameworkId()) }.unwrap_or_default().to_string()
+    };
+    Engine::of("", &framework(h)).or(Engine::of("", &framework(probe::hwnd(root_of(h)))))
+}
+
+/// What a focused element tells of itself.
+fn told(e: &IUIAutomationElement) -> Told {
+    // SAFETY: property reads on an element UI Automation gave.
+    unsafe {
+        let framework = e.CurrentFrameworkId().unwrap_or_default().to_string();
+        let class = e.CurrentClassName().unwrap_or_default().to_string();
+        Told {
+            password: e.CurrentIsPassword().ok().map(|b| b.as_bool()),
+            control_type: e.CurrentControlType().ok().map(|t| t.0),
+            engine: Engine::of(&class, &framework),
+        }
+    }
 }
 
 /// Something is under the element, as controls go.
@@ -355,7 +381,7 @@ fn web_wait() -> impl FnMut() -> bool {
 /// comes between the two is found by the second.
 fn scan(h: HWND) -> secure::Scan {
     use secure::Scan;
-    if !is_web(h) {
+    if !engine(h).web {
         return any_password(h);
     }
     let ask = || {
@@ -437,7 +463,8 @@ fn search_around(
 /// Background: the element in window `h` (itself or under it) that has the
 /// keyboard focus, and whether it is a password field. A window that is not
 /// in front usually has none: `Nothing`, which is not "no password field".
-/// Nor is the page itself in Firefox ([`secure::page_focus`]): `Bare`.
+/// Nor is the page itself in Firefox, or a part of it that takes no keys:
+/// `Bare` ([`secure::posted_focus`]).
 fn focused_element(h: HWND) -> secure::Focus {
     use secure::Focus;
     // Never more than a few elements have the focus (a container and its leaf).
@@ -459,51 +486,19 @@ fn focused_element(h: HWND) -> secure::Focus {
             Ok(n) if (0..=MAX_FOCUSED).contains(&n) => n,
             _ => return Focus::Failed,
         };
-        if n == 0 {
-            return Focus::Nothing;
-        }
-        let (mut password, mut unread) = (false, false);
-        // In a browser: nothing but its window or pane has the focus (`bare`),
-        // or nothing but those and its page (`page`).
-        let mut bare = is_web(h);
-        let mut page = bare;
-        let mut gecko = is_gecko(h);
-        for i in 0..n {
-            let Ok(e) = found.GetElement(i) else {
-                return Focus::Failed;
-            };
-            match e.CurrentIsPassword() {
-                Ok(b) => password |= b.as_bool(),
-                Err(_) => unread = true,
-            }
-            let control_type = e.CurrentControlType();
-            bare &= control_type.as_ref().is_ok_and(|t| secure::bare_focus(t.0, true));
-            page &= control_type.is_ok_and(|t| secure::bare_focus(t.0, false));
-            gecko |= secure::gecko_framework(&e.CurrentFrameworkId().unwrap_or_default().to_string());
-        }
-        // A password field among them is one; else what cannot be read is not "no".
-        if password {
-            Focus::Element { password: true }
-        } else if unread {
-            Focus::Failed
-        } else if bare {
-            Focus::Bare
-        } else if page {
-            // The page: in Firefox that does not tell. (This is asked only
-            // where the window holds a password field.)
-            secure::page_focus(gecko, || secure::Scan::Found)
-        } else {
-            Focus::Element { password: false }
-        }
+        let Some(elements) = (0..n).map(|i| found.GetElement(i).ok()).collect::<Option<Vec<_>>>() else {
+            return Focus::Failed;
+        };
+        secure::posted_focus(engine(h), &elements.iter().map(told).collect::<Vec<_>>())
     }
 }
 
 /// Drive: the system's focused element is where keys go; its IsPassword
 /// (and the window's own). A focus, or an IsPassword, that cannot be read
 /// is `Failed`. In a browser whose page is not in the tree yet the focus is
-/// asked for again for a moment, and then `Bare`. So is a focus on the page
-/// itself in Firefox while the window holds a password field
-/// ([`secure::page_focus`]).
+/// asked for again for a moment, and then `Bare`. So is a focus in Firefox on
+/// the page itself, or on a part of it that takes no keys, while the window
+/// holds a password field ([`secure::system_focus`]).
 fn drive_focus(h: HWND) -> secure::Focus {
     use secure::Focus;
     let Some((uia, window)) = uia_window(h) else {
@@ -517,43 +512,14 @@ fn drive_focus(h: HWND) -> secure::Focus {
             Err(_) => return Focus::Failed,
         }
     }
-    let web = is_web(h);
-    let gecko = is_gecko(h);
-    // The focused element: whether it is a password field, whether a browser
-    // engine reports it and whether that is Gecko, its control type, and itself.
-    let focused = || -> windows::core::Result<(bool, bool, bool, i32, IUIAutomationElement)> {
-        // SAFETY: property reads on the system's focused element.
-        unsafe {
-            let e = uia.GetFocusedElement()?;
-            let masked = e.CurrentIsPassword()?.as_bool();
-            let framework = e.CurrentFrameworkId().unwrap_or_default().to_string();
-            let class = e.CurrentClassName().unwrap_or_default().to_string();
-            let web = web || secure::web_framework(&framework) || secure::web_class(&class);
-            let gecko = gecko || secure::gecko_framework(&framework) || secure::gecko_class(&class);
-            let control_type = e.CurrentControlType()?.0;
-            Ok((masked, web, gecko, control_type, e))
-        }
+    let window = engine(h);
+    let focused = || {
+        // SAFETY: asks UI Automation for the system's focused element.
+        let e = unsafe { uia.GetFocusedElement() }.ok()?;
+        let t = told(&e);
+        Some((Told { engine: t.engine.or(window), ..t }, e))
     };
-    let ask = || {
-        let Ok((masked, web, _, control_type, e)) = focused() else {
-            return Focus::Failed;
-        };
-        if masked || !web || !secure::bare_focus(control_type, false) {
-            return Focus::Element { password: masked };
-        }
-        if secure::bare_focus(control_type, has_children(&uia, &e)) {
-            return Focus::Bare;
-        }
-        // The page is there: its focus, read again now that it is.
-        match focused() {
-            Ok((false, _, _, control_type, _)) if secure::bare_focus(control_type, true) => Focus::Bare,
-            // Still the page: in Firefox that does not tell where the keys
-            // go, so there the window is searched for a password field.
-            Ok((false, _, gecko, control::DOCUMENT, _)) => secure::page_focus(gecko, || any_password(h)),
-            Ok((masked, ..)) => Focus::Element { password: masked },
-            Err(_) => Focus::Failed,
-        }
-    };
+    let ask = || secure::system_focus(focused, |e| has_children(&uia, e), || any_password(h));
     secure::settled(Focus::Bare, ask, web_wait())
 }
 
@@ -626,6 +592,11 @@ pub(super) fn keys_window() -> HWND {
 /// Drive: what [`keys_window`] is.
 fn drive_focus_kind(deadline: Duration, stopped: &dyn Fn() -> bool) -> FocusKind {
     receiver_kind(keys_window(), false, deadline, stopped) // a null window: nothing to tell by, Unknown
+}
+
+/// [`drive_focus_kind`] for a look while text is typed ([`focus::Typing`]).
+pub(super) fn focus_kind_now(stopped: &dyn Fn() -> bool) -> FocusKind {
+    drive_focus_kind(SEARCH_DEADLINE, stopped)
 }
 
 /// Before each later part of a typed line is checked again

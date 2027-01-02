@@ -37,7 +37,7 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
     TreeScope_Descendants, TreeScope_Subtree, UIA_AriaRolePropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_FrameworkIdPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
     UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
     UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
@@ -49,6 +49,7 @@ use windows::core::BSTR;
 use super::input::{self, nothing_found};
 use super::{edit, probe};
 use crate::bounded::{Claim, Slots, Unanswered, bounded};
+use crate::secure;
 use crate::winlist::DIALOG_CLASS;
 use crate::uia::{self, Above, Look, Patterns, SearchLimits, Time, UiaAct, UiaElement, control, property};
 use crate::winlist;
@@ -65,6 +66,7 @@ const _: () = {
     assert!(UIA_IsPasswordPropertyId.0 == property::IS_PASSWORD);
     assert!(UIA_IsOffscreenPropertyId.0 == property::IS_OFFSCREEN);
     assert!(UIA_NativeWindowHandlePropertyId.0 == property::NATIVE_WINDOW_HANDLE);
+    assert!(UIA_FrameworkIdPropertyId.0 == property::FRAMEWORK_ID);
 };
 
 /// Bounds of one read, so a huge app cannot stall the session. What is past
@@ -269,7 +271,7 @@ struct Reader {
     login: Option<[i64; 4]>,
     /// Inside a text field that cannot be seen.
     hidden: bool,
-    /// Gecko (Firefox) draws the window being read ([`uia::name_told`]).
+    /// Gecko (Firefox) draws the window being read, by its class ([`uia::name_told`]).
     gecko: bool,
     /// Handles of the fields searched for a password field inside.
     #[cfg(test)]
@@ -663,9 +665,16 @@ impl Reader {
             let around = std::mem::replace(&mut self.login, out.login);
             let offscreen = e.CachedIsOffscreen().map_or(true, |b| b.as_bool());
             let seen = uia::can_be_seen(out.rect, offscreen, out.login);
+            // Gecko draws the window around it, a window of its own (Gecko
+            // inside another program), or it says so itself.
+            let class = if h.0.is_null() { String::new() } else { probe::class_name(h) };
+            let around_gecko = self.gecko;
+            self.gecko |= secure::gecko_class(&class);
+            let framework = e.CachedFrameworkId().unwrap_or_default().to_string();
+            let gecko = self.gecko || secure::gecko_framework(&framework);
             // What such a field holds, and a text nobody sees beside a password
             // field, may be the password: neither is told by its name.
-            if self.hidden || !uia::name_told(control_type, seen, out.login.is_some(), self.gecko) {
+            if self.hidden || !uia::name_told(control_type, seen, out.login.is_some(), gecko) {
                 out.name.clear();
                 out.help_text.clear();
             }
@@ -744,7 +753,7 @@ impl Reader {
                     }
                 }
             }
-            (self.hidden, self.login) = (hidden, around);
+            (self.hidden, self.login, self.gecko) = (hidden, around, around_gecko);
             Ok(out)
         }
     }
@@ -844,7 +853,7 @@ impl Reader {
                     .then(|| [r.left, r.top, r.right - r.left, r.bottom - r.top].map(i64::from))
             };
             self.hidden = false;
-            self.gecko = crate::secure::gecko_class(&probe::class_name(probe::hwnd(hwnd)));
+            self.gecko = secure::gecko_class(&probe::class_name(probe::hwnd(hwnd)));
             let mut e = self.read(&root, false, Above::NoField, 0)?;
             e.window = uia::read_from(e.window, hwnd);
             map_rects(&mut e, region, frame);
@@ -1010,16 +1019,17 @@ pub(super) mod tests {
     use std::process::{Child, ChildStdout, Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Mutex, MutexGuard};
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CB_ADDSTRING, CB_SETCURSEL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CBS_OWNERDRAWFIXED, CBS_SIMPLE, CreateWindowExW,
+        DefWindowProcW, RegisterClassW, WNDCLASSW,
         DispatchMessageW, ES_NUMBER, ES_PASSWORD, FindWindowExW, GetDlgItem, GetForegroundWindow, GetMessageW, HMENU, HWND_BOTTOM, IsWindow, MSG, PostMessageW,
         SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetParent, SetWindowPos,
         SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_GETTEXTLENGTH, WM_SETTEXT, WS_CHILD, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     };
-    use windows::core::{HSTRING, w};
+    use windows::core::{HSTRING, PCWSTR, w};
 
     const SECRET: &str = "value-read-secret-9d2b";
     const PLAIN: &str = "ordinary text \u{e9}\u{4e2d}";
@@ -1063,6 +1073,49 @@ pub(super) mod tests {
     const WINDOW_ENV: &str = "SKYNET_TEST_AX_WINDOW";
     /// Set: none of its fields is a password field.
     const PLAIN_ENV: &str = "SKYNET_TEST_AX_PLAIN";
+    /// Set: an edit control named by a secret, as Firefox reports a text, in a
+    /// window of its own inside the window. Its value: the class of that one.
+    const NAMED_ENV: &str = "SKYNET_TEST_AX_NAMED";
+    const NAMED_ID: i32 = 14;
+    const NAME: &str = "name-secret-58e0";
+    /// Set: the class of the window itself.
+    const CLASS_ENV: &str = "SKYNET_TEST_AX_CLASS";
+
+    extern "system" fn default_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        // SAFETY: default handling for a window of the test's own process.
+        unsafe { DefWindowProcW(h, msg, wp, lp) }
+    }
+
+    /// A window class of the window's process with this name.
+    fn class_named(name: &str) -> HSTRING {
+        let name = HSTRING::from(name);
+        // SAFETY: a plain class of this process; its name is copied.
+        let atom = unsafe {
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(default_proc),
+                lpszClassName: PCWSTR(name.as_ptr()),
+                ..Default::default()
+            })
+        };
+        assert_ne!(atom, 0);
+        name
+    }
+
+    /// For [`NAMED_ENV`]: the secret is the text of the label before the edit,
+    /// which Windows takes for the edit's name.
+    fn named_edit(top: HWND, class: &str) {
+        let class = class_named(class);
+        let (none, shown) = (WINDOW_EX_STYLE(0), WS_CHILD | WS_VISIBLE);
+        // SAFETY: windows of this thread.
+        unsafe {
+            let inside = CreateWindowExW(none, &class, w!(""), shown, 220, 120, 170, 60, Some(top), None, None, None).unwrap();
+            let id = Some(HMENU(NAMED_ID as isize as *mut _));
+            for (class, text, y, id) in [(w!("STATIC"), NAME, 0, None), (w!("EDIT"), "", 30, id)] {
+                let text = HSTRING::from(text);
+                CreateWindowExW(none, class, &text, shown, 0, y, 150, 24, Some(inside), id, None, None).unwrap();
+            }
+        }
+    }
 
     /// No test of its own: the test window's process, since UI Automation
     /// reads the apps SkyNet works in from another process too. The window
@@ -1079,11 +1132,12 @@ pub(super) mod tests {
             let _ = std::io::stdin().read(&mut [0u8]);
             std::process::exit(0); // the test ended
         });
-        // SAFETY: windows of this thread, of classes Windows registers, and their message loop.
+        let class = std::env::var(CLASS_ENV).map_or_else(|_| HSTRING::from("STATIC"), |c| class_named(&c));
+        // SAFETY: windows of this thread, of classes Windows or this process registers, and their message loop.
         unsafe {
             let top = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                w!("STATIC"),
+                &class,
                 w!("fields"),
                 WS_POPUP,
                 -30000,
@@ -1148,6 +1202,9 @@ pub(super) mod tests {
                     None,
                 )
                 .unwrap();
+            }
+            if let Ok(class) = std::env::var(NAMED_ENV) {
+                named_edit(top, &class);
             }
             for id in [LONG_COMBO_ID, LONG_LIST_ID] {
                 let h = GetDlgItem(Some(top), id).unwrap();
@@ -1253,7 +1310,13 @@ pub(super) mod tests {
         }
 
         fn without_passwords() -> TestWindow {
-            Self::launch(Some(turn()), 0, true)
+            Self::launch(Some(turn()), 0, true, &[])
+        }
+
+        /// A window of class `top` with the edit of [`NAMED_ENV`] in one of
+        /// class `inside`.
+        fn with_a_named_edit(top: &str, inside: &str, plain: bool) -> TestWindow {
+            Self::launch(Some(turn()), 0, plain, &[(CLASS_ENV, top), (NAMED_ENV, inside)])
         }
 
         /// A second app, while this one (and its turn) is there.
@@ -1263,13 +1326,14 @@ pub(super) mod tests {
 
         /// `more`: plain edit controls besides the usual controls.
         fn start(turn: Option<MutexGuard<'static, ()>>, more: usize) -> TestWindow {
-            Self::launch(turn, more, false)
+            Self::launch(turn, more, false, &[])
         }
 
-        fn launch(turn: Option<MutexGuard<'static, ()>>, more: usize, plain: bool) -> TestWindow {
+        fn launch(turn: Option<MutexGuard<'static, ()>>, more: usize, plain: bool, set: &[(&str, &str)]) -> TestWindow {
             crate::win::init().unwrap();
             let mut process = Command::new(std::env::current_exe().unwrap())
                 .envs(plain.then_some((PLAIN_ENV, "1")))
+                .envs(set.iter().copied())
                 .args(["--ignored", "--exact", "--nocapture", "win::ax::tests::window_process"])
                 .env(WINDOW_ENV, more.to_string())
                 .stdin(Stdio::piped())
@@ -1616,6 +1680,36 @@ pub(super) mod tests {
             let nodes = window.read(&mut reader);
             assert_eq!(name(&reader, LABEL_ID), if told { LABEL } else { "" });
             assert_eq!(format!("{nodes:?}").contains(LABEL), told);
+        }
+    }
+
+    /// Firefox 127.0 reported a hidden text of its page as an edit control
+    /// named by the text. Gecko is known by the class of the window, or of a
+    /// window in it that it draws; in any other app the name of a field is
+    /// its label, and stays. (By the framework an element names: `secure.rs`,
+    /// since only Gecko itself reports that one.)
+    #[test]
+    fn in_a_gecko_window_a_hidden_field_named_by_a_secret_loses_its_name_beside_a_password_field() {
+        for (top, inside, plain, told) in [
+            ("MozillaWindowClass", "SkyNetTestInner", false, false),
+            ("SkyNetTestTop", "MozillaWindowClass", false, false),
+            ("SkyNetTestTop", "SkyNetTestInner", false, true),
+            ("MozillaWindowClass", "MozillaDialogClass", true, true),
+        ] {
+            let window = TestWindow::with_a_named_edit(top, inside, plain);
+            let mut reader = Reader::new(true).unwrap();
+            let name = |reader: &Reader| window.stored(reader, NAMED_ID).1.name.clone();
+            window.read(&mut reader);
+            assert_eq!(name(&reader), NAME, "{top}, {inside}: it is on the screen");
+            // SAFETY: a property read on a live element of the test's window.
+            let edit = unsafe { window.stored(&reader, NAMED_ID).0.CurrentNativeWindowHandle() }.unwrap();
+            move_away(edit);
+            window.read(&mut reader);
+            let (_, field) = window.stored(&reader, NAMED_ID);
+            assert_eq!(field.control_type, control::EDIT);
+            assert_eq!(name(&reader), if told { NAME } else { "" }, "{top}, {inside}, plain: {plain}");
+            // Only Gecko's part of a window loses names by this rule.
+            assert_eq!(window.stored(&reader, BUTTON_ID).1.name, "Button", "{top}, {inside}");
         }
     }
 

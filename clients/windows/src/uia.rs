@@ -71,8 +71,9 @@ pub mod property {
     pub const IS_PASSWORD: i32 = 30019;
     pub const NATIVE_WINDOW_HANDLE: i32 = 30020;
     pub const IS_OFFSCREEN: i32 = 30022;
+    pub const FRAMEWORK_ID: i32 = 30024;
 
-    pub const CACHED: [i32; 10] = [
+    pub const CACHED: [i32; 11] = [
         BOUNDING_RECTANGLE,
         PROCESS_ID,
         CONTROL_TYPE,
@@ -83,6 +84,7 @@ pub mod property {
         IS_PASSWORD,
         IS_OFFSCREEN,
         NATIVE_WINDOW_HANDLE,
+        FRAMEWORK_ID,
     ];
 }
 
@@ -406,9 +408,12 @@ pub fn can_be_seen(rect: [i64; 4], offscreen: bool, login: Option<[i64; 4]>) -> 
 /// Whether an element's name and help text are told. Not those of a text
 /// nobody sees (`seen`: [`can_be_seen`]) beside a password field: it may be
 /// the password. Gecko reports a text of a page as an edit control named by
-/// the text (Firefox 127.0 did, tests/real_apps), so in its windows
+/// the text (Firefox 127.0 did, tests/real_apps), so there
 /// (`gecko`) the same goes for a field nobody sees; in other apps a field's
-/// name is its label, and stays.
+/// name is its label, and stays. A button, a link, a row or a cell keeps its
+/// name too, in every app: the safety check judges a press by it, and a
+/// "Delete" without its name would be pressed unasked. So a hidden copy of
+/// the password in one of those is told (a known gap).
 pub fn name_told(control_type: i32, seen: bool, beside_password: bool, gecko: bool) -> bool {
     let text = control_type == control::TEXT || (gecko && control_type == control::EDIT);
     seen || !beside_password || !text

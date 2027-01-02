@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::{Focused, FrontApp, PointerAt};
 use skynet_client_core::privacy::{TargetBinding, listed_role};
-use skynet_client_core::protocol::{FOCUS_MOVED, Mode};
+use skynet_client_core::protocol::{FOCUS_MOVED, FocusKind, Mode};
 use skynet_client_core::safety;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Accessibility::{
@@ -34,6 +34,7 @@ use windows::core::{AgileReference, BSTR};
 
 use super::{desktop, front, input, probe};
 use crate::bounded::{Later, Slots, bounded, later};
+use crate::secure::Engine;
 use crate::uia::control;
 use crate::{apps, keys, secure, uia, winlist};
 
@@ -209,14 +210,31 @@ impl Typing {
     }
 
     /// Looks at it. An unknown focus at the start (a dialog, a browser's page
-    /// as a whole) leaves nothing to compare: then only a password field counts.
+    /// as a whole) leaves nothing to compare: then only a password field
+    /// counts, and while the focus stays unknown the check before the line is
+    /// made again, which has to say "plain" as it did then.
     pub fn check(&mut self, stopped: &dyn Fn() -> bool) -> Result<(), String> {
+        self.check_by(stopped, &mut || now(None, stopped), &mut || input::focus_kind_now(stopped))
+    }
+
+    /// [`Typing::check`] with what it asks: `look`, what has the focus, and
+    /// `kind`, whether that is a password field.
+    fn check_by(
+        &mut self,
+        stopped: &dyn Fn() -> bool,
+        look: &mut dyn FnMut() -> Focused,
+        kind: &mut dyn FnMut() -> FocusKind,
+    ) -> Result<(), String> {
         let begun = Instant::now();
-        let mut focus = now(None, stopped);
+        let mut focus = look();
         // Once more when it is unknown: one slow answer stops no text.
         if focus == Focused::Unknown && self.start != Focused::Unknown && !stopped() {
-            focus = now(None, stopped);
+            focus = look();
         }
+        // Still unknown says nothing of a password field: Firefox goes on
+        // naming its page when one in it took the focus.
+        let blind = focus == Focused::Unknown && self.start == Focused::Unknown && !self.secure_ok;
+        let kind = if blind && !stopped() { kind() } else { FocusKind::Plain };
         let kept = is_suggestion(&self.start, &focus)
             && self.field.clone().is_some_and(|f| in_front_app(stopped, move || keeps_keys(&f)) == Some(true));
         if stopped() {
@@ -226,6 +244,9 @@ impl Typing {
         self.owed += begun.elapsed();
         if kept {
             return Ok(());
+        }
+        if blind {
+            return safety::secure_entry(kind, false);
         }
         goes_on(&self.start, &focus, self.expected.is_some(), self.secure_ok)
     }
@@ -496,9 +517,11 @@ fn describe(
             return Some(Focused::Password { owner });
         }
         let control_type = e.CachedControlType().ok()?.0;
-        let web = secure::web_framework(&text(e.CachedFrameworkId())) || secure::web_class(&text(e.CachedClassName()));
+        let engine = Engine::of(&text(e.CachedClassName()), &text(e.CachedFrameworkId()));
         let role = uia::role(control_type);
-        let page = web && secure::bare_focus(control_type, false);
+        // (In Firefox a text or a picture is no more told from a field in the page than the page is.)
+        let page = (engine.web && secure::bare_focus(control_type, false))
+            || (engine.gecko && !secure::takes_keys(control_type));
         if !listed_role(role) || page || (whole && !single(control_type)) || !plain_window(root, owner) {
             return None;
         }
@@ -647,6 +670,46 @@ mod tests {
         assert!(on(&el("cell", "B2"), &field, true, false).is_ok() && on(&el("cell", "B2"), &el("button", "3"), true, false).is_err());
         assert!(on(&Focused::Unknown, &field, false, false).is_ok() && on(&Focused::Unknown, &Focused::Unknown, false, false).is_ok());
         assert_eq!(on(&Focused::Unknown, &password, false, false), Err(safety::SECURE_FIELD_KEYS.into()));
+    }
+
+    /// Text begun on a page as a whole (an unknown focus that the check
+    /// before the line called plain): Firefox goes on naming the page when a
+    /// password field took the focus, so "still unknown" is no answer.
+    #[test]
+    fn a_focus_that_stays_unknown_is_checked_for_a_password_field_at_every_look() {
+        let owner = TargetBinding { pid: 1, start_time: 1 };
+        let field = Focused::Element { role: "field".into(), name: "x".into(), owner, rect: [0.0; 4], id: "1".into() };
+        // (Whether the check was asked, and what came of the look.)
+        let look = |start: &Focused, focus: &Focused, kind: FocusKind, secure_ok: bool| {
+            let mut t = Typing::new(&[], secure_ok, None);
+            t.start = start.clone();
+            let mut asked = 0;
+            let r = t.check_by(&|| false, &mut || focus.clone(), &mut || {
+                asked += 1;
+                kind
+            });
+            (asked, r)
+        };
+        let unknown = Focused::Unknown;
+        assert_eq!(look(&unknown, &unknown, FocusKind::Plain, false), (1, Ok(())), "still an ordinary page");
+        assert_eq!(look(&unknown, &unknown, FocusKind::Password, false), (1, Err(safety::SECURE_FIELD_KEYS.into())));
+        assert_eq!(look(&unknown, &unknown, FocusKind::Unknown, false), (1, Err(safety::SECURE_FIELD_UNCHECKED.into())));
+        // The person said yes to this line, whatever has the focus.
+        for kind in [FocusKind::Plain, FocusKind::Password, FocusKind::Unknown] {
+            assert_eq!(look(&unknown, &unknown, kind, true), (0, Ok(())), "{kind:?}");
+        }
+        // A focus that is told needs no second question.
+        assert_eq!(look(&unknown, &field, FocusKind::Password, false), (0, Ok(())));
+        assert_eq!(look(&field, &field, FocusKind::Password, false), (0, Ok(())));
+        assert_eq!(look(&field, &unknown, FocusKind::Plain, false), (0, Err(FOCUS_MOVED.into())));
+        // A stop during the check is a stop, and no refusal.
+        let stop = std::cell::Cell::new(false);
+        let mut t = Typing::new(&[], false, None);
+        let r = t.check_by(&|| stop.get(), &mut || Focused::Unknown, &mut || {
+            stop.set(true);
+            FocusKind::Unknown
+        });
+        assert_eq!(r, Err(safety::STOPPED_BY_USER.into()));
     }
 
     #[test]

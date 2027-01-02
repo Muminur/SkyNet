@@ -41,7 +41,8 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationValuePattern,
     TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
-    UIA_InvokePatternId, UIA_TextControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId, UIA_NamePropertyId, UIA_TextControlTypeId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SW_SHOWNOACTIVATE,
@@ -343,6 +344,40 @@ impl Login {
         }
     }
 
+    /// Told, not required: as what the app reports the hidden text, and what
+    /// it says has the focus. Versions of a browser differ in both, so the
+    /// log says which answers the test ran against.
+    fn tell_reports(&self, when: &str) {
+        let what = |e: &IUIAutomationElement| {
+            // SAFETY: property reads on an element UI Automation gave.
+            unsafe {
+                format!(
+                    "control type {} of the framework {:?}, password {:?}, off-screen {:?}",
+                    e.CurrentControlType().map_or(0, |t| t.0),
+                    e.CurrentFrameworkId().unwrap_or_default().to_string(),
+                    e.CurrentIsPassword().ok().map(|b| b.as_bool()),
+                    e.CurrentIsOffscreen().ok().map(|b| b.as_bool()),
+                )
+            }
+        };
+        // SAFETY: a client of UI Automation of this thread, and searches.
+        unsafe {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            let window = uia.ElementFromHandle(self.hwnd).unwrap();
+            let all = |property, value: VARIANT| -> Vec<String> {
+                let condition = uia.CreatePropertyCondition(property, &value).unwrap();
+                let Ok(found) = window.FindAll(TreeScope_Descendants, &condition) else { return Vec::new() };
+                (0..found.Length().unwrap_or(0)).filter_map(|i| found.GetElement(i).ok()).map(|e| what(&e)).collect()
+            };
+            let hidden = all(UIA_NamePropertyId, VARIANT::from(BSTR::from(self.secret)));
+            eprintln!("{}, {when}: what it names by the secret itself: {hidden:?}", self.what);
+            let focused = uia.GetFocusedElement().map(|e| what(&e)).map_err(|e| e.code());
+            eprintln!("{}, {when}: the system's focused element: {focused:?}", self.what);
+            let has = all(UIA_HasKeyboardFocusPropertyId, VARIANT::from(true));
+            eprintln!("{}, {when}: what it says has the keyboard focus: {has:?}", self.what);
+        }
+    }
+
     /// Puts another window in front: the helper, of this test's process.
     fn behind(&self, helper: &Helper) {
         // Minimized, the next window comes to the front; shown again without
@@ -594,6 +629,7 @@ fn never_read_and_no_key_without_a_yes(login: &Login, bg: &mut Bg, told: Told) -
 
     // In front, the password field has the keyboard focus.
     login.front();
+    login.tell_reports("in front");
     for mode in [Mode::Background, Mode::Drive] {
         let kind = bg.b.input.focus_kind(mode, Some(login.target));
         eprintln!("{}, in front: {mode:?} would type into {kind:?}", login.what);
